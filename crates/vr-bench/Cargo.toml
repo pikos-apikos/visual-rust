@@ -6,10 +6,15 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+default-run = "vr-bench"
 
 [[bin]]
 name = "vr-bench"
 path = "src/main.rs"
+
+[[bin]]
+name = "vr-bench-mock-driver"
+path = "src/bin/vr-bench-mock-driver.rs"
 
 [dependencies]
 vr-lower = { path = "../vr-lower" }

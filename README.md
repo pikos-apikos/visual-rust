@@ -163,6 +163,8 @@ cargo run -p vr-cli -- from-rs path/to/file.rs [--json]
 cargo run -p vr-bench -- baseline
 cargo run -p vr-bench -- list --json
 cargo run -p vr-bench -- prompt --task ac_01_channel_worker --lang vr
+cargo run -p vr-bench -- eval --driver /path/to/driver --arms rs,vr-0shot,vr-fewshot --max-repairs 3 --receipt out.json
+cargo run -p vr-bench -- merge-receipts --input a.json --input b.json --output combined.json --markdown report.md
 ```
 
 ## Adversarial Differential Conformance Suite
@@ -222,6 +224,16 @@ Visual Rust is designed around a falsifiable research hypothesis: *Can explicit 
 | Backend | Shared `rustc` version and hidden test suite; `.vr` receives mapped diagnostics via `vr-spans` |
 | Primary Metrics | `pass@1_compile`, `pass@1_test`, repair iterations to green, edit regression rate |
 | Statistical Tests | Exact McNemar's test (Holm-Bonferroni) for binary outcomes; Wilcoxon signed-rank + 10k bootstrap 95% CI for counts |
+
+### Pilot v0.1 Empirical Results (120 Planned Cells: 10 Tasks x 2 Phases x 3 Arms x 2 Models)
+
+Evaluated with `vr-bench eval` against `deepseek-v4.1-flash` and `gemini-4-neon-medium` (`rustc 1.100.1`, `K = 3`, `134/135` attempts `provider_exact` token accounting). Small-N (`N = 10`) high-ceiling pilot; note also that `rs_reminder.md` included general Rust checklist reminders (e.g., `Debug`/`PartialEq` derives, iterator chains, explicit type annotations) absent from `vr_grammar_card.md`, so the Pilot v0.1 `rs` vs `vr-0shot` gap reflects both Rust pre-training prior bias and this prompt-content asymmetry. Full tables, per-model breakdown, failure taxonomy, and caveats are in [docs/benchmarks/pilot-llm-eval-v0.1.md](docs/benchmarks/pilot-llm-eval-v0.1.md) and [docs/benchmarks/pilot-llm-eval-v0.1.json](docs/benchmarks/pilot-llm-eval-v0.1.json).
+
+| Arm (Combined, 2 Models) | 1st-Pass Compile | 1st-Pass Conform | Init Pass@3 | Mean Repairs (Pass / Capped) | Edit Pass@3 | Post-Edit Regression | Total Tokens |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `rs` | 20/20 (100.0%) | 18/20 (90.0%) | 20/20 (100.0%) | 0.10 / 0.10 | 20/20 (100.0%) | 0/20 (0.0%) | 566107 |
+| `vr-0shot` | 17/20 (85.0%) | 14/20 (70.0%) | 19/20 (95.0%) | 0.37 / 0.50 | 19/19 (100.0%) | 0/19 (0.0%) | 690231 |
+| `vr-fewshot` | 19/20 (95.0%) | 16/20 (80.0%) | 20/20 (100.0%) | 0.20 / 0.20 | 20/20 (100.0%) | 0/20 (0.0%) | 618006 |
 
 See [docs/GRAMMAR.md](docs/GRAMMAR.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and [specs/visual-rust.allium](specs/visual-rust.allium) for the complete normative specification.
 

@@ -1,12 +1,21 @@
 #![forbid(unsafe_code)]
 
+pub mod eval;
+pub mod json;
+pub mod prompts;
 pub mod runner;
 pub mod tasks;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 
+pub use eval::{
+    DEFAULT_ATTEMPT_TIMEOUT_SECS, DEFAULT_MAX_REPAIRS, DEFAULT_TEST_TIMEOUT_SECS, EvalArm,
+    EvalOptions, EvalPhase, EvalReceipt, FailureBucket, MAX_ALLOWED_REPAIRS, TokenAccountingMode,
+    all_task_ids, merge_receipts, run_eval, strip_outer_code_fence,
+};
 pub use runner::{BaselineReport, BenchLang, ManifestoMetrics, TaskArmResult, run_baseline};
 pub use tasks::{BenchTask, Category, TASKS, find_task};
 
@@ -28,6 +37,18 @@ pub enum BenchCommand {
         lang: BenchLang,
         edit: bool,
     },
+    Eval {
+        options: EvalOptions,
+        json: bool,
+        markdown: Option<PathBuf>,
+        receipt: Option<PathBuf>,
+    },
+    MergeReceipts {
+        inputs: Vec<PathBuf>,
+        output: PathBuf,
+        markdown: Option<PathBuf>,
+        json: bool,
+    },
     Help,
 }
 
@@ -46,6 +67,11 @@ COMMANDS:
         List all curated benchmark tasks
     prompt --task <id> --lang rs|vr [--edit]
         Render a paired prompt for a specific task and language arm
+    eval --driver <cmd> [--driver-arg <arg>]... [--arms rs,vr-0shot,vr-fewshot]
+         [--max-repairs 3] [--tasks id1,id2,...] [--json] [--markdown <path>] [--receipt <path>]
+        Run live or mock-driver empirical LLM evaluation across arms, repairs, and chained edits
+    merge-receipts --input <a.json> --input <b.json> --output <combined.json> [--markdown <path>] [--json]
+        Merge per-model eval receipts deterministically and recompute combined summaries
     help
         Print this help message
 "
@@ -54,7 +80,7 @@ COMMANDS:
 /// Parses CLI arguments (excluding argv[0]).
 ///
 /// # Errors
-/// Returns an error message on invalid subcommands or missing required flags.
+/// Returns an error message on invalid subcommands or missing/duplicate flags.
 pub fn parse_args<I, S>(args: I) -> Result<BenchCommand, String>
 where
     I: IntoIterator<Item = S>,
@@ -142,8 +168,229 @@ where
                 edit,
             })
         }
+        "eval" => parse_eval_args(&items[1..]),
+        "merge-receipts" => parse_merge_args(&items[1..]),
         other => Err(format!("unknown subcommand `{other}`")),
     }
+}
+
+fn parse_eval_args(args: &[String]) -> Result<BenchCommand, String> {
+    let mut driver: Option<PathBuf> = None;
+    let mut driver_args: Vec<String> = Vec::new();
+    let mut arms: Option<Vec<EvalArm>> = None;
+    let mut max_repairs: Option<usize> = None;
+    let mut task_ids: Option<Vec<String>> = None;
+    let mut json = false;
+    let mut markdown: Option<PathBuf> = None;
+    let mut receipt: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--driver" => {
+                if driver.is_some() {
+                    return Err(String::from("duplicate `--driver` flag"));
+                }
+                let p = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("`--driver` requires a command path"))?;
+                driver = Some(PathBuf::from(p));
+                i += 2;
+            }
+            "--driver-arg" => {
+                let a = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("`--driver-arg` requires an argument"))?;
+                driver_args.push(a.clone());
+                i += 2;
+            }
+            "--arms" => {
+                if arms.is_some() {
+                    return Err(String::from("duplicate `--arms` flag"));
+                }
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("`--arms` requires comma-separated arm names"))?;
+                let mut parsed = Vec::new();
+                let mut seen = BTreeSet::new();
+                for tok in raw.split(',') {
+                    let trimmed = tok.trim();
+                    let arm = EvalArm::parse(trimmed).ok_or_else(|| {
+                        format!(
+                            "unknown arm `{trimmed}` (expected `rs`, `vr-0shot`, or `vr-fewshot`)"
+                        )
+                    })?;
+                    if !seen.insert(arm) {
+                        return Err(format!("duplicate arm `{trimmed}`"));
+                    }
+                    parsed.push(arm);
+                }
+                if parsed.is_empty() {
+                    return Err(String::from("`--arms` must specify at least one arm"));
+                }
+                arms = Some(parsed);
+                i += 2;
+            }
+            "--max-repairs" => {
+                if max_repairs.is_some() {
+                    return Err(String::from("duplicate `--max-repairs` flag"));
+                }
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("`--max-repairs` requires an integer 0..=16"))?;
+                let k: usize = raw
+                    .parse()
+                    .map_err(|_| format!("invalid `--max-repairs` value `{raw}`"))?;
+                if k > MAX_ALLOWED_REPAIRS {
+                    return Err(format!(
+                        "`--max-repairs` must be in 0..={MAX_ALLOWED_REPAIRS}, got {k}"
+                    ));
+                }
+                max_repairs = Some(k);
+                i += 2;
+            }
+            "--tasks" => {
+                if task_ids.is_some() {
+                    return Err(String::from("duplicate `--tasks` flag"));
+                }
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("`--tasks` requires comma-separated task IDs"))?;
+                let mut parsed = Vec::new();
+                let mut seen = BTreeSet::new();
+                for tok in raw.split(',') {
+                    let id = tok.trim();
+                    if find_task(id).is_none() {
+                        return Err(format!("unknown task `{id}`"));
+                    }
+                    if !seen.insert(id.to_string()) {
+                        return Err(format!("duplicate task `{id}`"));
+                    }
+                    parsed.push(id.to_string());
+                }
+                if parsed.is_empty() {
+                    return Err(String::from("`--tasks` must specify at least one task"));
+                }
+                task_ids = Some(parsed);
+                i += 2;
+            }
+            "--json" => {
+                if json {
+                    return Err(String::from("duplicate `--json` flag"));
+                }
+                json = true;
+                i += 1;
+            }
+            "--markdown" => {
+                if markdown.is_some() {
+                    return Err(String::from("duplicate `--markdown` flag"));
+                }
+                let p = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("`--markdown` requires a path"))?;
+                markdown = Some(PathBuf::from(p));
+                i += 2;
+            }
+            "--receipt" => {
+                if receipt.is_some() {
+                    return Err(String::from("duplicate `--receipt` flag"));
+                }
+                let p = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("`--receipt` requires a path"))?;
+                receipt = Some(PathBuf::from(p));
+                i += 2;
+            }
+            other => return Err(format!("unexpected argument `{other}`")),
+        }
+    }
+
+    let driver = driver.ok_or_else(|| String::from("missing required `--driver <cmd>`"))?;
+    Ok(BenchCommand::Eval {
+        options: EvalOptions {
+            driver,
+            driver_args,
+            arms: arms.unwrap_or_else(|| EvalArm::all_default().to_vec()),
+            max_repairs: max_repairs.unwrap_or(DEFAULT_MAX_REPAIRS),
+            task_ids: task_ids.unwrap_or_else(all_task_ids),
+            attempt_timeout_secs: DEFAULT_ATTEMPT_TIMEOUT_SECS,
+            test_timeout_secs: DEFAULT_TEST_TIMEOUT_SECS,
+        },
+        json,
+        markdown,
+        receipt,
+    })
+}
+
+fn parse_merge_args(args: &[String]) -> Result<BenchCommand, String> {
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut output: Option<PathBuf> = None;
+    let mut markdown: Option<PathBuf> = None;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" => {
+                let p = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("`--input` requires a path"))?;
+                inputs.push(PathBuf::from(p));
+                i += 2;
+            }
+            "--output" => {
+                if output.is_some() {
+                    return Err(String::from("duplicate `--output` flag"));
+                }
+                let p = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("`--output` requires a path"))?;
+                output = Some(PathBuf::from(p));
+                i += 2;
+            }
+            "--markdown" => {
+                if markdown.is_some() {
+                    return Err(String::from("duplicate `--markdown` flag"));
+                }
+                let p = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("`--markdown` requires a path"))?;
+                markdown = Some(PathBuf::from(p));
+                i += 2;
+            }
+            "--json" => {
+                if json {
+                    return Err(String::from("duplicate `--json` flag"));
+                }
+                json = true;
+                i += 1;
+            }
+            other => return Err(format!("unexpected argument `{other}`")),
+        }
+    }
+
+    if inputs.is_empty() {
+        return Err(String::from(
+            "`merge-receipts` requires at least one `--input <path>`",
+        ));
+    }
+    let output = output.ok_or_else(|| String::from("missing required `--output <path>`"))?;
+    Ok(BenchCommand::MergeReceipts {
+        inputs,
+        output,
+        markdown,
+        json,
+    })
+}
+
+fn write_file_creating_parents(path: &PathBuf, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory `{}`: {e}", parent.display()))?;
+    }
+    fs::write(path, content).map_err(|e| format!("failed to write `{}`: {e}", path.display()))
 }
 
 pub fn run<I, S, WOut, WErr>(args: I, stdout: &mut WOut, stderr: &mut WErr) -> u8
@@ -218,13 +465,9 @@ where
         BenchCommand::Baseline { json, markdown } => {
             let report = run_baseline();
             if let Some(md_path) = markdown
-                && let Err(e) = fs::write(&md_path, report.to_markdown())
+                && let Err(e) = write_file_creating_parents(&md_path, &report.to_markdown())
             {
-                let _ = writeln!(
-                    stderr,
-                    "error: failed to write markdown report `{}`: {e}",
-                    md_path.display()
-                );
+                let _ = writeln!(stderr, "error: {e}");
                 return EXIT_FAIL;
             }
             if json {
@@ -237,6 +480,88 @@ where
             } else {
                 EXIT_FAIL
             }
+        }
+        BenchCommand::Eval {
+            options,
+            json,
+            markdown,
+            receipt,
+        } => {
+            let report = match run_eval(&options) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = writeln!(stderr, "error: {e}");
+                    return EXIT_FAIL;
+                }
+            };
+            let rendered_json = report.to_json();
+            let rendered_md = report.to_markdown();
+            if let Some(rec_path) = receipt
+                && let Err(e) = write_file_creating_parents(&rec_path, &rendered_json)
+            {
+                let _ = writeln!(stderr, "error: {e}");
+                return EXIT_FAIL;
+            }
+            if let Some(md_path) = markdown
+                && let Err(e) = write_file_creating_parents(&md_path, &rendered_md)
+            {
+                let _ = writeln!(stderr, "error: {e}");
+                return EXIT_FAIL;
+            }
+            if json {
+                let _ = write!(stdout, "{rendered_json}");
+            } else {
+                let _ = write!(stdout, "{rendered_md}");
+            }
+            EXIT_OK
+        }
+        BenchCommand::MergeReceipts {
+            inputs,
+            output,
+            markdown,
+            json,
+        } => {
+            let mut loaded = Vec::with_capacity(inputs.len());
+            for p in &inputs {
+                let raw = match fs::read_to_string(p) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = writeln!(stderr, "error: failed to read `{}`: {e}", p.display());
+                        return EXIT_FAIL;
+                    }
+                };
+                match EvalReceipt::from_json(&raw) {
+                    Ok(r) => loaded.push(r),
+                    Err(e) => {
+                        let _ = writeln!(stderr, "error: invalid receipt `{}`: {e}", p.display());
+                        return EXIT_FAIL;
+                    }
+                }
+            }
+            let merged = match merge_receipts(&loaded) {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = writeln!(stderr, "error: {e}");
+                    return EXIT_FAIL;
+                }
+            };
+            let rendered_json = merged.to_json();
+            if let Err(e) = write_file_creating_parents(&output, &rendered_json) {
+                let _ = writeln!(stderr, "error: {e}");
+                return EXIT_FAIL;
+            }
+            if let Some(md_path) = markdown
+                && let Err(e) = write_file_creating_parents(&md_path, &merged.to_markdown())
+            {
+                let _ = writeln!(stderr, "error: {e}");
+                return EXIT_FAIL;
+            }
+            if json {
+                let _ = write!(stdout, "{rendered_json}");
+            } else {
+                let _ = write!(stdout, "{}", merged.to_markdown());
+            }
+            EXIT_OK
         }
     }
 }
@@ -292,5 +617,44 @@ mod tests {
         );
         assert!(String::from_utf8_lossy(&out).contains("Visual Rust (.vr)"));
         assert!(String::from_utf8_lossy(&out).contains("Channel(4)"));
+    }
+
+    #[test]
+    fn cli_eval_and_merge_usage_validation_rejects_bad_flags() {
+        for bad in [
+            vec!["eval"],
+            vec!["eval", "--driver", "x", "--arms", "bogus"],
+            vec!["eval", "--driver", "x", "--arms", "rs,rs"],
+            vec!["eval", "--driver", "x", "--max-repairs", "17"],
+            vec!["eval", "--driver", "x", "--tasks", "no_such_task"],
+            vec![
+                "eval",
+                "--driver",
+                "x",
+                "--tasks",
+                "gb_01_clamp_sum,gb_01_clamp_sum",
+            ],
+            vec!["eval", "--driver", "x", "--driver", "y"],
+            vec!["merge-receipts", "--output", "out.json"],
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            assert_eq!(
+                run(bad.clone(), &mut out, &mut err),
+                EXIT_USAGE,
+                "expected EXIT_USAGE for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn strip_outer_code_fence_handles_rust_vr_and_plain() {
+        let (s1, f1) = strip_outer_code_fence("```vr\r\nDim x = 1\r\n```\n");
+        assert!(f1);
+        assert_eq!(s1, "Dim x = 1\n");
+
+        let (s2, f2) = strip_outer_code_fence("fn a() {}\n");
+        assert!(!f2);
+        assert_eq!(s2, "fn a() {}\n");
     }
 }
