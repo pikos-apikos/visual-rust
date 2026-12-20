@@ -1,0 +1,21 @@
+Public Trait Container
+    Type Item
+    Function pop(Borrow Mutable self) Returns Option Of Self.Item
+End Trait
+
+Public Struct List Of T
+    Public items: Vec Of T
+End Struct
+
+Impl Of T Container For List Of T
+    Type Item = T
+
+    Function pop(Borrow Mutable self) Returns Option Of Self.Item
+        Match self.items.pop()
+            Case Some(value)
+                Return Some(value)
+            Case None
+                Return None
+        End Match
+    End Function
+End Impl

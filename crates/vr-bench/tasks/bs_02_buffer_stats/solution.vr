@@ -1,0 +1,11 @@
+Public Function append_and_len(initial: Vec Of i32, extra: i32) Returns (Vec Of i32, usize)
+    Dim Mutable buf: Vec Of i32 = initial
+    Using Borrow Mutable m = buf
+        m.push(extra)
+    End Using
+    Dim Mutable len: usize = 0
+    Using Borrow view = buf
+        len += view.len()
+    End Using
+    Return (buf, len)
+End Function

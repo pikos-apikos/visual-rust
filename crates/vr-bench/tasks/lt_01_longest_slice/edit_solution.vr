@@ -1,0 +1,23 @@
+Public Function largest Of Lifetime a, T(
+    first: Borrow Lifetime a T,
+    second: Borrow Lifetime a T
+) Returns Borrow Lifetime a T
+    Where T Implements PartialOrd, T Outlives Lifetime a
+    If first >= second Then
+        Return first
+    Else
+        Return second
+    End If
+End Function
+
+Public Function smallest Of Lifetime a, T(
+    first: Borrow Lifetime a T,
+    second: Borrow Lifetime a T
+) Returns Borrow Lifetime a T
+    Where T Implements PartialOrd, T Outlives Lifetime a
+    If first <= second Then
+        Return first
+    Else
+        Return second
+    End If
+End Function

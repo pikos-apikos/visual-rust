@@ -1,0 +1,9 @@
+Public Function apply_entries(deltas: Borrow [i64]) Returns Vec Of i64
+    Dim Mutable ledger: Vec Of i64 = Vec::new()
+    For delta In deltas
+        Using Borrow Mutable out = ledger
+            out.push(*delta)
+        End Using
+    End For
+    Return ledger
+End Function

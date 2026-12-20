@@ -207,7 +207,14 @@ impl RsEmitter {
             Item::OpaqueMacro(m) => {
                 self.push_indent(m.span.start);
                 self.emit_macro(m);
-                self.push_synth(";\n", m.span.end);
+                match m.delim {
+                    MacroDelim::Paren | MacroDelim::Bracket => {
+                        self.push_synth(";\n", m.span.end);
+                    }
+                    MacroDelim::Brace => {
+                        self.push_synth("\n", m.span.end);
+                    }
+                }
             }
         }
     }
@@ -1261,7 +1268,7 @@ pub(crate) fn needs_postfix_receiver_parens(receiver: &Expr) -> bool {
     )
 }
 
-fn contains_bare_struct_lit(expr: &Expr) -> bool {
+pub(crate) fn contains_bare_struct_lit(expr: &Expr) -> bool {
     match expr {
         Expr::StructLit { .. } => true,
         Expr::Binary { left, right, .. } => {

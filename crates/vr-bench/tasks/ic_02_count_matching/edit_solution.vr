@@ -1,0 +1,14 @@
+Public Function count_evens(values: Borrow [i32]) Returns usize
+    Dim Mutable count: usize = 0
+    values.iter().for_each(Sub(x)
+        If *x % 2 == 0 Then
+            count += 1
+        End If
+    End Sub)
+    Return count
+End Function
+
+Public Function collect_evens(values: Borrow [i32]) Returns Vec Of i32
+    Dim out: Vec Of i32 = values.iter().copied().filter(Function(x) => *x % 2 == 0).collect()
+    Return out
+End Function

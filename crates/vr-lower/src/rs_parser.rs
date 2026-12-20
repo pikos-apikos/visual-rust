@@ -1,0 +1,2233 @@
+use vr_spans::{Diagnostic, DiagnosticOrigin, Span};
+use vr_syntax::{
+    AssignOp, AstModule, BinaryOp, CaseArm, ClosureExpr, ClosureKind, ClosureParam, DimStmt,
+    EnumDecl, EnumVariant, Expr, ForStmt, FunctionDecl, FunctionSig, GenericParam, GenericParams,
+    IfStmt, ImplDecl, ImplItem, Item, Keyword, MacroDelim, MatchStmt, OpaqueAttr, OpaqueMacro,
+    Param, Pattern, SelfKind, Stmt, StructDecl, StructField, SubDecl, SubSig, TraitDecl, TraitItem,
+    TypeExpr, UnaryOp, UseDecl, UsingStmt, VariantPayload, Visibility, WhereClause, WherePredicate,
+    WhileStmt,
+};
+
+use crate::lowerer::contains_bare_struct_lit;
+use crate::rs_lexer::{RsLexer, RsToken, RsTokenKind};
+
+const MAX_DEPTH: usize = 64;
+
+pub(crate) fn parse_rust_to_vr_ast(source: &str) -> Result<AstModule, Vec<Diagnostic>> {
+    let lexed = RsLexer::new(source).tokenize();
+    if !lexed.diagnostics.is_empty() {
+        return Err(lexed.diagnostics);
+    }
+    let mut parser = RsParser::new(source.len(), lexed.tokens);
+    let module = parser.parse_module();
+    if parser.diagnostics.is_empty() {
+        Ok(module)
+    } else {
+        Err(parser.diagnostics)
+    }
+}
+
+struct RsParser {
+    source_len: usize,
+    tokens: Vec<RsToken>,
+    pos: usize,
+    depth: usize,
+    pending_gt: Option<Span>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl RsParser {
+    fn new(source_len: usize, tokens: Vec<RsToken>) -> Self {
+        Self {
+            source_len,
+            tokens,
+            pos: 0,
+            depth: 0,
+            pending_gt: None,
+            diagnostics: Vec::new(),
+        }
+    }
+
+    fn eof_span(&self) -> Span {
+        Span::point(self.source_len)
+    }
+
+    fn peek(&self) -> &RsTokenKind {
+        if self.pending_gt.is_some() {
+            return &RsTokenKind::Gt;
+        }
+        self.tokens
+            .get(self.pos)
+            .map_or(&RsTokenKind::Eof, |t| &t.kind)
+    }
+
+    fn peek_at(&self, offset: usize) -> &RsTokenKind {
+        if self.pending_gt.is_some() {
+            if offset == 0 {
+                return &RsTokenKind::Gt;
+            }
+            return self
+                .tokens
+                .get(self.pos.saturating_add(offset - 1))
+                .map_or(&RsTokenKind::Eof, |t| &t.kind);
+        }
+        self.tokens
+            .get(self.pos.saturating_add(offset))
+            .map_or(&RsTokenKind::Eof, |t| &t.kind)
+    }
+
+    fn peek_span(&self) -> Span {
+        if let Some(sp) = self.pending_gt {
+            return sp;
+        }
+        self.tokens
+            .get(self.pos)
+            .map_or_else(|| self.eof_span(), |t| t.span)
+    }
+
+    fn prev_span(&self) -> Span {
+        self.pos
+            .checked_sub(1)
+            .and_then(|idx| self.tokens.get(idx))
+            .map_or_else(|| self.eof_span(), |t| t.span)
+    }
+
+    fn at_eof(&self) -> bool {
+        matches!(self.peek(), RsTokenKind::Eof)
+    }
+
+    fn at_kw(&self, kw: &str) -> bool {
+        matches!(self.peek(), RsTokenKind::Ident(s) if s == kw)
+    }
+
+    fn at_kw_at(&self, offset: usize, kw: &str) -> bool {
+        matches!(self.peek_at(offset), RsTokenKind::Ident(s) if s == kw)
+    }
+
+    fn bump(&mut self) -> RsToken {
+        if let Some(sp) = self.pending_gt.take() {
+            return RsToken::new(RsTokenKind::Gt, sp);
+        }
+        if let Some(tok) = self.tokens.get(self.pos).cloned() {
+            self.pos += 1;
+            tok
+        } else {
+            RsToken::new(RsTokenKind::Eof, self.eof_span())
+        }
+    }
+
+    fn eat(&mut self, kind: &RsTokenKind) -> Option<Span> {
+        if self.peek() == kind {
+            Some(self.bump().span)
+        } else {
+            None
+        }
+    }
+
+    fn eat_kw(&mut self, kw: &str) -> Option<Span> {
+        if self.at_kw(kw) {
+            Some(self.bump().span)
+        } else {
+            None
+        }
+    }
+
+    fn eat_type_gt(&mut self) -> Option<Span> {
+        if let Some(s) = self.pending_gt.take() {
+            return Some(s);
+        }
+        match self.peek() {
+            RsTokenKind::Gt => Some(self.bump().span),
+            RsTokenKind::Shr => {
+                let s = self.bump().span;
+                let mid = s.start.saturating_add(1).min(s.end);
+                self.pending_gt = Some(Span::new(mid, s.end));
+                Some(Span::new(s.start, mid))
+            }
+            _ => None,
+        }
+    }
+
+    fn at_type_gt(&self) -> bool {
+        self.pending_gt.is_some() || matches!(self.peek(), RsTokenKind::Gt | RsTokenKind::Shr)
+    }
+
+    fn enter_depth(&mut self, span: Span) -> bool {
+        if self.depth >= MAX_DEPTH {
+            self.unsupported("maximum Rust nesting depth exceeded", span);
+            return false;
+        }
+        self.depth += 1;
+        true
+    }
+
+    fn exit_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    fn unsupported(&mut self, msg: impl Into<String>, span: Span) {
+        self.diagnostics.push(
+            Diagnostic::error(
+                DiagnosticOrigin::Unlower,
+                format!("UnsupportedRust: {}", msg.into()),
+                span,
+            )
+            .with_code("VR3001"),
+        );
+    }
+
+    fn expect_tok(&mut self, kind: &RsTokenKind, label: &str) -> Option<Span> {
+        if self.peek() == kind {
+            Some(self.bump().span)
+        } else {
+            self.unsupported(format!("expected `{label}`"), self.peek_span());
+            None
+        }
+    }
+
+    fn check_vr_ident(&mut self, name: &str, span: Span) -> bool {
+        if name == "self" || name == "Self" {
+            return true;
+        }
+        if let Some(kw) = Keyword::from_case_insensitive(name) {
+            self.unsupported(
+                format!(
+                    "identifier `{name}` collides with Visual Rust keyword `{}`",
+                    kw.as_str()
+                ),
+                span,
+            );
+            return false;
+        }
+        true
+    }
+
+    fn expect_ident_raw(&mut self, ctx: &str) -> Option<(String, Span)> {
+        match self.peek().clone() {
+            RsTokenKind::Ident(s) => {
+                let span = self.bump().span;
+                Some((s, span))
+            }
+            RsTokenKind::RawIdent(_) => {
+                let span = self.bump().span;
+                self.unsupported("raw identifiers (`r#...`) are not supported in M2", span);
+                None
+            }
+            _ => {
+                self.unsupported(format!("expected identifier for {ctx}"), self.peek_span());
+                None
+            }
+        }
+    }
+
+    fn expect_ident(&mut self, ctx: &str) -> Option<(String, Span)> {
+        let (s, span) = self.expect_ident_raw(ctx)?;
+        if !self.check_vr_ident(&s, span) {
+            return None;
+        }
+        Some((s, span))
+    }
+
+    fn skip_to_sync_item(&mut self) {
+        self.pending_gt = None;
+        while !matches!(
+            self.peek(),
+            RsTokenKind::Eof | RsTokenKind::Semicolon | RsTokenKind::RBrace
+        ) {
+            self.pos += 1;
+        }
+        if matches!(self.peek(), RsTokenKind::Semicolon | RsTokenKind::RBrace) {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_module(&mut self) -> AstModule {
+        let mut inner_docs = Vec::new();
+        let mut inner_attrs = Vec::new();
+        let mut items = Vec::new();
+
+        loop {
+            if let RsTokenKind::DocComment {
+                is_inner: true,
+                text,
+            } = self.peek().clone()
+            {
+                self.bump();
+                inner_docs.push(text);
+                continue;
+            }
+            if *self.peek() == RsTokenKind::Hash
+                && *self.peek_at(1) == RsTokenKind::Bang
+                && *self.peek_at(2) == RsTokenKind::LBracket
+            {
+                if let Some(attr) = self.parse_attr(true) {
+                    inner_attrs.push(attr);
+                }
+                continue;
+            }
+            break;
+        }
+
+        while !self.at_eof() {
+            let before = self.pos;
+            if let Some(item) = self.parse_item() {
+                items.push(item);
+            } else {
+                self.skip_to_sync_item();
+            }
+            if self.pos == before && !self.at_eof() {
+                self.bump();
+            }
+        }
+
+        AstModule {
+            inner_docs,
+            inner_attrs,
+            items,
+            span: Span::new(0, self.source_len),
+        }
+    }
+
+    fn parse_outer_docs_and_attrs(&mut self) -> (Vec<(String, Span)>, Vec<OpaqueAttr>) {
+        let mut docs = Vec::new();
+        let mut attrs = Vec::new();
+        loop {
+            if let RsTokenKind::DocComment {
+                is_inner: false,
+                text,
+            } = self.peek().clone()
+            {
+                let span = self.bump().span;
+                docs.push((text, span));
+                continue;
+            }
+            if *self.peek() == RsTokenKind::Hash && *self.peek_at(1) == RsTokenKind::LBracket {
+                if let Some(attr) = self.parse_attr(false) {
+                    attrs.push(attr);
+                }
+                continue;
+            }
+            break;
+        }
+        (docs, attrs)
+    }
+
+    fn parse_attr(&mut self, is_inner: bool) -> Option<OpaqueAttr> {
+        let start = self.expect_tok(&RsTokenKind::Hash, "#")?;
+        if is_inner {
+            self.expect_tok(&RsTokenKind::Bang, "!")?;
+        }
+        self.expect_tok(&RsTokenKind::LBracket, "[")?;
+        let raw_tokens = match self.peek().clone() {
+            RsTokenKind::OpaqueRust(raw) => {
+                self.bump();
+                raw
+            }
+            _ => {
+                self.unsupported("expected attribute token tree", self.peek_span());
+                return None;
+            }
+        };
+        let end = self.expect_tok(&RsTokenKind::RBracket, "]")?;
+        Some(OpaqueAttr {
+            is_inner,
+            raw_tokens,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_visibility(&mut self) -> Visibility {
+        if self.eat_kw("pub").is_some() {
+            if self.eat(&RsTokenKind::LParen).is_some() {
+                if self.eat_kw("crate").is_some() && self.eat(&RsTokenKind::RParen).is_some() {
+                    return Visibility::PublicCrate;
+                }
+                self.unsupported(
+                    "only `pub` and `pub(crate)` visibility are supported",
+                    self.peek_span(),
+                );
+                while !matches!(self.peek(), RsTokenKind::RParen | RsTokenKind::Eof) {
+                    self.pos += 1;
+                }
+                let _ = self.eat(&RsTokenKind::RParen);
+                return Visibility::Public;
+            }
+            return Visibility::Public;
+        }
+        Visibility::Private
+    }
+
+    fn is_macro_start(&self) -> bool {
+        let mut idx = self.pos;
+        if !matches!(
+            self.tokens.get(idx).map(|t| &t.kind),
+            Some(RsTokenKind::Ident(_))
+        ) {
+            return false;
+        }
+        idx += 1;
+        while matches!(
+            self.tokens.get(idx).map(|t| &t.kind),
+            Some(RsTokenKind::ColonColon)
+        ) {
+            idx += 1;
+            if !matches!(
+                self.tokens.get(idx).map(|t| &t.kind),
+                Some(RsTokenKind::Ident(_))
+            ) {
+                return false;
+            }
+            idx += 1;
+        }
+        matches!(
+            self.tokens.get(idx).map(|t| &t.kind),
+            Some(RsTokenKind::Bang)
+        ) && matches!(
+            self.tokens.get(idx + 1).map(|t| &t.kind),
+            Some(RsTokenKind::LParen | RsTokenKind::LBracket | RsTokenKind::LBrace)
+        )
+    }
+
+    fn parse_opaque_macro(&mut self) -> Option<OpaqueMacro> {
+        let start = self.peek_span();
+        let (first, _) = self.expect_ident("macro path")?;
+        let mut path = vec![first];
+        while self.eat(&RsTokenKind::ColonColon).is_some() {
+            let (seg, _) = self.expect_ident("macro path segment")?;
+            path.push(seg);
+        }
+        self.expect_tok(&RsTokenKind::Bang, "!")?;
+        let (delim, close_tok, close_lbl) = match self.peek() {
+            RsTokenKind::LParen => {
+                self.bump();
+                (MacroDelim::Paren, RsTokenKind::RParen, ")")
+            }
+            RsTokenKind::LBracket => {
+                self.bump();
+                (MacroDelim::Bracket, RsTokenKind::RBracket, "]")
+            }
+            RsTokenKind::LBrace => {
+                self.bump();
+                (MacroDelim::Brace, RsTokenKind::RBrace, "}")
+            }
+            _ => {
+                self.unsupported("expected macro delimiter", self.peek_span());
+                return None;
+            }
+        };
+        let raw_tokens = match self.peek().clone() {
+            RsTokenKind::OpaqueRust(raw) => {
+                self.bump();
+                raw
+            }
+            _ => {
+                self.unsupported("expected opaque macro body", self.peek_span());
+                return None;
+            }
+        };
+        let end = self.expect_tok(&close_tok, close_lbl)?;
+        Some(OpaqueMacro {
+            path,
+            delim,
+            raw_tokens,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_item(&mut self) -> Option<Item> {
+        let (docs_spanned, attrs) = self.parse_outer_docs_and_attrs();
+        if self.at_eof() {
+            return None;
+        }
+        let docs: Vec<String> = docs_spanned.into_iter().map(|(t, _)| t).collect();
+
+        if docs.is_empty() && attrs.is_empty() && self.is_macro_start() {
+            let mac = self.parse_opaque_macro()?;
+            if matches!(mac.delim, MacroDelim::Paren | MacroDelim::Bracket) {
+                let _ = self.eat(&RsTokenKind::Semicolon);
+            }
+            return Some(Item::OpaqueMacro(mac));
+        }
+
+        let start = self.peek_span();
+        let visibility = self.parse_visibility();
+
+        // Reject unsupported top-level Rust keywords with exact spans.
+        for &(kw, desc) in &[
+            ("unsafe", "unsafe items are not supported"),
+            ("extern", "extern items are not supported"),
+            ("mod", "nested mod declarations are not supported"),
+            ("const", "const items are not supported"),
+            ("static", "static items are not supported"),
+            ("type", "top-level type aliases are not supported"),
+        ] {
+            if self.at_kw(kw) {
+                let sp = self.bump().span;
+                self.unsupported(desc, sp);
+                return None;
+            }
+        }
+
+        if self.at_kw("use") {
+            return self.parse_use(visibility, start).map(Item::Use);
+        }
+        if self.at_kw("async") {
+            self.bump();
+            if self.at_kw("fn") {
+                return self.parse_fn_or_sub(docs, attrs, visibility, true, start);
+            }
+            self.unsupported("expected `fn` after `async`", self.peek_span());
+            return None;
+        }
+        if self.at_kw("fn") {
+            return self.parse_fn_or_sub(docs, attrs, visibility, false, start);
+        }
+        if self.at_kw("struct") {
+            return self
+                .parse_struct(docs, attrs, visibility, start)
+                .map(Item::Struct);
+        }
+        if self.at_kw("enum") {
+            return self
+                .parse_enum(docs, attrs, visibility, start)
+                .map(Item::Enum);
+        }
+        if self.at_kw("trait") {
+            return self
+                .parse_trait(docs, attrs, visibility, start)
+                .map(Item::Trait);
+        }
+        if self.at_kw("impl") {
+            return self.parse_impl(docs, attrs).map(Item::Impl);
+        }
+
+        self.unsupported("unsupported top-level Rust item", self.peek_span());
+        None
+    }
+
+    fn parse_use(&mut self, visibility: Visibility, start: Span) -> Option<UseDecl> {
+        self.eat_kw("use")?;
+        let mut path = Vec::new();
+        let (first, _) = self.expect_ident("use path")?;
+        path.push(first);
+        while self.eat(&RsTokenKind::ColonColon).is_some() {
+            if matches!(self.peek(), RsTokenKind::LBrace | RsTokenKind::Star) {
+                self.unsupported(
+                    "glob or grouped `use` trees are not supported",
+                    self.peek_span(),
+                );
+                return None;
+            }
+            let (seg, _) = self.expect_ident("use segment")?;
+            path.push(seg);
+        }
+        let alias = if self.eat_kw("as").is_some() {
+            let (a, _) = self.expect_ident("use alias")?;
+            Some(a)
+        } else {
+            None
+        };
+        let end = self.expect_tok(&RsTokenKind::Semicolon, ";")?;
+        Some(UseDecl {
+            visibility,
+            path,
+            alias,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_generics(&mut self) -> Option<GenericParams> {
+        let start = self.eat(&RsTokenKind::Lt)?;
+        let mut params = Vec::new();
+        while !self.at_type_gt() && !self.at_eof() {
+            let before = self.pos;
+            if self.at_kw("const") {
+                let sp = self.bump().span;
+                self.unsupported("const generics are not supported", sp);
+                return None;
+            }
+            match self.peek().clone() {
+                RsTokenKind::Lifetime(lt) => {
+                    let sp = self.bump().span;
+                    params.push(GenericParam::Lifetime { name: lt, span: sp });
+                }
+                RsTokenKind::Ident(name) => {
+                    let sp = self.bump().span;
+                    if !self.check_vr_ident(&name, sp) {
+                        return None;
+                    }
+                    if *self.peek() == RsTokenKind::Colon {
+                        self.unsupported(
+                            "inline generic bounds are not supported; use a `where` clause",
+                            self.peek_span(),
+                        );
+                        return None;
+                    }
+                    params.push(GenericParam::Type { name, span: sp });
+                }
+                _ => {
+                    self.unsupported("unsupported generic parameter", self.peek_span());
+                    return None;
+                }
+            }
+            if self.eat(&RsTokenKind::Comma).is_none() {
+                break;
+            }
+            if self.pos == before {
+                break;
+            }
+        }
+        let end = self.eat_type_gt()?;
+        Some(GenericParams {
+            params,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_where_clause(&mut self) -> Option<WhereClause> {
+        let start = self.eat_kw("where")?;
+        let mut predicates = Vec::new();
+        let mut end = start;
+
+        while !matches!(
+            self.peek(),
+            RsTokenKind::LBrace | RsTokenKind::Semicolon | RsTokenKind::Eof
+        ) {
+            let before = self.pos;
+            if self.at_kw("for") && *self.peek_at(1) == RsTokenKind::Lt {
+                let sp = self.bump().span;
+                self.unsupported(
+                    "higher-ranked trait bounds (`for<...>`) are not supported",
+                    sp,
+                );
+                return None;
+            }
+            if let RsTokenKind::Lifetime(longer) = self.peek().clone() {
+                let lspan = self.bump().span;
+                self.expect_tok(&RsTokenKind::Colon, ":")?;
+                if let RsTokenKind::Lifetime(shorter) = self.peek().clone() {
+                    let sspan = self.bump().span;
+                    end = sspan;
+                    predicates.push(WherePredicate::LifetimeOutlives {
+                        longer,
+                        shorter,
+                        span: lspan.merge(sspan),
+                    });
+                } else {
+                    self.unsupported("expected lifetime in where clause", self.peek_span());
+                    return None;
+                }
+            } else if let Some((target, tspan)) = self.expect_ident("where target") {
+                self.expect_tok(&RsTokenKind::Colon, ":")?;
+                if let RsTokenKind::Lifetime(lt) = self.peek().clone() {
+                    let lspan = self.bump().span;
+                    end = lspan;
+                    predicates.push(WherePredicate::TypeOutlives {
+                        target,
+                        lifetime: lt,
+                        span: tspan.merge(lspan),
+                    });
+                } else {
+                    let mut bounds = Vec::new();
+                    let first = self.parse_type()?;
+                    end = self.prev_span();
+                    bounds.push(first);
+                    while self.eat(&RsTokenKind::Plus).is_some() {
+                        if let RsTokenKind::Lifetime(lt) = self.peek().clone() {
+                            let lspan = self.bump().span;
+                            end = lspan;
+                            predicates.push(WherePredicate::TypeOutlives {
+                                target: target.clone(),
+                                lifetime: lt,
+                                span: tspan.merge(lspan),
+                            });
+                        } else {
+                            let b = self.parse_type()?;
+                            end = self.prev_span();
+                            bounds.push(b);
+                        }
+                    }
+                    predicates.push(WherePredicate::Implements {
+                        target,
+                        bounds,
+                        span: tspan.merge(end),
+                    });
+                }
+            } else {
+                break;
+            }
+
+            if self.eat(&RsTokenKind::Comma).is_none() {
+                break;
+            }
+            if self.pos == before {
+                break;
+            }
+        }
+
+        Some(WhereClause {
+            predicates,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_params(&mut self) -> Option<Vec<Param>> {
+        self.expect_tok(&RsTokenKind::LParen, "(")?;
+        let mut params = Vec::new();
+        while !matches!(self.peek(), RsTokenKind::RParen | RsTokenKind::Eof) {
+            let before = self.pos;
+            let start = self.peek_span();
+            if self.at_kw("self") {
+                self.bump();
+                params.push(Param::SelfParam {
+                    kind: SelfKind::Owned,
+                    span: start,
+                });
+            } else if self.at_kw("mut") && self.at_kw_at(1, "self") {
+                self.bump();
+                let end = self.bump().span;
+                params.push(Param::SelfParam {
+                    kind: SelfKind::OwnedMut,
+                    span: start.merge(end),
+                });
+            } else if *self.peek() == RsTokenKind::Amp && self.at_kw_at(1, "self") {
+                self.bump();
+                let end = self.bump().span;
+                params.push(Param::SelfParam {
+                    kind: SelfKind::Borrow,
+                    span: start.merge(end),
+                });
+            } else if *self.peek() == RsTokenKind::Amp
+                && self.at_kw_at(1, "mut")
+                && self.at_kw_at(2, "self")
+            {
+                self.bump();
+                self.bump();
+                let end = self.bump().span;
+                params.push(Param::SelfParam {
+                    kind: SelfKind::BorrowMut,
+                    span: start.merge(end),
+                });
+            } else {
+                let (name, name_span) = self.expect_ident("parameter name")?;
+                self.expect_tok(&RsTokenKind::Colon, ":")?;
+                let ty = self.parse_type()?;
+                let end = self.prev_span();
+                params.push(Param::Typed {
+                    name,
+                    name_span,
+                    ty,
+                    span: name_span.merge(end),
+                });
+            }
+            if self.eat(&RsTokenKind::Comma).is_none() {
+                break;
+            }
+            if self.pos == before {
+                break;
+            }
+        }
+        self.expect_tok(&RsTokenKind::RParen, ")")?;
+        Some(params)
+    }
+
+    fn parse_fn_or_sub(
+        &mut self,
+        docs: Vec<String>,
+        attrs: Vec<OpaqueAttr>,
+        visibility: Visibility,
+        is_async: bool,
+        start: Span,
+    ) -> Option<Item> {
+        self.eat_kw("fn")?;
+        let (name, name_span) = self.expect_ident("function name")?;
+        let generics = self.parse_generics();
+        let params = self.parse_params()?;
+        let ret = if let Some(arrow_span) = self.eat(&RsTokenKind::Arrow) {
+            Some((arrow_span, self.parse_type()?))
+        } else {
+            None
+        };
+        let where_clause = self.parse_where_clause();
+        let (body, end) = self.parse_stmt_block()?;
+
+        if let Some((returns_span, return_type)) = ret {
+            Some(Item::Function(FunctionDecl {
+                docs,
+                attrs,
+                visibility,
+                is_async,
+                name,
+                name_span,
+                generics,
+                params,
+                returns_span,
+                return_type,
+                where_clause,
+                body,
+                span: start.merge(end),
+            }))
+        } else {
+            Some(Item::Sub(SubDecl {
+                docs,
+                attrs,
+                visibility,
+                is_async,
+                name,
+                name_span,
+                generics,
+                params,
+                where_clause,
+                body,
+                span: start.merge(end),
+            }))
+        }
+    }
+
+    fn parse_struct(
+        &mut self,
+        docs: Vec<String>,
+        attrs: Vec<OpaqueAttr>,
+        visibility: Visibility,
+        start: Span,
+    ) -> Option<StructDecl> {
+        self.eat_kw("struct")?;
+        let (name, _) = self.expect_ident("struct name")?;
+        let generics = self.parse_generics();
+        let where_clause = self.parse_where_clause();
+        if matches!(self.peek(), RsTokenKind::LParen | RsTokenKind::Semicolon) {
+            self.unsupported("tuple and unit structs are not supported", self.peek_span());
+            return None;
+        }
+        self.expect_tok(&RsTokenKind::LBrace, "{")?;
+        let mut fields = Vec::new();
+        while !matches!(self.peek(), RsTokenKind::RBrace | RsTokenKind::Eof) {
+            let before = self.pos;
+            let (f_docs, f_attrs) = self.parse_outer_docs_and_attrs();
+            if matches!(self.peek(), RsTokenKind::RBrace | RsTokenKind::Eof) {
+                break;
+            }
+            let f_start = self.peek_span();
+            let f_vis = self.parse_visibility();
+            let (f_name, _) = self.expect_ident("struct field")?;
+            self.expect_tok(&RsTokenKind::Colon, ":")?;
+            let ty = self.parse_type()?;
+            let f_end = self.prev_span();
+            fields.push(StructField {
+                docs: f_docs,
+                attrs: f_attrs,
+                visibility: f_vis,
+                name: f_name,
+                ty,
+                span: f_start.merge(f_end),
+            });
+            if self.eat(&RsTokenKind::Comma).is_none() {
+                break;
+            }
+            if self.pos == before {
+                break;
+            }
+        }
+        let end = self.expect_tok(&RsTokenKind::RBrace, "}")?;
+        Some(StructDecl {
+            docs,
+            attrs,
+            visibility,
+            name,
+            generics,
+            where_clause,
+            fields,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_enum(
+        &mut self,
+        docs: Vec<String>,
+        attrs: Vec<OpaqueAttr>,
+        visibility: Visibility,
+        start: Span,
+    ) -> Option<EnumDecl> {
+        self.eat_kw("enum")?;
+        let (name, _) = self.expect_ident("enum name")?;
+        let generics = self.parse_generics();
+        let where_clause = self.parse_where_clause();
+        self.expect_tok(&RsTokenKind::LBrace, "{")?;
+        let mut variants = Vec::new();
+        while !matches!(self.peek(), RsTokenKind::RBrace | RsTokenKind::Eof) {
+            let before = self.pos;
+            let (v_docs, v_attrs) = self.parse_outer_docs_and_attrs();
+            if matches!(self.peek(), RsTokenKind::RBrace | RsTokenKind::Eof) {
+                break;
+            }
+            let (v_name, v_span) = self.expect_ident("enum variant")?;
+            let mut v_end = v_span;
+            let payload = if self.eat(&RsTokenKind::LParen).is_some() {
+                let mut tys = Vec::new();
+                while !matches!(self.peek(), RsTokenKind::RParen | RsTokenKind::Eof) {
+                    let inner_before = self.pos;
+                    tys.push(self.parse_type()?);
+                    if self.eat(&RsTokenKind::Comma).is_none() || self.pos == inner_before {
+                        break;
+                    }
+                }
+                v_end = self.expect_tok(&RsTokenKind::RParen, ")")?;
+                VariantPayload::Tuple(tys)
+            } else if self.eat(&RsTokenKind::LBrace).is_some() {
+                let mut sfields = Vec::new();
+                while !matches!(self.peek(), RsTokenKind::RBrace | RsTokenKind::Eof) {
+                    let inner_before = self.pos;
+                    let (fn_name, fn_span) = self.expect_ident("variant field")?;
+                    self.expect_tok(&RsTokenKind::Colon, ":")?;
+                    let ty = self.parse_type()?;
+                    let fe = self.prev_span();
+                    sfields.push(StructField {
+                        docs: Vec::new(),
+                        attrs: Vec::new(),
+                        visibility: Visibility::Private,
+                        name: fn_name,
+                        ty,
+                        span: fn_span.merge(fe),
+                    });
+                    if self.eat(&RsTokenKind::Comma).is_none() || self.pos == inner_before {
+                        break;
+                    }
+                }
+                v_end = self.expect_tok(&RsTokenKind::RBrace, "}")?;
+                VariantPayload::Struct(sfields)
+            } else {
+                VariantPayload::Unit
+            };
+            variants.push(EnumVariant {
+                docs: v_docs,
+                attrs: v_attrs,
+                name: v_name,
+                payload,
+                span: v_span.merge(v_end),
+            });
+            if self.eat(&RsTokenKind::Comma).is_none() || self.pos == before {
+                break;
+            }
+        }
+        let end = self.expect_tok(&RsTokenKind::RBrace, "}")?;
+        Some(EnumDecl {
+            docs,
+            attrs,
+            visibility,
+            name,
+            generics,
+            where_clause,
+            variants,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_trait(
+        &mut self,
+        docs: Vec<String>,
+        mut attrs: Vec<OpaqueAttr>,
+        visibility: Visibility,
+        start: Span,
+    ) -> Option<TraitDecl> {
+        self.eat_kw("trait")?;
+        let (name, _) = self.expect_ident("trait name")?;
+        let generics = self.parse_generics();
+        let where_clause = self.parse_where_clause();
+        self.expect_tok(&RsTokenKind::LBrace, "{")?;
+        let mut items = Vec::new();
+
+        while !matches!(self.peek(), RsTokenKind::RBrace | RsTokenKind::Eof) {
+            let before = self.pos;
+            let (item_docs_spanned, item_attrs) = self.parse_outer_docs_and_attrs();
+            if matches!(self.peek(), RsTokenKind::RBrace | RsTokenKind::Eof) {
+                break;
+            }
+            if let Some(t_span) = self.eat_kw("type") {
+                let (assoc_name, _) = self.expect_ident("associated type")?;
+                let semi = self.expect_tok(&RsTokenKind::Semicolon, ";")?;
+                items.push(TraitItem::AssocType {
+                    docs: item_docs_spanned,
+                    name: assoc_name,
+                    span: t_span.merge(semi),
+                });
+                continue;
+            }
+            let item_docs: Vec<String> = item_docs_spanned.into_iter().map(|(t, _)| t).collect();
+            let item_start = self.peek_span();
+            let is_async = self.eat_kw("async").is_some();
+            if self.eat_kw("fn").is_some() {
+                let (fn_name, name_span) = self.expect_ident("trait method")?;
+                let fn_generics = self.parse_generics();
+                let params = self.parse_params()?;
+                let ret = if let Some(arrow_span) = self.eat(&RsTokenKind::Arrow) {
+                    Some((arrow_span, self.parse_type()?))
+                } else {
+                    None
+                };
+                let fn_wc = self.parse_where_clause();
+                if let Some(semi) = self.eat(&RsTokenKind::Semicolon) {
+                    if let Some((returns_span, return_type)) = ret {
+                        items.push(TraitItem::FunctionSig(FunctionSig {
+                            docs: item_docs,
+                            attrs: item_attrs,
+                            is_async,
+                            name: fn_name,
+                            name_span,
+                            generics: fn_generics,
+                            params,
+                            returns_span,
+                            return_type,
+                            where_clause: fn_wc,
+                            span: item_start.merge(semi),
+                        }));
+                    } else {
+                        items.push(TraitItem::SubSig(SubSig {
+                            docs: item_docs,
+                            attrs: item_attrs,
+                            is_async,
+                            name: fn_name,
+                            name_span,
+                            generics: fn_generics,
+                            params,
+                            where_clause: fn_wc,
+                            span: item_start.merge(semi),
+                        }));
+                    }
+                } else {
+                    let (body, end) = self.parse_stmt_block()?;
+                    if let Some((returns_span, return_type)) = ret {
+                        items.push(TraitItem::Function(FunctionDecl {
+                            docs: item_docs,
+                            attrs: item_attrs,
+                            visibility: Visibility::Private,
+                            is_async,
+                            name: fn_name,
+                            name_span,
+                            generics: fn_generics,
+                            params,
+                            returns_span,
+                            return_type,
+                            where_clause: fn_wc,
+                            body,
+                            span: item_start.merge(end),
+                        }));
+                    } else {
+                        items.push(TraitItem::Sub(SubDecl {
+                            docs: item_docs,
+                            attrs: item_attrs,
+                            visibility: Visibility::Private,
+                            is_async,
+                            name: fn_name,
+                            name_span,
+                            generics: fn_generics,
+                            params,
+                            where_clause: fn_wc,
+                            body,
+                            span: item_start.merge(end),
+                        }));
+                    }
+                }
+            } else {
+                self.unsupported("unsupported trait item", self.peek_span());
+                return None;
+            }
+            if self.pos == before {
+                break;
+            }
+        }
+        let end = self.expect_tok(&RsTokenKind::RBrace, "}")?;
+
+        // Strip ONLY the first leading synthetic `#[allow(async_fn_in_trait)]` on async traits.
+        let has_async_fn = items.iter().any(|item| match item {
+            TraitItem::FunctionSig(f) => f.is_async,
+            TraitItem::SubSig(s) => s.is_async,
+            TraitItem::Function(f) => f.is_async,
+            TraitItem::Sub(s) => s.is_async,
+            TraitItem::AssocType { .. } => false,
+        });
+        if has_async_fn
+            && attrs.first().is_some_and(|a| {
+                !a.is_inner
+                    && a.raw_tokens
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect::<String>()
+                        == "allow(async_fn_in_trait)"
+            })
+        {
+            attrs.remove(0);
+        }
+
+        Some(TraitDecl {
+            docs,
+            attrs,
+            visibility,
+            name,
+            generics,
+            where_clause,
+            items,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_impl(&mut self, docs: Vec<String>, attrs: Vec<OpaqueAttr>) -> Option<ImplDecl> {
+        let start = self.eat_kw("impl")?;
+        let generics = self.parse_generics();
+        let first_type = self.parse_type()?;
+        let (trait_type, self_type) = if self.eat_kw("for").is_some() {
+            let target = self.parse_type()?;
+            (Some(first_type), target)
+        } else {
+            (None, first_type)
+        };
+        let where_clause = self.parse_where_clause();
+        self.expect_tok(&RsTokenKind::LBrace, "{")?;
+        let mut items = Vec::new();
+
+        while !matches!(self.peek(), RsTokenKind::RBrace | RsTokenKind::Eof) {
+            let before = self.pos;
+            let (item_docs_spanned, item_attrs) = self.parse_outer_docs_and_attrs();
+            if matches!(self.peek(), RsTokenKind::RBrace | RsTokenKind::Eof) {
+                break;
+            }
+            let item_start = self.peek_span();
+            let visibility = self.parse_visibility();
+            if let Some(t_span) = self.eat_kw("type") {
+                let (assoc_name, _) = self.expect_ident("associated type")?;
+                self.expect_tok(&RsTokenKind::Eq, "=")?;
+                let ty = self.parse_type()?;
+                let semi = self.expect_tok(&RsTokenKind::Semicolon, ";")?;
+                items.push(ImplItem::AssocType {
+                    docs: item_docs_spanned,
+                    name: assoc_name,
+                    ty,
+                    span: t_span.merge(semi),
+                });
+                continue;
+            }
+            let item_docs: Vec<String> = item_docs_spanned.into_iter().map(|(t, _)| t).collect();
+            let is_async = self.eat_kw("async").is_some();
+            if self.at_kw("fn") {
+                match self
+                    .parse_fn_or_sub(item_docs, item_attrs, visibility, is_async, item_start)?
+                {
+                    Item::Function(f) => items.push(ImplItem::Function(f)),
+                    Item::Sub(s) => items.push(ImplItem::Sub(s)),
+                    _ => {}
+                }
+            } else {
+                self.unsupported("unsupported impl item", self.peek_span());
+                return None;
+            }
+            if self.pos == before {
+                break;
+            }
+        }
+        let end = self.expect_tok(&RsTokenKind::RBrace, "}")?;
+        Some(ImplDecl {
+            docs,
+            attrs,
+            generics,
+            trait_type,
+            self_type,
+            where_clause,
+            items,
+            span: start.merge(end),
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Statements
+    // -------------------------------------------------------------------------
+
+    fn parse_stmt_block(&mut self) -> Option<(Vec<Stmt>, Span)> {
+        let start = self.expect_tok(&RsTokenKind::LBrace, "{")?;
+        let mut stmts = Vec::new();
+        while !matches!(self.peek(), RsTokenKind::RBrace | RsTokenKind::Eof) {
+            let before = self.pos;
+            if let RsTokenKind::DocComment { .. } = self.peek() {
+                self.bump();
+                continue;
+            }
+            let stmt = self.parse_stmt()?;
+            stmts.push(stmt);
+            if self.pos == before {
+                break;
+            }
+        }
+        let end = self.expect_tok(&RsTokenKind::RBrace, "}")?;
+        Some((stmts, start.merge(end)))
+    }
+
+    fn parse_stmt(&mut self) -> Option<Stmt> {
+        if !self.enter_depth(self.peek_span()) {
+            return None;
+        }
+        let res = self.parse_stmt_inner();
+        self.exit_depth();
+        res
+    }
+
+    fn parse_stmt_inner(&mut self) -> Option<Stmt> {
+        // Reject unsupported statement-level keywords immediately with exact spans.
+        for &(kw, desc) in &[
+            ("unsafe", "unsafe blocks are not supported"),
+            ("loop", "loop statements are not supported"),
+            ("break", "break statements are not supported"),
+            ("continue", "continue statements are not supported"),
+            ("const", "const items are not supported"),
+            ("static", "static items are not supported"),
+            ("extern", "extern items are not supported"),
+            ("mod", "nested mod declarations are not supported"),
+        ] {
+            if self.at_kw(kw) {
+                let sp = self.bump().span;
+                self.unsupported(desc, sp);
+                return None;
+            }
+        }
+        if matches!(self.peek(), RsTokenKind::Lifetime(_)) && *self.peek_at(1) == RsTokenKind::Colon
+        {
+            let sp = self.bump().span;
+            self.unsupported("labeled blocks/loops are not supported", sp);
+            return None;
+        }
+
+        // Lexical borrow block: `{ let ident = &expr; stmts... }` / `{ let ident = &mut expr; stmts... }`
+        if *self.peek() == RsTokenKind::LBrace {
+            return self.parse_using_borrow_block().map(Stmt::Using);
+        }
+        if self.at_kw("let") {
+            return self.parse_let().map(Stmt::Dim);
+        }
+        if self.at_kw("return") {
+            return self.parse_return();
+        }
+        if self.at_kw("if") {
+            return self.parse_if().map(Stmt::If);
+        }
+        if self.at_kw("while") {
+            return self.parse_while().map(Stmt::While);
+        }
+        if self.at_kw("for") {
+            return self.parse_for().map(Stmt::For);
+        }
+        if self.at_kw("match") {
+            return self.parse_match().map(Stmt::Match);
+        }
+
+        let start = self.peek_span();
+        let expr = self.parse_expr(true)?;
+        let assign_op = match self.peek() {
+            RsTokenKind::Eq => Some(AssignOp::Assign),
+            RsTokenKind::PlusEq => Some(AssignOp::AddAssign),
+            RsTokenKind::MinusEq => Some(AssignOp::SubAssign),
+            RsTokenKind::StarEq => Some(AssignOp::MulAssign),
+            RsTokenKind::SlashEq => Some(AssignOp::DivAssign),
+            RsTokenKind::PercentEq => Some(AssignOp::RemAssign),
+            _ => None,
+        };
+        if let Some(op) = assign_op {
+            self.bump();
+            let value = self.parse_expr(true)?;
+            let semi = self.expect_tok(&RsTokenKind::Semicolon, ";")?;
+            return Some(Stmt::Assign {
+                target: expr,
+                op,
+                value,
+                span: start.merge(semi),
+            });
+        }
+
+        if let Some(semi) = self.eat(&RsTokenKind::Semicolon) {
+            Some(Stmt::Expr {
+                expr,
+                span: start.merge(semi),
+            })
+        } else {
+            self.unsupported(
+                "implicit tail expressions without `;` or `return` are not supported",
+                start.merge(self.prev_span()),
+            );
+            None
+        }
+    }
+
+    fn parse_using_borrow_block(&mut self) -> Option<UsingStmt> {
+        let block_start = self.expect_tok(&RsTokenKind::LBrace, "{")?;
+        if !self.at_kw("let") {
+            self.unsupported(
+                "bare `{ ... }` blocks are only supported as `Using Borrow` scopes (`{ let x = &[mut] e; ... }`)",
+                block_start,
+            );
+            return None;
+        }
+        self.bump(); // `let`
+        if self.at_kw("mut") {
+            self.unsupported(
+                "`Using Borrow` block binding must be `let ident = &[mut] expr;`, not `let mut`",
+                self.peek_span(),
+            );
+            return None;
+        }
+        let (binding, binding_span) = self.expect_ident("Using Borrow binding")?;
+        if self.eat(&RsTokenKind::Eq).is_none() {
+            self.unsupported(
+                "bare `{ ... }` blocks are only supported as `Using Borrow` scopes (`{ let x = &[mut] e; ... }`)",
+                block_start,
+            );
+            return None;
+        }
+        if self.eat(&RsTokenKind::Amp).is_none() {
+            self.unsupported(
+                "bare `{ ... }` blocks are only supported as `Using Borrow` scopes (`{ let x = &[mut] e; ... }`)",
+                block_start,
+            );
+            return None;
+        }
+        let is_mutable = self.eat_kw("mut").is_some();
+        let target = self.parse_expr(true)?;
+        self.expect_tok(&RsTokenKind::Semicolon, ";")?;
+
+        let mut body = Vec::new();
+        while !matches!(self.peek(), RsTokenKind::RBrace | RsTokenKind::Eof) {
+            let before = self.pos;
+            body.push(self.parse_stmt()?);
+            if self.pos == before {
+                break;
+            }
+        }
+        let block_end = self.expect_tok(&RsTokenKind::RBrace, "}")?;
+        Some(UsingStmt {
+            is_mutable,
+            binding,
+            binding_span,
+            target,
+            body,
+            span: block_start.merge(block_end),
+        })
+    }
+
+    fn parse_let(&mut self) -> Option<DimStmt> {
+        let start = self.eat_kw("let")?;
+        let is_mutable = self.eat_kw("mut").is_some();
+        let pattern = self.parse_pattern()?;
+        let ty = if self.eat(&RsTokenKind::Colon).is_some() {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        if self.eat(&RsTokenKind::Eq).is_none() {
+            self.unsupported(
+                "uninitialized `let` bindings without `= expr` are not supported",
+                start,
+            );
+            return None;
+        }
+        let value = self.parse_expr(true)?;
+        let semi = self.expect_tok(&RsTokenKind::Semicolon, ";")?;
+        Some(DimStmt {
+            is_mutable,
+            pattern,
+            ty,
+            value,
+            span: start.merge(semi),
+        })
+    }
+
+    fn parse_return(&mut self) -> Option<Stmt> {
+        let start = self.eat_kw("return")?;
+        let value = if *self.peek() == RsTokenKind::Semicolon {
+            None
+        } else {
+            Some(self.parse_expr(true)?)
+        };
+        let semi = self.expect_tok(&RsTokenKind::Semicolon, ";")?;
+        Some(Stmt::Return {
+            value,
+            span: start.merge(semi),
+        })
+    }
+
+    fn parse_if(&mut self) -> Option<IfStmt> {
+        let start = self.eat_kw("if")?;
+        if self.at_kw("let") {
+            let sp = self.bump().span;
+            self.unsupported("`if let` statements are not supported", start.merge(sp));
+            return None;
+        }
+        let condition = unwrap_synthetic_header_paren(self.parse_expr(false)?);
+        let (then_body, mut end) = self.parse_stmt_block()?;
+        let mut else_if_branches = Vec::new();
+        let mut else_body = None;
+
+        while self.eat_kw("else").is_some() {
+            if self.eat_kw("if").is_some() {
+                if self.at_kw("let") {
+                    let sp = self.bump().span;
+                    self.unsupported("`else if let` is not supported", sp);
+                    return None;
+                }
+                let cond = unwrap_synthetic_header_paren(self.parse_expr(false)?);
+                let (body, e) = self.parse_stmt_block()?;
+                end = e;
+                else_if_branches.push((cond, body));
+            } else {
+                let (body, e) = self.parse_stmt_block()?;
+                end = e;
+                else_body = Some(body);
+                break;
+            }
+        }
+
+        Some(IfStmt {
+            condition,
+            then_body,
+            else_if_branches,
+            else_body,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_while(&mut self) -> Option<WhileStmt> {
+        let start = self.eat_kw("while")?;
+        if self.eat_kw("let").is_some() {
+            let pattern = self.parse_pattern()?;
+            self.expect_tok(&RsTokenKind::Eq, "=")?;
+            let expr = unwrap_synthetic_header_paren(self.parse_expr(false)?);
+            let (body, end) = self.parse_stmt_block()?;
+            Some(WhileStmt::WhileLet {
+                pattern,
+                expr,
+                body,
+                span: start.merge(end),
+            })
+        } else {
+            let condition = unwrap_synthetic_header_paren(self.parse_expr(false)?);
+            let (body, end) = self.parse_stmt_block()?;
+            Some(WhileStmt::Condition {
+                condition,
+                body,
+                span: start.merge(end),
+            })
+        }
+    }
+
+    fn parse_for(&mut self) -> Option<ForStmt> {
+        let start = self.eat_kw("for")?;
+        let pattern = self.parse_pattern()?;
+        if self.eat_kw("in").is_none() {
+            self.unsupported("expected `in` in `for` loop", self.peek_span());
+            return None;
+        }
+        let iter = unwrap_synthetic_header_paren(self.parse_expr(false)?);
+        let (body, end) = self.parse_stmt_block()?;
+        Some(ForStmt {
+            pattern,
+            iter,
+            body,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_match(&mut self) -> Option<MatchStmt> {
+        let start = self.eat_kw("match")?;
+        let scrutinee = unwrap_synthetic_header_paren(self.parse_expr(false)?);
+        self.expect_tok(&RsTokenKind::LBrace, "{")?;
+        let mut arms = Vec::new();
+        while !matches!(self.peek(), RsTokenKind::RBrace | RsTokenKind::Eof) {
+            let before = self.pos;
+            let arm_start = self.peek_span();
+            let pattern = self.parse_pattern()?;
+            let guard = if self.eat_kw("if").is_some() {
+                Some(self.parse_expr(false)?)
+            } else {
+                None
+            };
+            self.expect_tok(&RsTokenKind::FatArrow, "=>")?;
+            let (body, arm_end) = if *self.peek() == RsTokenKind::LBrace {
+                self.parse_stmt_block()?
+            } else {
+                self.unsupported(
+                    "match arms must use block bodies `{ ... }`",
+                    self.peek_span(),
+                );
+                return None;
+            };
+            let _ = self.eat(&RsTokenKind::Comma);
+            arms.push(CaseArm {
+                pattern,
+                guard,
+                body,
+                span: arm_start.merge(arm_end),
+            });
+            if self.pos == before {
+                break;
+            }
+        }
+        let end = self.expect_tok(&RsTokenKind::RBrace, "}")?;
+        Some(MatchStmt {
+            scrutinee,
+            arms,
+            span: start.merge(end),
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Types
+    // -------------------------------------------------------------------------
+
+    fn parse_type(&mut self) -> Option<TypeExpr> {
+        if !self.enter_depth(self.peek_span()) {
+            return None;
+        }
+        let res = self.parse_type_inner();
+        self.exit_depth();
+        res
+    }
+
+    fn parse_type_inner(&mut self) -> Option<TypeExpr> {
+        let start = self.peek_span();
+        if self.at_kw("dyn") {
+            let sp = self.bump().span;
+            self.unsupported("trait objects (`dyn Trait`) are not supported", sp);
+            return None;
+        }
+        if self.at_kw("impl") {
+            let sp = self.bump().span;
+            self.unsupported("existential `impl Trait` types are not supported", sp);
+            return None;
+        }
+        if *self.peek() == RsTokenKind::Star {
+            let sp = self.bump().span;
+            self.unsupported("raw pointers (`*const`/`*mut`) are not supported", sp);
+            return None;
+        }
+        if let RsTokenKind::Lifetime(lt) = self.peek().clone() {
+            let sp = self.bump().span;
+            return Some(TypeExpr::Lifetime { name: lt, span: sp });
+        }
+        if self.eat(&RsTokenKind::Amp).is_some() {
+            let lifetime = if let RsTokenKind::Lifetime(lt) = self.peek().clone() {
+                self.bump();
+                Some(lt)
+            } else {
+                None
+            };
+            let is_mutable = self.eat_kw("mut").is_some();
+            let inner = self.parse_type()?;
+            let end = self.prev_span();
+            return Some(TypeExpr::Borrow {
+                lifetime,
+                is_mutable,
+                inner: Box::new(inner),
+                span: start.merge(end),
+            });
+        }
+        if self.eat(&RsTokenKind::LParen).is_some() {
+            if let Some(rp) = self.eat(&RsTokenKind::RParen) {
+                return Some(TypeExpr::Unit {
+                    span: start.merge(rp),
+                });
+            }
+            let first = self.parse_type()?;
+            if self.eat(&RsTokenKind::Comma).is_some() {
+                let mut elems = vec![first];
+                while !matches!(self.peek(), RsTokenKind::RParen | RsTokenKind::Eof) {
+                    let before = self.pos;
+                    elems.push(self.parse_type()?);
+                    if self.eat(&RsTokenKind::Comma).is_none() || self.pos == before {
+                        break;
+                    }
+                }
+                let rp = self.expect_tok(&RsTokenKind::RParen, ")")?;
+                return Some(TypeExpr::Tuple {
+                    elems,
+                    span: start.merge(rp),
+                });
+            }
+            let _ = self.expect_tok(&RsTokenKind::RParen, ")")?;
+            return Some(first);
+        }
+        if self.eat(&RsTokenKind::LBracket).is_some() {
+            let elem = self.parse_type()?;
+            if *self.peek() == RsTokenKind::Semicolon {
+                self.unsupported("fixed-size array types `[T; N]` are not supported", start);
+                return None;
+            }
+            let rb = self.expect_tok(&RsTokenKind::RBracket, "]")?;
+            return Some(TypeExpr::Slice {
+                elem: Box::new(elem),
+                span: start.merge(rb),
+            });
+        }
+
+        let (first, mut end) = self.expect_ident("type")?;
+        let mut segments = vec![first];
+        while self.eat(&RsTokenKind::ColonColon).is_some() {
+            let (seg, s) = self.expect_ident("type path segment")?;
+            segments.push(seg);
+            end = s;
+        }
+        let mut args = Vec::new();
+        if self.eat(&RsTokenKind::Lt).is_some() {
+            while !self.at_type_gt() && !self.at_eof() {
+                let before = self.pos;
+                args.push(self.parse_type()?);
+                if self.eat(&RsTokenKind::Comma).is_none() || self.pos == before {
+                    break;
+                }
+            }
+            end = self.eat_type_gt()?;
+        }
+        Some(TypeExpr::Path {
+            segments,
+            args,
+            span: start.merge(end),
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Patterns
+    // -------------------------------------------------------------------------
+
+    fn parse_pattern(&mut self) -> Option<Pattern> {
+        if !self.enter_depth(self.peek_span()) {
+            return None;
+        }
+        let res = self.parse_pattern_inner();
+        self.exit_depth();
+        res
+    }
+
+    fn parse_pattern_inner(&mut self) -> Option<Pattern> {
+        let start = self.peek_span();
+        if self.at_kw("ref") {
+            let sp = self.bump().span;
+            self.unsupported("`ref` / `ref mut` patterns are not supported", sp);
+            return None;
+        }
+        match self.peek().clone() {
+            RsTokenKind::Underscore => {
+                self.bump();
+                Some(Pattern::Wildcard { span: start })
+            }
+            RsTokenKind::IntLit(raw)
+            | RsTokenKind::FloatLit(raw)
+            | RsTokenKind::StringLit(raw)
+            | RsTokenKind::CharLit(raw) => {
+                self.bump();
+                Some(Pattern::Literal { raw, span: start })
+            }
+            RsTokenKind::BoolLit(b) => {
+                self.bump();
+                Some(Pattern::Literal {
+                    raw: if b {
+                        String::from("true")
+                    } else {
+                        String::from("false")
+                    },
+                    span: start,
+                })
+            }
+            RsTokenKind::LParen => {
+                self.bump();
+                let mut elems = Vec::new();
+                while !matches!(self.peek(), RsTokenKind::RParen | RsTokenKind::Eof) {
+                    let before = self.pos;
+                    elems.push(self.parse_pattern()?);
+                    if self.eat(&RsTokenKind::Comma).is_none() || self.pos == before {
+                        break;
+                    }
+                }
+                let rp = self.expect_tok(&RsTokenKind::RParen, ")")?;
+                Some(Pattern::Tuple {
+                    elems,
+                    span: start.merge(rp),
+                })
+            }
+            RsTokenKind::Ident(ref s) if s == "mut" => {
+                self.bump();
+                let (name, nspan) = self.expect_ident("mutable pattern")?;
+                Some(Pattern::Ident {
+                    is_mutable: true,
+                    name,
+                    span: start.merge(nspan),
+                })
+            }
+            RsTokenKind::Ident(first) => {
+                let first_span = self.bump().span;
+                if !self.check_vr_ident(&first, first_span) {
+                    return None;
+                }
+                let mut segs = vec![(first.clone(), first_span)];
+                let mut end = first_span;
+                while self.eat(&RsTokenKind::ColonColon).is_some() {
+                    let (seg, s) = self.expect_ident("pattern path segment")?;
+                    segs.push((seg, s));
+                    end = s;
+                }
+                if self.eat(&RsTokenKind::LParen).is_some() {
+                    let mut elems = Vec::new();
+                    while !matches!(self.peek(), RsTokenKind::RParen | RsTokenKind::Eof) {
+                        let before = self.pos;
+                        elems.push(self.parse_pattern()?);
+                        if self.eat(&RsTokenKind::Comma).is_none() || self.pos == before {
+                            break;
+                        }
+                    }
+                    let rp = self.expect_tok(&RsTokenKind::RParen, ")")?;
+                    let path = segs.into_iter().map(|(s, _)| s).collect();
+                    return Some(Pattern::TupleVariant {
+                        path,
+                        elems,
+                        span: first_span.merge(rp),
+                    });
+                }
+                let is_variant_like =
+                    segs.len() > 1 || first.chars().next().is_some_and(char::is_uppercase);
+                if is_variant_like {
+                    Some(Pattern::Path {
+                        segments: segs,
+                        span: first_span.merge(end),
+                    })
+                } else {
+                    Some(Pattern::Ident {
+                        is_mutable: false,
+                        name: first,
+                        span: first_span,
+                    })
+                }
+            }
+            _ => {
+                self.unsupported("unsupported pattern", start);
+                None
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Expressions
+    // -------------------------------------------------------------------------
+
+    fn parse_expr(&mut self, allow_struct_lit: bool) -> Option<Expr> {
+        if !self.enter_depth(self.peek_span()) {
+            return None;
+        }
+        let res = self.parse_expr_inner(allow_struct_lit);
+        self.exit_depth();
+        res
+    }
+
+    fn parse_expr_inner(&mut self, allow_struct_lit: bool) -> Option<Expr> {
+        // Reject value-position unsupported Rust constructs.
+        for &(kw, desc) in &[
+            ("unsafe", "unsafe blocks are not supported"),
+            ("async", "async blocks/closures are not supported"),
+            ("if", "value-position `if` expressions are not supported"),
+            (
+                "match",
+                "value-position `match` expressions are not supported",
+            ),
+            ("loop", "`loop` expressions are not supported"),
+            (
+                "while",
+                "value-position `while` expressions are not supported",
+            ),
+            ("for", "value-position `for` expressions are not supported"),
+        ] {
+            if self.at_kw(kw) {
+                let sp = self.bump().span;
+                self.unsupported(desc, sp);
+                return None;
+            }
+        }
+        if *self.peek() == RsTokenKind::LBrace {
+            let sp = self.bump().span;
+            self.unsupported(
+                "value-position `{ ... }` block expressions are not supported",
+                sp,
+            );
+            return None;
+        }
+
+        // Closures: `[move] || ...` or `[move] |params| ...`
+        if self.at_kw("move")
+            && matches!(self.peek_at(1), RsTokenKind::Pipe | RsTokenKind::PipePipe)
+        {
+            let start = self.bump().span;
+            return self.parse_closure(true, start).map(Expr::Closure);
+        }
+        if matches!(self.peek(), RsTokenKind::Pipe | RsTokenKind::PipePipe) {
+            let start = self.peek_span();
+            return self.parse_closure(false, start).map(Expr::Closure);
+        }
+
+        self.parse_range(allow_struct_lit)
+    }
+
+    fn parse_closure(&mut self, is_move: bool, start: Span) -> Option<ClosureExpr> {
+        let mut params = Vec::new();
+        if self.eat(&RsTokenKind::PipePipe).is_none() {
+            self.expect_tok(&RsTokenKind::Pipe, "|")?;
+            while !matches!(self.peek(), RsTokenKind::Pipe | RsTokenKind::Eof) {
+                let before = self.pos;
+                let (name, nspan) = self.expect_ident("closure param")?;
+                let mut end = nspan;
+                let ty = if self.eat(&RsTokenKind::Colon).is_some() {
+                    let t = self.parse_type()?;
+                    end = self.prev_span();
+                    Some(t)
+                } else {
+                    None
+                };
+                params.push(ClosureParam {
+                    name,
+                    ty,
+                    span: nspan.merge(end),
+                });
+                if self.eat(&RsTokenKind::Comma).is_none() || self.pos == before {
+                    break;
+                }
+            }
+            self.expect_tok(&RsTokenKind::Pipe, "|")?;
+        }
+
+        if self.eat(&RsTokenKind::Arrow).is_some() {
+            let return_type = self.parse_type()?;
+            let (body, end) = self.parse_stmt_block()?;
+            return Some(ClosureExpr {
+                is_move,
+                params,
+                kind: ClosureKind::BlockFunction { return_type, body },
+                span: start.merge(end),
+            });
+        }
+        if *self.peek() == RsTokenKind::LBrace {
+            let (body, end) = self.parse_stmt_block()?;
+            return Some(ClosureExpr {
+                is_move,
+                params,
+                kind: ClosureKind::Sub(body),
+                span: start.merge(end),
+            });
+        }
+        let body = self.parse_expr(true)?;
+        let end = self.prev_span();
+        Some(ClosureExpr {
+            is_move,
+            params,
+            kind: ClosureKind::ExprFunction(Box::new(body)),
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_range(&mut self, allow_struct_lit: bool) -> Option<Expr> {
+        if matches!(self.peek(), RsTokenKind::DotDot | RsTokenKind::DotDotEq) {
+            let inclusive = *self.peek() == RsTokenKind::DotDotEq;
+            let start = self.bump().span;
+            let end_expr = if self.starts_expr() {
+                Some(Box::new(self.parse_binary(1, allow_struct_lit)?))
+            } else {
+                None
+            };
+            let end = self.prev_span();
+            return Some(Expr::Range {
+                start: None,
+                end: end_expr,
+                inclusive,
+                span: start.merge(end),
+            });
+        }
+        let start = self.peek_span();
+        let left = self.parse_binary(1, allow_struct_lit)?;
+        if matches!(self.peek(), RsTokenKind::DotDot | RsTokenKind::DotDotEq) {
+            let inclusive = *self.peek() == RsTokenKind::DotDotEq;
+            self.bump();
+            let end_expr = if self.starts_expr() {
+                Some(Box::new(self.parse_binary(1, allow_struct_lit)?))
+            } else {
+                None
+            };
+            let end = self.prev_span();
+            return Some(Expr::Range {
+                start: Some(Box::new(left)),
+                end: end_expr,
+                inclusive,
+                span: start.merge(end),
+            });
+        }
+        Some(left)
+    }
+
+    fn starts_expr(&self) -> bool {
+        matches!(
+            self.peek(),
+            RsTokenKind::Ident(_)
+                | RsTokenKind::IntLit(_)
+                | RsTokenKind::FloatLit(_)
+                | RsTokenKind::StringLit(_)
+                | RsTokenKind::CharLit(_)
+                | RsTokenKind::BoolLit(_)
+                | RsTokenKind::LParen
+                | RsTokenKind::Minus
+                | RsTokenKind::Bang
+                | RsTokenKind::Star
+                | RsTokenKind::Amp
+                | RsTokenKind::Pipe
+                | RsTokenKind::PipePipe
+        )
+    }
+
+    fn parse_binary(&mut self, min_prec: u8, allow_struct_lit: bool) -> Option<Expr> {
+        let start = self.peek_span();
+        let mut lhs = self.parse_unary(allow_struct_lit)?;
+        while let Some((op, prec)) = peek_rs_binary_op(self.peek()) {
+            if prec < min_prec {
+                break;
+            }
+            self.bump();
+            let rhs = self.parse_binary(prec + 1, allow_struct_lit)?;
+            let end = self.prev_span();
+            lhs = Expr::Binary {
+                left: Box::new(lhs),
+                op,
+                right: Box::new(rhs),
+                span: start.merge(end),
+            };
+        }
+        Some(lhs)
+    }
+
+    fn parse_unary(&mut self, allow_struct_lit: bool) -> Option<Expr> {
+        let start = self.peek_span();
+        if self.eat(&RsTokenKind::Amp).is_some() {
+            if !self.enter_depth(start) {
+                return None;
+            }
+            let is_mutable = self.eat_kw("mut").is_some();
+            let inner = self.parse_unary(allow_struct_lit);
+            self.exit_depth();
+            let inner = inner?;
+            let end = self.prev_span();
+            return Some(Expr::Borrow {
+                is_mutable,
+                inner: Box::new(inner),
+                span: start.merge(end),
+            });
+        }
+        let op = match self.peek() {
+            RsTokenKind::Minus => Some(UnaryOp::Neg),
+            RsTokenKind::Bang => Some(UnaryOp::Not),
+            RsTokenKind::Star => Some(UnaryOp::Deref),
+            _ => None,
+        };
+        if let Some(op) = op {
+            if !self.enter_depth(start) {
+                return None;
+            }
+            self.bump();
+            let inner = self.parse_unary(allow_struct_lit);
+            self.exit_depth();
+            let inner = inner?;
+            let end = self.prev_span();
+            return Some(Expr::Unary {
+                op,
+                inner: Box::new(inner),
+                span: start.merge(end),
+            });
+        }
+        self.parse_postfix(allow_struct_lit)
+    }
+
+    fn parse_postfix(&mut self, allow_struct_lit: bool) -> Option<Expr> {
+        let start = self.peek_span();
+        let mut expr = self.parse_primary(allow_struct_lit)?;
+        loop {
+            match self.peek() {
+                RsTokenKind::Dot => {
+                    let dot_span = self.bump().span;
+                    match self.peek().clone() {
+                        RsTokenKind::Ident(name) => {
+                            let name_span = self.bump().span;
+                            if name == "await" {
+                                expr = Expr::Await {
+                                    inner: Box::new(expr),
+                                    await_span: dot_span.merge(name_span),
+                                    span: start.merge(name_span),
+                                };
+                            } else {
+                                if !self.check_vr_ident(&name, name_span) {
+                                    return None;
+                                }
+                                if self.eat(&RsTokenKind::LParen).is_some() {
+                                    let args = self.parse_arg_list()?;
+                                    let end = self.prev_span();
+                                    expr = Expr::MethodCall {
+                                        receiver: Box::new(expr),
+                                        method: name,
+                                        method_span: name_span,
+                                        args,
+                                        span: start.merge(end),
+                                    };
+                                } else {
+                                    expr = Expr::Field {
+                                        base: Box::new(expr),
+                                        field: name,
+                                        field_span: name_span,
+                                        span: start.merge(name_span),
+                                    };
+                                }
+                            }
+                        }
+                        RsTokenKind::IntLit(idx) => {
+                            let idx_span = self.bump().span;
+                            expr = Expr::Field {
+                                base: Box::new(expr),
+                                field: idx,
+                                field_span: idx_span,
+                                span: start.merge(idx_span),
+                            };
+                        }
+                        _ => {
+                            self.unsupported(
+                                "expected field or method after `.`",
+                                self.peek_span(),
+                            );
+                            return None;
+                        }
+                    }
+                }
+                RsTokenKind::Question => {
+                    let qmark_span = self.bump().span;
+                    expr = Expr::Try {
+                        inner: Box::new(expr),
+                        qmark_span,
+                        span: start.merge(qmark_span),
+                    };
+                }
+                RsTokenKind::LParen => {
+                    self.bump();
+                    let args = self.parse_arg_list()?;
+                    let end = self.prev_span();
+                    let call_span = start.merge(end);
+                    // Recognize Visual Rust concurrency shims cleanly.
+                    if let Some(shim) = recognize_concurrency_shim(&expr, &args, call_span) {
+                        expr = shim;
+                    } else {
+                        expr = Expr::Call {
+                            callee: Box::new(expr),
+                            args,
+                            span: call_span,
+                        };
+                    }
+                }
+                RsTokenKind::LBracket => {
+                    self.bump();
+                    let index = self.parse_expr(true)?;
+                    let rb = self.expect_tok(&RsTokenKind::RBracket, "]")?;
+                    expr = Expr::Index {
+                        receiver: Box::new(expr),
+                        index: Box::new(index),
+                        span: start.merge(rb),
+                    };
+                }
+                _ => break,
+            }
+        }
+        Some(expr)
+    }
+
+    fn parse_arg_list(&mut self) -> Option<Vec<Expr>> {
+        let mut args = Vec::new();
+        while !matches!(self.peek(), RsTokenKind::RParen | RsTokenKind::Eof) {
+            let before = self.pos;
+            args.push(self.parse_expr(true)?);
+            if self.eat(&RsTokenKind::Comma).is_none() || self.pos == before {
+                break;
+            }
+        }
+        self.expect_tok(&RsTokenKind::RParen, ")")?;
+        Some(args)
+    }
+
+    fn parse_primary(&mut self, allow_struct_lit: bool) -> Option<Expr> {
+        if self.is_macro_start() {
+            return self.parse_opaque_macro().map(Expr::OpaqueMacro);
+        }
+        let start = self.peek_span();
+        match self.peek().clone() {
+            RsTokenKind::RawIdent(_) => {
+                let sp = self.bump().span;
+                self.unsupported("raw identifiers (`r#...`) are not supported", sp);
+                None
+            }
+            RsTokenKind::ByteLit(_) => {
+                let sp = self.bump().span;
+                self.unsupported("byte literals (`b'...'`/`b\"...\"`) are not supported", sp);
+                None
+            }
+            RsTokenKind::IntLit(raw)
+            | RsTokenKind::FloatLit(raw)
+            | RsTokenKind::StringLit(raw)
+            | RsTokenKind::CharLit(raw) => {
+                self.bump();
+                Some(Expr::Literal { raw, span: start })
+            }
+            RsTokenKind::BoolLit(b) => {
+                self.bump();
+                Some(Expr::Literal {
+                    raw: if b {
+                        String::from("true")
+                    } else {
+                        String::from("false")
+                    },
+                    span: start,
+                })
+            }
+            RsTokenKind::LParen => {
+                self.bump();
+                if let Some(rp) = self.eat(&RsTokenKind::RParen) {
+                    return Some(Expr::Tuple {
+                        elems: Vec::new(),
+                        span: start.merge(rp),
+                    });
+                }
+                let first = self.parse_expr(true)?;
+                if self.eat(&RsTokenKind::Comma).is_some() {
+                    let mut elems = vec![first];
+                    while !matches!(self.peek(), RsTokenKind::RParen | RsTokenKind::Eof) {
+                        let before = self.pos;
+                        elems.push(self.parse_expr(true)?);
+                        if self.eat(&RsTokenKind::Comma).is_none() || self.pos == before {
+                            break;
+                        }
+                    }
+                    let rp = self.expect_tok(&RsTokenKind::RParen, ")")?;
+                    return Some(Expr::Tuple {
+                        elems,
+                        span: start.merge(rp),
+                    });
+                }
+                let rp = self.expect_tok(&RsTokenKind::RParen, ")")?;
+                Some(Expr::Paren {
+                    inner: Box::new(first),
+                    span: start.merge(rp),
+                })
+            }
+            RsTokenKind::Ident(first) => {
+                let first_span = self.bump().span;
+                let mut segments = vec![(first.clone(), first_span)];
+                let mut end = first_span;
+                while self.eat(&RsTokenKind::ColonColon).is_some() {
+                    let (seg, s) = self.expect_ident_raw("path segment")?;
+                    segments.push((seg, s));
+                    end = s;
+                }
+                let is_concurrency_shim_path = {
+                    let names: Vec<&str> = segments.iter().map(|(s, _)| s.as_str()).collect();
+                    matches!(
+                        names.as_slice(),
+                        ["std", "sync", "mpsc", "channel"]
+                            | ["std", "sync", "mpsc", "sync_channel"]
+                            | ["std", "thread", "spawn"]
+                    )
+                };
+                if !is_concurrency_shim_path {
+                    for (seg, sp) in &segments {
+                        if !self.check_vr_ident(seg, *sp) {
+                            return None;
+                        }
+                    }
+                }
+                if allow_struct_lit && *self.peek() == RsTokenKind::LBrace {
+                    self.bump();
+                    let mut fields = Vec::new();
+                    while !matches!(self.peek(), RsTokenKind::RBrace | RsTokenKind::Eof) {
+                        let before = self.pos;
+                        let (fname, fspan) = self.expect_ident("struct field")?;
+                        if self.eat(&RsTokenKind::Colon).is_some() {
+                            let val = self.parse_expr(true)?;
+                            let fend = self.prev_span();
+                            fields.push((fname, Some(val), fspan.merge(fend)));
+                        } else {
+                            fields.push((fname, None, fspan));
+                        }
+                        if self.eat(&RsTokenKind::Comma).is_none() || self.pos == before {
+                            break;
+                        }
+                    }
+                    let rb = self.expect_tok(&RsTokenKind::RBrace, "}")?;
+                    return Some(Expr::StructLit {
+                        path: segments,
+                        fields,
+                        span: start.merge(rb),
+                    });
+                }
+                if segments.len() == 1 {
+                    Some(Expr::Ident {
+                        name: first,
+                        span: first_span,
+                    })
+                } else {
+                    Some(Expr::Path {
+                        segments,
+                        span: start.merge(end),
+                    })
+                }
+            }
+            _ => {
+                self.unsupported("unsupported Rust expression", start);
+                None
+            }
+        }
+    }
+}
+
+fn unwrap_synthetic_header_paren(expr: Expr) -> Expr {
+    match expr {
+        Expr::Paren { inner, .. } if contains_bare_struct_lit(&inner) => *inner,
+        other => other,
+    }
+}
+
+fn recognize_concurrency_shim(callee: &Expr, args: &[Expr], span: Span) -> Option<Expr> {
+    let Expr::Path { segments, .. } = callee else {
+        return None;
+    };
+    let names: Vec<&str> = segments.iter().map(|(s, _)| s.as_str()).collect();
+    match names.as_slice() {
+        ["std", "sync", "mpsc", "channel"] if args.is_empty() => Some(Expr::Channel {
+            capacity: None,
+            span,
+        }),
+        ["std", "sync", "mpsc", "sync_channel"] if args.len() == 1 => Some(Expr::Channel {
+            capacity: Some(Box::new(args[0].clone())),
+            span,
+        }),
+        ["std", "thread", "spawn"] if args.len() == 1 => Some(Expr::Spawn {
+            inner: Box::new(args[0].clone()),
+            span,
+        }),
+        _ => None,
+    }
+}
+
+const fn peek_rs_binary_op(kind: &RsTokenKind) -> Option<(BinaryOp, u8)> {
+    match kind {
+        RsTokenKind::PipePipe => Some((BinaryOp::Or, 1)),
+        RsTokenKind::AmpAmp => Some((BinaryOp::And, 2)),
+        RsTokenKind::EqEq => Some((BinaryOp::Eq, 3)),
+        RsTokenKind::NotEq => Some((BinaryOp::NotEq, 3)),
+        RsTokenKind::Lt => Some((BinaryOp::Lt, 3)),
+        RsTokenKind::Le => Some((BinaryOp::Le, 3)),
+        RsTokenKind::Gt => Some((BinaryOp::Gt, 3)),
+        RsTokenKind::Ge => Some((BinaryOp::Ge, 3)),
+        RsTokenKind::Plus => Some((BinaryOp::Add, 4)),
+        RsTokenKind::Minus => Some((BinaryOp::Sub, 4)),
+        RsTokenKind::Star => Some((BinaryOp::Mul, 5)),
+        RsTokenKind::Slash => Some((BinaryOp::Div, 5)),
+        RsTokenKind::Percent => Some((BinaryOp::Rem, 5)),
+        _ => None,
+    }
+}

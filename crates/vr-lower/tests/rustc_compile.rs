@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use vr_lower::Lowerer;
+use vr_lower::{Formatter, Lowerer, Unlowerer};
 use vr_syntax::parse;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -82,6 +82,63 @@ fn compile_vr_warning_free(tag: &str, vr_source: &str) -> std::io::Result<()> {
     };
     assert_eq!(lowered1.rs_source, lowered2.rs_source);
     assert_eq!(lowered1.span_map, lowered2.span_map);
+
+    // R2a: Formatter idempotence: fmt(fmt(v)) == fmt(v)
+    let fmt1 = Formatter::new().format_module(&parsed1.module);
+    let parsed_fmt1 = parse(&fmt1);
+    assert!(
+        parsed_fmt1.diagnostics.is_empty(),
+        "[{tag}] re-parse of formatted .vr failed: {:?}\n--- FMT1 ---\n{fmt1}",
+        parsed_fmt1.diagnostics
+    );
+    let fmt2 = Formatter::new().format_module(&parsed_fmt1.module);
+    assert_eq!(fmt1, fmt2, "[{tag}] R2a formatter not idempotent");
+
+    // R2b: lower(parse(fmt(v))) == lower(parse(v))
+    let lowered_fmt = match Lowerer::new().lower_module(&fmt1, &parsed_fmt1.module) {
+        Ok(out) => out,
+        Err(err) => {
+            return Err(std::io::Error::other(format!(
+                "[{tag}] lowering formatted .vr failed: {:?}",
+                err.diagnostics
+            )));
+        }
+    };
+    assert_eq!(
+        lowered_fmt.rs_source, lowered1.rs_source,
+        "[{tag}] R2b lowering of formatted .vr diverged"
+    );
+
+    // R3a: lower(parse(unlower(lower(parse(v))))) == lower(parse(v))
+    let unlowered_vr = match Unlowerer::new().unlower(&lowered1.rs_source) {
+        Ok(vr) => vr,
+        Err(err) => {
+            return Err(std::io::Error::other(format!(
+                "[{tag}] unlower failed: {:?}\n--- RS ---\n{}",
+                err.diagnostics, lowered1.rs_source
+            )));
+        }
+    };
+    let reparsed_vr = parse(&unlowered_vr);
+    assert!(
+        reparsed_vr.diagnostics.is_empty(),
+        "[{tag}] re-parse of unlowered .vr failed: {:?}\n--- UNLOWERED VR ---\n{unlowered_vr}",
+        reparsed_vr.diagnostics
+    );
+    let relowered = match Lowerer::new().lower_module(&unlowered_vr, &reparsed_vr.module) {
+        Ok(out) => out,
+        Err(err) => {
+            return Err(std::io::Error::other(format!(
+                "[{tag}] re-lower failed: {:?}",
+                err.diagnostics
+            )));
+        }
+    };
+    assert_eq!(
+        relowered.rs_source, lowered1.rs_source,
+        "[{tag}] R3a round-trip mismatch!\n--- ORIG RS ---\n{}\n--- RE-LOWERED RS ---\n{}",
+        lowered1.rs_source, relowered.rs_source
+    );
 
     let tmp = TempCompileDir::new(tag)?;
     let rs_path = tmp.dir.join(format!("{tag}.rs"));

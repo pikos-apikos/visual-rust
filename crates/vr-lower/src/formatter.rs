@@ -673,6 +673,24 @@ impl VrFmt {
         }
     }
 
+    fn type_needs_grouping_in_arg(ty: &TypeExpr) -> bool {
+        match ty {
+            TypeExpr::Path { args, .. } => args.len() > 1,
+            TypeExpr::Borrow { inner, .. } => Self::type_needs_grouping_in_arg(inner),
+            _ => false,
+        }
+    }
+
+    fn format_type_arg(&mut self, ty: &TypeExpr) {
+        if Self::type_needs_grouping_in_arg(ty) {
+            self.out.push('(');
+            self.format_type(ty);
+            self.out.push(')');
+        } else {
+            self.format_type(ty);
+        }
+    }
+
     fn format_type(&mut self, ty: &TypeExpr) {
         match ty {
             TypeExpr::Unit { .. } => self.out.push_str("()"),
@@ -692,7 +710,7 @@ impl VrFmt {
                         if i > 0 {
                             self.out.push_str(", ");
                         }
-                        self.format_type(a);
+                        self.format_type_arg(a);
                     }
                 }
             }
@@ -723,7 +741,7 @@ impl VrFmt {
                     if i > 0 {
                         self.out.push_str(", ");
                     }
-                    self.format_type(e);
+                    self.format_type_arg(e);
                 }
                 if elems.len() == 1 {
                     self.out.push(',');

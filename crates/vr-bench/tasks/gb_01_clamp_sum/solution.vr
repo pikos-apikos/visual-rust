@@ -1,0 +1,13 @@
+Public Function clamp_sum(values: Borrow [i64], low: i64, high: i64) Returns i64
+    Dim Mutable total: i64 = 0
+    For v In values
+        Dim Mutable cur: i64 = *v
+        If cur < low Then
+            cur = low
+        Else If cur > high Then
+            cur = high
+        End If
+        total += cur
+    End For
+    Return total
+End Function

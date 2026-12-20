@@ -127,13 +127,10 @@ End Sub
 | `crates/vr-spans` | Byte-offset `Span`, UTF-8 `LineIndex`, `SourceFile`, `Diagnostic`, deterministic `SpanMap`, and `rustc --message-format=json` span translation. |
 | `crates/vr-syntax` | Case-sensitive PascalCase `Keyword` table, deterministic `Lexer`, and Milestone 0 AST definitions. |
 | `crates/vr-lower` | Deterministic `.vr -> .rs` `Lowerer`, M0 `.rs -> .vr` `Unlowerer` with structured `UnsupportedRust` diagnostics, and canonical `Formatter`. |
-| `crates/vr-cli` | The `vr` CLI binary with structured exit codes and zero-panic error reporting. |
+| `crates/vr-cli` | The `vr` CLI binary (`check`, `build`, `fmt`, `emit-rs`, `from-rs`, `--json`) with structured exit codes and `.vr` span-mapped `rustc` diagnostics. |
+| `crates/vr-bench` | Empirical `.rs` vs `.vr` LLM benchmark harness (`vr-bench`) with 10 curated paired tasks (5 categories x 2 tasks) and shared `rustc` test runner. |
 
-## Milestone 0 Status
-
-Milestone 0 delivers the normative grammar, formal Allium specification, `SpanMap` and `rustc` JSON diagnostic mapper (`vr-spans`), full `.vr` lexer and AST (`vr-syntax`), deterministic AST lowerer/formatter and M0 unlowering guard (`vr-lower`), and the `vr` CLI scaffold (`vr-cli`). Full `.vr` source parsing and full `.rs -> .vr` AST unlowering are scheduled for Milestone 1 (`vr build`, `vr emit-rs`, and `vr fmt` currently return a structured Milestone 1 diagnostic rather than silently succeeding).
-
-## CLI Quickstart Preview
+## CLI Quickstart
 
 ```bash
 # Build the workspace
@@ -142,19 +139,27 @@ cargo build --workspace
 # Inspect available commands
 cargo run -p vr-cli -- --help
 
-# Print toolchain version
-cargo run -p vr-cli -- version
-
-# Run the M0 lexical checker on a Visual Rust source file
+# Type- and borrow-check a Visual Rust file via rustc (with .vr span mapping)
 cargo run -p vr-cli -- check path/to/file.vr
+cargo run -p vr-cli -- check path/to/file.vr --json
 
-# Validate a Rust file against the M0 unlowering guard
-cargo run -p vr-cli -- from-rs path/to/file.rs
+# Compile a Visual Rust file into a native Rust library or binary artifact
+cargo run -p vr-cli -- build path/to/file.vr --crate-type lib -o libdemo.rlib
+cargo run -p vr-cli -- build path/to/main.vr --crate-type bin -o demo
 
-# Milestone 1 pipeline commands (currently emit VR4001 pending M1 parser)
-vr build <file.vr>
-vr emit-rs <file.vr>
-vr fmt <file.vr>
+# Format a Visual Rust file canonically (stdout, --check, or atomic --write / -i)
+cargo run -p vr-cli -- fmt path/to/file.vr
+cargo run -p vr-cli -- fmt path/to/file.vr --check
+cargo run -p vr-cli -- fmt path/to/file.vr --write
+
+# Bidirectional transformation (.vr <-> .rs)
+cargo run -p vr-cli -- emit-rs path/to/file.vr [--json]
+cargo run -p vr-cli -- from-rs path/to/file.rs [--json]
+
+# Run the empirical benchmark baseline (10 paired tasks x {.rs, .vr})
+cargo run -p vr-bench -- baseline
+cargo run -p vr-bench -- list --json
+cargo run -p vr-bench -- prompt --task ac_01_channel_worker --lang vr
 ```
 
 ## Empirical AI-Agent Readability Hypothesis

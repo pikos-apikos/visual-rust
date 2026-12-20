@@ -5,6 +5,7 @@ members = [
     "crates/vr-syntax",
     "crates/vr-lower",
     "crates/vr-cli",
+    "crates/vr-bench",
 ]
 
 [workspace.package]

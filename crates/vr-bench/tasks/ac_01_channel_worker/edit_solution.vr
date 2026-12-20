@@ -1,0 +1,41 @@
+Public Function sum_in_worker(items: Vec Of i64) Returns i64
+    Dim (tx, rx) = Channel()
+    Dim handle = Spawn Move Function() Returns i64
+        Dim Mutable total: i64 = 0
+        While Let Ok(val) = rx.recv()
+            total += val
+        End While
+        Return total
+    End Function
+    For item In items
+        Dim _ = tx.send(item)
+    End For
+    drop(tx)
+    Match handle.join()
+        Case Ok(sum)
+            Return sum
+        Case Err(_)
+            Return 0
+    End Match
+End Function
+
+Public Function count_in_bounded_worker(items: Vec Of i64) Returns usize
+    Dim (tx, rx) = Channel(4)
+    Dim handle = Spawn Move Function() Returns usize
+        Dim Mutable count: usize = 0
+        While Let Ok(_) = rx.recv()
+            count += 1
+        End While
+        Return count
+    End Function
+    For item In items
+        Dim _ = tx.send(item)
+    End For
+    drop(tx)
+    Match handle.join()
+        Case Ok(n)
+            Return n
+        Case Err(_)
+            Return 0
+    End Match
+End Function

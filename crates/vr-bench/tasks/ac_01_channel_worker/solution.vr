@@ -1,0 +1,20 @@
+Public Function sum_in_worker(items: Vec Of i64) Returns i64
+    Dim (tx, rx) = Channel()
+    Dim handle = Spawn Move Function() Returns i64
+        Dim Mutable total: i64 = 0
+        While Let Ok(val) = rx.recv()
+            total += val
+        End While
+        Return total
+    End Function
+    For item In items
+        Dim _ = tx.send(item)
+    End For
+    drop(tx)
+    Match handle.join()
+        Case Ok(sum)
+            Return sum
+        Case Err(_)
+            Return 0
+    End Match
+End Function

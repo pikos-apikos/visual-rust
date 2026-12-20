@@ -1,0 +1,20 @@
+[package]
+name = "vr-bench"
+description = "Empirical .rs vs .vr LLM benchmark harness and reference task suite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "vr-bench"
+path = "src/main.rs"
+
+[dependencies]
+vr-lower = { path = "../vr-lower" }
+vr-spans = { path = "../vr-spans" }
+vr-syntax = { path = "../vr-syntax" }
+
+[lints]
+workspace = true

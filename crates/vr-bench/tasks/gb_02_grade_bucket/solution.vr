@@ -1,0 +1,13 @@
+#[derive(Debug, PartialEq, Eq)]
+Public Enum Grade
+    Pass
+    Fail
+End Enum
+
+Public Function classify(score: u32) Returns Grade
+    If score >= 60 Then
+        Return Grade::Pass
+    Else
+        Return Grade::Fail
+    End If
+End Function

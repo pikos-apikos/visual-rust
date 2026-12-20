@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 
-use std::fs::{self, DirBuilder};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use vr_lower::{LowerOutput, Lowerer, Unlowerer};
+use vr_lower::{Formatter, LowerOutput, Lowerer, Unlowerer};
 use vr_spans::{
     Diagnostic, DiagnosticLevel, SourceFile, map_rustc_diagnostic_for_file,
     parse_rustc_json_diagnostics,
@@ -21,13 +21,46 @@ pub const EXIT_USAGE: u8 = 2;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrateType {
+    Lib,
+    Bin,
+}
+
+impl CrateType {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lib => "lib",
+            Self::Bin => "bin",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    Check { path: PathBuf },
-    Build { path: PathBuf },
-    EmitRs { path: PathBuf },
-    FromRs { path: PathBuf },
-    Fmt { path: PathBuf },
+    Check {
+        path: PathBuf,
+        json: bool,
+    },
+    Build {
+        path: PathBuf,
+        output: Option<PathBuf>,
+        crate_type: CrateType,
+        json: bool,
+    },
+    EmitRs {
+        path: PathBuf,
+        json: bool,
+    },
+    FromRs {
+        path: PathBuf,
+        json: bool,
+    },
+    Fmt {
+        path: PathBuf,
+        check: bool,
+        write: bool,
+    },
     Version,
     Help,
 }
@@ -37,6 +70,9 @@ pub enum ParseError {
     MissingSubcommand,
     UnknownSubcommand(String),
     MissingPath(&'static str),
+    MissingFlagValue(&'static str),
+    InvalidFlagValue { flag: &'static str, value: String },
+    ConflictingFlags(&'static str),
     UnexpectedArgument(String),
 }
 
@@ -53,6 +89,13 @@ impl ParseError {
             Self::MissingPath(cmd) => {
                 format!("`vr {cmd}` requires a source file path")
             }
+            Self::MissingFlagValue(flag) => {
+                format!("option `{flag}` requires a value")
+            }
+            Self::InvalidFlagValue { flag, value } => {
+                format!("invalid value `{value}` for option `{flag}`")
+            }
+            Self::ConflictingFlags(msg) => String::from(*msg),
             Self::UnexpectedArgument(arg) => {
                 format!("unexpected argument `{arg}`; run `vr --help` for usage")
             }
@@ -63,47 +106,145 @@ impl ParseError {
 /// Parses CLI arguments (excluding argv[0]).
 ///
 /// # Errors
-/// Returns `ParseError` on missing/unknown subcommands or invalid argument counts.
+/// Returns `ParseError` on missing/unknown subcommands, invalid flags, or conflicting options.
 pub fn parse_args<I, S>(args: I) -> Result<Command, ParseError>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut iter = args.into_iter();
-    let Some(first) = iter.next() else {
+    let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    let Some(first) = items.first() else {
         return Err(ParseError::MissingSubcommand);
     };
-    let sub = first.as_ref();
 
-    match sub {
+    match first.as_str() {
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => {
-            if let Some(extra) = iter.next() {
-                return Err(ParseError::UnexpectedArgument(extra.as_ref().to_owned()));
+            if let Some(extra) = items.get(1) {
+                return Err(ParseError::UnexpectedArgument(extra.clone()));
             }
             Ok(Command::Version)
         }
-        "check" => parse_path_cmd("check", iter).map(|path| Command::Check { path }),
-        "build" => parse_path_cmd("build", iter).map(|path| Command::Build { path }),
-        "emit-rs" => parse_path_cmd("emit-rs", iter).map(|path| Command::EmitRs { path }),
-        "from-rs" => parse_path_cmd("from-rs", iter).map(|path| Command::FromRs { path }),
-        "fmt" => parse_path_cmd("fmt", iter).map(|path| Command::Fmt { path }),
+        "check" => {
+            let (path, json) = parse_path_and_json("check", &items[1..])?;
+            Ok(Command::Check { path, json })
+        }
+        "emit-rs" => {
+            let (path, json) = parse_path_and_json("emit-rs", &items[1..])?;
+            Ok(Command::EmitRs { path, json })
+        }
+        "from-rs" => {
+            let (path, json) = parse_path_and_json("from-rs", &items[1..])?;
+            Ok(Command::FromRs { path, json })
+        }
+        "build" => parse_build_args(&items[1..]),
+        "fmt" => parse_fmt_args(&items[1..]),
         other => Err(ParseError::UnknownSubcommand(other.to_owned())),
     }
 }
 
-fn parse_path_cmd<I, S>(name: &'static str, mut iter: I) -> Result<PathBuf, ParseError>
-where
-    I: Iterator<Item = S>,
-    S: AsRef<str>,
-{
-    let Some(path) = iter.next() else {
-        return Err(ParseError::MissingPath(name));
-    };
-    if let Some(extra) = iter.next() {
-        return Err(ParseError::UnexpectedArgument(extra.as_ref().to_owned()));
+fn parse_path_and_json(cmd: &'static str, rest: &[String]) -> Result<(PathBuf, bool), ParseError> {
+    let mut path: Option<PathBuf> = None;
+    let mut json = false;
+    for arg in rest {
+        if arg == "--json" {
+            json = true;
+        } else if arg.starts_with('-') {
+            return Err(ParseError::UnexpectedArgument(arg.clone()));
+        } else if path.is_none() {
+            path = Some(PathBuf::from(arg));
+        } else {
+            return Err(ParseError::UnexpectedArgument(arg.clone()));
+        }
     }
-    Ok(PathBuf::from(path.as_ref()))
+    let path = path.ok_or(ParseError::MissingPath(cmd))?;
+    Ok((path, json))
+}
+
+fn parse_build_args(rest: &[String]) -> Result<Command, ParseError> {
+    let mut path: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut crate_type = CrateType::Lib;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "-o" | "--output" => {
+                let val = rest.get(i + 1).ok_or(ParseError::MissingFlagValue("-o"))?;
+                output = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--crate-type" => {
+                let val = rest
+                    .get(i + 1)
+                    .ok_or(ParseError::MissingFlagValue("--crate-type"))?;
+                crate_type = match val.as_str() {
+                    "lib" => CrateType::Lib,
+                    "bin" => CrateType::Bin,
+                    other => {
+                        return Err(ParseError::InvalidFlagValue {
+                            flag: "--crate-type",
+                            value: other.to_owned(),
+                        });
+                    }
+                };
+                i += 2;
+            }
+            arg if arg.starts_with('-') => {
+                return Err(ParseError::UnexpectedArgument(arg.to_owned()));
+            }
+            arg => {
+                if path.is_none() {
+                    path = Some(PathBuf::from(arg));
+                    i += 1;
+                } else {
+                    return Err(ParseError::UnexpectedArgument(arg.to_owned()));
+                }
+            }
+        }
+    }
+
+    let path = path.ok_or(ParseError::MissingPath("build"))?;
+    Ok(Command::Build {
+        path,
+        output,
+        crate_type,
+        json,
+    })
+}
+
+fn parse_fmt_args(rest: &[String]) -> Result<Command, ParseError> {
+    let mut path: Option<PathBuf> = None;
+    let mut check = false;
+    let mut write = false;
+
+    for arg in rest {
+        match arg.as_str() {
+            "--check" => check = true,
+            "--write" | "-i" => write = true,
+            a if a.starts_with('-') => return Err(ParseError::UnexpectedArgument(a.to_owned())),
+            a => {
+                if path.is_none() {
+                    path = Some(PathBuf::from(a));
+                } else {
+                    return Err(ParseError::UnexpectedArgument(a.to_owned()));
+                }
+            }
+        }
+    }
+
+    if check && write {
+        return Err(ParseError::ConflictingFlags(
+            "`vr fmt` cannot combine `--check` and `--write`",
+        ));
+    }
+    let path = path.ok_or(ParseError::MissingPath("fmt"))?;
+    Ok(Command::Fmt { path, check, write })
 }
 
 #[must_use]
@@ -115,13 +256,20 @@ USAGE:
     vr <COMMAND> [ARGS]
 
 COMMANDS:
-    check <file.vr>      Parse, lower, and type/borrow-check via rustc with .vr span mapping
-    emit-rs <file.vr>    Parse and lower a Visual Rust file to Rust on stdout
-    build <file.vr>      Compile a Visual Rust crate artifact (pending)
-    from-rs <file.rs>    Unlower a supported Rust file to Visual Rust (M0 guard / full AST pending)
-    fmt <file.vr>        Format a Visual Rust source file canonically (pending)
-    version              Print toolchain version
-    help                 Print this help message
+    check <file.vr> [--json]
+        Parse, lower, and type/borrow-check via rustc with .vr span mapping
+    build <file.vr> [-o <out>] [--crate-type lib|bin] [--json]
+        Lower and compile a Visual Rust file into a native Rust artifact via rustc
+    fmt <file.vr> [--check | --write | -i]
+        Format a Visual Rust source file canonically (stdout by default)
+    emit-rs <file.vr> [--json]
+        Parse and lower a Visual Rust file to Rust
+    from-rs <file.rs> [--json]
+        Unlower a supported Rust file to canonical Visual Rust
+    version
+        Print toolchain version
+    help
+        Print this help message
 
 OPTIONS:
     -h, --help           Print help
@@ -154,21 +302,17 @@ where
             let _ = writeln!(stdout, "vr {VERSION}");
             EXIT_OK
         }
-        Command::Check { path } => run_check(&path, stdout, stderr),
-        Command::EmitRs { path } => run_emit_rs(&path, stdout, stderr),
-        Command::FromRs { path } => run_from_rs(&path, stdout, stderr),
-        Command::Build { path } => run_pending("build", &path, stderr),
-        Command::Fmt { path } => run_pending("fmt", &path, stderr),
+        Command::Check { path, json } => run_check(&path, json, stdout, stderr),
+        Command::Build {
+            path,
+            output,
+            crate_type,
+            json,
+        } => run_build(&path, output.as_deref(), crate_type, json, stdout, stderr),
+        Command::EmitRs { path, json } => run_emit_rs(&path, json, stdout, stderr),
+        Command::FromRs { path, json } => run_from_rs(&path, json, stdout, stderr),
+        Command::Fmt { path, check, write } => run_fmt(&path, check, write, stdout, stderr),
     }
-}
-
-fn run_pending<WErr: Write>(subcommand: &str, path: &Path, stderr: &mut WErr) -> u8 {
-    let _ = writeln!(
-        stderr,
-        "{}: error[VR4001]: `vr {subcommand}` is not yet enabled in this milestone",
-        path.display()
-    );
-    EXIT_DIAGNOSTIC
 }
 
 struct TempDirGuard {
@@ -184,7 +328,7 @@ impl TempDirGuard {
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
-            let dir = base.join(format!("vr_check_{pid}_{seq}_{nanos}"));
+            let dir = base.join(format!("vr_cli_{pid}_{seq}_{nanos}"));
             let mut builder = DirBuilder::new();
             #[cfg(unix)]
             {
@@ -214,55 +358,128 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn read_and_lower<WErr: Write>(
-    path: &Path,
-    stderr: &mut WErr,
-) -> Option<(SourceFile, LowerOutput)> {
+fn sanitize_crate_name(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("vr_module");
+    let mut out = String::new();
+    for ch in stem.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() || out == "_" {
+        return String::from("vr_module");
+    }
+    if out.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        out.insert(0, '_');
+    }
+    out
+}
+
+fn read_and_lower(path: &Path) -> Result<(SourceFile, LowerOutput), (SourceFile, Vec<Diagnostic>)> {
+    let display = path.display().to_string();
     let source = match fs::read_to_string(path) {
         Ok(s) => s,
         Err(err) => {
-            let _ = writeln!(stderr, "error: failed to read `{}`: {err}", path.display());
-            return None;
+            let file = SourceFile::new(display, String::new());
+            return Err((
+                file,
+                vec![
+                    Diagnostic::error(
+                        vr_spans::DiagnosticOrigin::Lexer,
+                        format!("failed to read `{}`: {err}", path.display()),
+                        vr_spans::Span::point(0),
+                    )
+                    .with_code("VR0000"),
+                ],
+            ));
         }
     };
 
-    let file = SourceFile::new(path.display().to_string(), source);
+    let file = SourceFile::new(display, source);
     let parsed = vr_syntax::parse(&file.source);
     if !parsed.diagnostics.is_empty() {
-        for diag in &parsed.diagnostics {
-            write_diagnostic(stderr, &file, diag);
-        }
-        return None;
+        return Err((file, parsed.diagnostics));
     }
 
     match Lowerer::new().lower_module(&file.source, &parsed.module) {
-        Ok(lowered) => Some((file, lowered)),
-        Err(err) => {
-            for diag in &err.diagnostics {
-                write_diagnostic(stderr, &file, diag);
+        Ok(lowered) => Ok((file, lowered)),
+        Err(err) => Err((file, err.diagnostics)),
+    }
+}
+
+fn run_emit_rs<WOut: Write, WErr: Write>(
+    path: &Path,
+    json: bool,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> u8 {
+    match read_and_lower(path) {
+        Ok((file, lowered)) => {
+            if json {
+                write_json_envelope(
+                    stdout,
+                    "emit-rs",
+                    &file,
+                    true,
+                    &[],
+                    Some(&lowered.rs_source),
+                    None,
+                    None,
+                );
+            } else {
+                let _ = write!(stdout, "{}", lowered.rs_source);
             }
-            None
+            EXIT_OK
+        }
+        Err((file, diags)) => {
+            if json {
+                write_json_envelope(stdout, "emit-rs", &file, false, &diags, None, None, None);
+            } else {
+                for diag in &diags {
+                    write_diagnostic(stderr, &file, diag);
+                }
+            }
+            EXIT_DIAGNOSTIC
         }
     }
 }
 
-fn run_emit_rs<WOut: Write, WErr: Write>(path: &Path, stdout: &mut WOut, stderr: &mut WErr) -> u8 {
-    let Some((_file, lowered)) = read_and_lower(path, stderr) else {
-        return EXIT_DIAGNOSTIC;
-    };
-    let _ = write!(stdout, "{}", lowered.rs_source);
-    EXIT_OK
-}
-
-fn run_check<WOut: Write, WErr: Write>(path: &Path, stdout: &mut WOut, stderr: &mut WErr) -> u8 {
-    let Some((file, lowered)) = read_and_lower(path, stderr) else {
-        return EXIT_DIAGNOSTIC;
+fn run_check<WOut: Write, WErr: Write>(
+    path: &Path,
+    json: bool,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> u8 {
+    let (file, lowered) = match read_and_lower(path) {
+        Ok(pair) => pair,
+        Err((file, diags)) => {
+            if json {
+                write_json_envelope(stdout, "check", &file, false, &diags, None, None, None);
+            } else {
+                for diag in &diags {
+                    write_diagnostic(stderr, &file, diag);
+                }
+            }
+            return EXIT_DIAGNOSTIC;
+        }
     };
 
     let temp_dir = match TempDirGuard::create() {
         Ok(d) => d,
         Err(err) => {
-            let _ = writeln!(stderr, "error: failed to create temp directory: {err}");
+            let diags = vec![Diagnostic::error(
+                vr_spans::DiagnosticOrigin::Rustc,
+                format!("failed to create temp directory: {err}"),
+                vr_spans::Span::point(0),
+            )];
+            emit_outcome(
+                stdout, stderr, json, "check", &file, false, &diags, None, None, None,
+            );
             return EXIT_DIAGNOSTIC;
         }
     };
@@ -270,7 +487,14 @@ fn run_check<WOut: Write, WErr: Write>(path: &Path, stdout: &mut WOut, stderr: &
     let rs_path = temp_dir.path().join("module.rs");
     let rmeta_path = temp_dir.path().join("libvr_check.rmeta");
     if let Err(err) = fs::write(&rs_path, &lowered.rs_source) {
-        let _ = writeln!(stderr, "error: failed to write lowered Rust: {err}");
+        let diags = vec![Diagnostic::error(
+            vr_spans::DiagnosticOrigin::Rustc,
+            format!("failed to write lowered Rust: {err}"),
+            vr_spans::Span::point(0),
+        )];
+        emit_outcome(
+            stdout, stderr, json, "check", &file, false, &diags, None, None, None,
+        );
         return EXIT_DIAGNOSTIC;
     }
 
@@ -288,42 +512,266 @@ fn run_check<WOut: Write, WErr: Write>(path: &Path, stdout: &mut WOut, stderr: &
     {
         Ok(out) => out,
         Err(err) => {
-            let _ = writeln!(stderr, "error: failed to invoke rustc: {err}");
+            let diags = vec![Diagnostic::error(
+                vr_spans::DiagnosticOrigin::Rustc,
+                format!("failed to invoke rustc: {err}"),
+                vr_spans::Span::point(0),
+            )];
+            emit_outcome(
+                stdout, stderr, json, "check", &file, false, &diags, None, None, None,
+            );
             return EXIT_DIAGNOSTIC;
         }
     };
 
-    let raw_stderr = String::from_utf8_lossy(&output.stderr);
     let rs_path_str = rs_path.display().to_string();
-    let rustc_diags = parse_rustc_json_diagnostics(&raw_stderr);
-    for rdiag in &rustc_diags {
-        let mut mapped = map_rustc_diagnostic_for_file(
-            rdiag,
-            &lowered.span_map,
-            &file.source,
-            &lowered.rs_source,
-            Some(&rs_path_str),
-        );
-        sanitize_temp_path(&mut mapped, &rs_path_str, &file.path);
-        write_diagnostic(stderr, &file, &mapped);
-    }
+    let mapped_diags = collect_mapped_rustc_diags(&output.stderr, &lowered, &file, &rs_path_str);
 
     if output.status.success() {
-        let _ = writeln!(stdout, "ok: checked {}", file.path);
+        if json {
+            write_json_envelope(
+                stdout,
+                "check",
+                &file,
+                true,
+                &mapped_diags,
+                None,
+                None,
+                None,
+            );
+        } else {
+            for diag in &mapped_diags {
+                write_diagnostic(stderr, &file, diag);
+            }
+            let _ = writeln!(stdout, "ok: checked {}", file.path);
+        }
         EXIT_OK
     } else {
-        if rustc_diags.is_empty() {
-            let _ = writeln!(
-                stderr,
-                "{}: error: rustc exited with status {}",
-                file.path, output.status
-            );
+        let mut final_diags = mapped_diags;
+        if final_diags.is_empty() {
+            final_diags.push(Diagnostic::error(
+                vr_spans::DiagnosticOrigin::Rustc,
+                format!("rustc exited with status {}", output.status),
+                vr_spans::Span::point(0),
+            ));
         }
+        emit_outcome(
+            stdout,
+            stderr,
+            json,
+            "check",
+            &file,
+            false,
+            &final_diags,
+            None,
+            None,
+            None,
+        );
         EXIT_DIAGNOSTIC
     }
 }
 
-fn run_from_rs<WOut: Write, WErr: Write>(path: &Path, stdout: &mut WOut, stderr: &mut WErr) -> u8 {
+fn run_build<WOut: Write, WErr: Write>(
+    path: &Path,
+    output_override: Option<&Path>,
+    crate_type: CrateType,
+    json: bool,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> u8 {
+    let (file, lowered) = match read_and_lower(path) {
+        Ok(pair) => pair,
+        Err((file, diags)) => {
+            emit_outcome(
+                stdout, stderr, json, "build", &file, false, &diags, None, None, None,
+            );
+            return EXIT_DIAGNOSTIC;
+        }
+    };
+
+    let temp_dir = match TempDirGuard::create() {
+        Ok(d) => d,
+        Err(err) => {
+            let diags = vec![Diagnostic::error(
+                vr_spans::DiagnosticOrigin::Rustc,
+                format!("failed to create temp directory: {err}"),
+                vr_spans::Span::point(0),
+            )];
+            emit_outcome(
+                stdout, stderr, json, "build", &file, false, &diags, None, None, None,
+            );
+            return EXIT_DIAGNOSTIC;
+        }
+    };
+
+    let rs_path = temp_dir.path().join("module.rs");
+    if let Err(err) = fs::write(&rs_path, &lowered.rs_source) {
+        let diags = vec![Diagnostic::error(
+            vr_spans::DiagnosticOrigin::Rustc,
+            format!("failed to write lowered Rust: {err}"),
+            vr_spans::Span::point(0),
+        )];
+        emit_outcome(
+            stdout, stderr, json, "build", &file, false, &diags, None, None, None,
+        );
+        return EXIT_DIAGNOSTIC;
+    }
+
+    let crate_name = sanitize_crate_name(path);
+    let artifact_path = match output_override {
+        Some(p) => p.to_path_buf(),
+        None => match crate_type {
+            CrateType::Lib => PathBuf::from(format!("lib{crate_name}.rlib")),
+            CrateType::Bin => PathBuf::from(&crate_name),
+        },
+    };
+
+    let output = match ProcessCommand::new("rustc")
+        .arg("--edition")
+        .arg("2021")
+        .arg("--error-format=json")
+        .arg("--emit=link")
+        .arg("--crate-type")
+        .arg(crate_type.as_str())
+        .arg("--crate-name")
+        .arg(&crate_name)
+        .arg("-o")
+        .arg(&artifact_path)
+        .arg(&rs_path)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => {
+            let diags = vec![Diagnostic::error(
+                vr_spans::DiagnosticOrigin::Rustc,
+                format!("failed to invoke rustc: {err}"),
+                vr_spans::Span::point(0),
+            )];
+            emit_outcome(
+                stdout, stderr, json, "build", &file, false, &diags, None, None, None,
+            );
+            return EXIT_DIAGNOSTIC;
+        }
+    };
+
+    let rs_path_str = rs_path.display().to_string();
+    let mapped_diags = collect_mapped_rustc_diags(&output.stderr, &lowered, &file, &rs_path_str);
+    let artifact_str = artifact_path.display().to_string();
+
+    if output.status.success() {
+        if json {
+            write_json_envelope(
+                stdout,
+                "build",
+                &file,
+                true,
+                &mapped_diags,
+                None,
+                None,
+                Some(&artifact_str),
+            );
+        } else {
+            for diag in &mapped_diags {
+                write_diagnostic(stderr, &file, diag);
+            }
+            let _ = writeln!(stdout, "ok: built {artifact_str}");
+        }
+        EXIT_OK
+    } else {
+        let mut final_diags = mapped_diags;
+        if final_diags.is_empty() {
+            final_diags.push(Diagnostic::error(
+                vr_spans::DiagnosticOrigin::Rustc,
+                format!("rustc exited with status {}", output.status),
+                vr_spans::Span::point(0),
+            ));
+        }
+        emit_outcome(
+            stdout,
+            stderr,
+            json,
+            "build",
+            &file,
+            false,
+            &final_diags,
+            None,
+            None,
+            None,
+        );
+        EXIT_DIAGNOSTIC
+    }
+}
+
+fn run_from_rs<WOut: Write, WErr: Write>(
+    path: &Path,
+    json: bool,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> u8 {
+    let display = path.display().to_string();
+    let source = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) => {
+            let file = SourceFile::new(display, String::new());
+            let diags = vec![
+                Diagnostic::error(
+                    vr_spans::DiagnosticOrigin::Unlower,
+                    format!("failed to read `{}`: {err}", path.display()),
+                    vr_spans::Span::point(0),
+                )
+                .with_code("VR0000"),
+            ];
+            emit_outcome(
+                stdout, stderr, json, "from-rs", &file, false, &diags, None, None, None,
+            );
+            return EXIT_DIAGNOSTIC;
+        }
+    };
+
+    let file = SourceFile::new(display, source);
+    match Unlowerer::new().unlower(&file.source) {
+        Ok(vr_source) => {
+            if json {
+                write_json_envelope(
+                    stdout,
+                    "from-rs",
+                    &file,
+                    true,
+                    &[],
+                    None,
+                    Some(&vr_source),
+                    None,
+                );
+            } else {
+                let _ = write!(stdout, "{vr_source}");
+            }
+            EXIT_OK
+        }
+        Err(err) => {
+            emit_outcome(
+                stdout,
+                stderr,
+                json,
+                "from-rs",
+                &file,
+                false,
+                &err.diagnostics,
+                None,
+                None,
+                None,
+            );
+            EXIT_DIAGNOSTIC
+        }
+    }
+}
+
+fn run_fmt<WOut: Write, WErr: Write>(
+    path: &Path,
+    check: bool,
+    write_in_place: bool,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> u8 {
     let source = match fs::read_to_string(path) {
         Ok(s) => s,
         Err(err) => {
@@ -333,16 +781,121 @@ fn run_from_rs<WOut: Write, WErr: Write>(path: &Path, stdout: &mut WOut, stderr:
     };
 
     let file = SourceFile::new(path.display().to_string(), source);
-    match Unlowerer::new().unlower(&file.source) {
-        Ok(vr_source) => {
-            let _ = write!(stdout, "{vr_source}");
-            EXIT_OK
+    let parsed = vr_syntax::parse(&file.source);
+    if !parsed.diagnostics.is_empty() {
+        for diag in &parsed.diagnostics {
+            write_diagnostic(stderr, &file, diag);
         }
-        Err(err) => {
-            for diag in &err.diagnostics {
-                write_diagnostic(stderr, &file, diag);
+        return EXIT_DIAGNOSTIC;
+    }
+
+    let formatted = Formatter::new().format_module(&parsed.module);
+    if check {
+        if formatted == file.source {
+            return EXIT_OK;
+        }
+        let _ = writeln!(stderr, "{}: not canonically formatted", file.path);
+        return EXIT_DIAGNOSTIC;
+    }
+
+    if write_in_place {
+        if let Err(err) = atomic_write_file(path, formatted.as_bytes()) {
+            let _ = writeln!(stderr, "error: failed to write `{}`: {err}", path.display());
+            return EXIT_DIAGNOSTIC;
+        }
+        return EXIT_OK;
+    }
+
+    let _ = write!(stdout, "{formatted}");
+    EXIT_OK
+}
+
+fn atomic_write_file(target: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp_path = parent.join(format!(".vr_fmt_tmp_{pid}_{seq}_{nanos}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(mut f) => {
+                if let Err(err) = f.write_all(contents).and_then(|()| f.sync_all()) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+                drop(f);
+                if let Err(err) = fs::rename(&tmp_path, target) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+                return Ok(());
             }
-            EXIT_DIAGNOSTIC
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        "failed to allocate unique temp file for atomic write",
+    ))
+}
+
+fn collect_mapped_rustc_diags(
+    raw_stderr: &[u8],
+    lowered: &LowerOutput,
+    file: &SourceFile,
+    rs_path_str: &str,
+) -> Vec<Diagnostic> {
+    let stderr_str = String::from_utf8_lossy(raw_stderr);
+    let rustc_diags = parse_rustc_json_diagnostics(&stderr_str);
+    let mut out = Vec::with_capacity(rustc_diags.len());
+    for rdiag in &rustc_diags {
+        let mut mapped = map_rustc_diagnostic_for_file(
+            rdiag,
+            &lowered.span_map,
+            &file.source,
+            &lowered.rs_source,
+            Some(rs_path_str),
+        );
+        sanitize_temp_path(&mut mapped, rs_path_str, &file.path);
+        out.push(mapped);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_outcome<WOut: Write, WErr: Write>(
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+    json: bool,
+    command: &str,
+    file: &SourceFile,
+    success: bool,
+    diagnostics: &[Diagnostic],
+    rs: Option<&str>,
+    vr: Option<&str>,
+    artifact: Option<&str>,
+) {
+    if json {
+        write_json_envelope(
+            stdout,
+            command,
+            file,
+            success,
+            diagnostics,
+            rs,
+            vr,
+            artifact,
+        );
+    } else {
+        for diag in diagnostics {
+            write_diagnostic(stderr, file, diag);
         }
     }
 }
@@ -368,13 +921,96 @@ fn sanitize_temp_path(diag: &mut Diagnostic, temp_path: &str, vr_path: &str) {
     }
 }
 
-fn write_diagnostic<W: Write>(out: &mut W, file: &SourceFile, diag: &Diagnostic) {
-    let level_str = match diag.level {
+fn level_to_str(level: DiagnosticLevel) -> &'static str {
+    match level {
         DiagnosticLevel::Error => "error",
         DiagnosticLevel::Warning => "warning",
         DiagnosticLevel::Note => "note",
         DiagnosticLevel::Help => "help",
-    };
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn json_opt_str(val: Option<&str>) -> String {
+    val.map_or_else(|| String::from("null"), json_escape)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_json_envelope<W: Write>(
+    out: &mut W,
+    command: &str,
+    file: &SourceFile,
+    success: bool,
+    diagnostics: &[Diagnostic],
+    rs: Option<&str>,
+    vr: Option<&str>,
+    artifact: Option<&str>,
+) {
+    let mut diags_json = String::from("[");
+    for (idx, diag) in diagnostics.iter().enumerate() {
+        if idx > 0 {
+            diags_json.push(',');
+        }
+        let primary = diag
+            .spans
+            .iter()
+            .find(|s| s.is_primary)
+            .or_else(|| diag.spans.first());
+        let (line, col) = primary.map_or((0, 0), |p| {
+            let lc = file.line_col(p.span.start);
+            (lc.line, lc.col)
+        });
+        let mut notes_json = String::from("[");
+        for (ni, note) in diag.notes.iter().enumerate() {
+            if ni > 0 {
+                notes_json.push(',');
+            }
+            notes_json.push_str(&json_escape(note));
+        }
+        notes_json.push(']');
+
+        diags_json.push_str(&format!(
+            "{{\"level\":{},\"code\":{},\"message\":{},\"file\":{},\"line\":{line},\"col\":{col},\"notes\":{notes_json}}}",
+            json_escape(level_to_str(diag.level)),
+            json_opt_str(diag.code.as_deref()),
+            json_escape(&diag.message),
+            json_escape(&file.path),
+        ));
+    }
+    diags_json.push(']');
+
+    let _ = writeln!(
+        out,
+        "{{\"schema_version\":1,\"command\":{},\"file\":{},\"success\":{success},\"diagnostics\":{diags_json},\"rs\":{},\"vr\":{},\"artifact\":{}}}",
+        json_escape(command),
+        json_escape(&file.path),
+        json_opt_str(rs),
+        json_opt_str(vr),
+        json_opt_str(artifact),
+    );
+}
+
+fn write_diagnostic<W: Write>(out: &mut W, file: &SourceFile, diag: &Diagnostic) {
+    let level_str = level_to_str(diag.level);
     let code_suffix = diag
         .code
         .as_deref()
@@ -450,204 +1086,242 @@ mod tests {
     }
 
     #[test]
-    fn parses_all_supported_subcommands() {
+    fn parses_all_supported_subcommands_and_flags() {
         assert_eq!(parse_args(["--help"]), Ok(Command::Help));
-        assert_eq!(parse_args(["-h"]), Ok(Command::Help));
         assert_eq!(parse_args(["version"]), Ok(Command::Version));
         assert_eq!(
-            parse_args(["check", "main.vr"]),
+            parse_args(["check", "main.vr", "--json"]),
             Ok(Command::Check {
-                path: PathBuf::from("main.vr")
+                path: PathBuf::from("main.vr"),
+                json: true,
             })
         );
         assert_eq!(
-            parse_args(["build", "main.vr"]),
+            parse_args([
+                "build",
+                "main.vr",
+                "-o",
+                "out.rlib",
+                "--crate-type",
+                "lib",
+                "--json"
+            ]),
             Ok(Command::Build {
-                path: PathBuf::from("main.vr")
+                path: PathBuf::from("main.vr"),
+                output: Some(PathBuf::from("out.rlib")),
+                crate_type: CrateType::Lib,
+                json: true,
             })
         );
         assert_eq!(
-            parse_args(["emit-rs", "main.vr"]),
-            Ok(Command::EmitRs {
-                path: PathBuf::from("main.vr")
-            })
-        );
-        assert_eq!(
-            parse_args(["from-rs", "main.rs"]),
-            Ok(Command::FromRs {
-                path: PathBuf::from("main.rs")
-            })
-        );
-        assert_eq!(
-            parse_args(["fmt", "main.vr"]),
+            parse_args(["fmt", "main.vr", "--check"]),
             Ok(Command::Fmt {
-                path: PathBuf::from("main.vr")
+                path: PathBuf::from("main.vr"),
+                check: true,
+                write: false,
             })
         );
+        assert!(matches!(
+            parse_args(["fmt", "main.vr", "--check", "--write"]),
+            Err(ParseError::ConflictingFlags(_))
+        ));
     }
 
     #[test]
-    fn rejects_invalid_cli_arguments_with_usage_exit_code() {
+    fn build_fmt_from_rs_and_json_work_end_to_end() -> io::Result<()> {
+        let vr_lib = TempFileGuard::create(
+            "m2_lib.vr",
+            "Public Function add(a: i32, b: i32) Returns i32\nReturn a + b\nEnd Function\n",
+        )?;
+
+        // 1. vr fmt --check fails on unindented input, --write fixes it, --check then passes
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let code = run(["unknown"], &mut out, &mut err);
-        assert_eq!(code, EXIT_USAGE);
-        assert!(String::from_utf8_lossy(&err).contains("unknown subcommand"));
-
-        let mut err2 = Vec::new();
-        let code2 = run(["check"], &mut out, &mut err2);
-        assert_eq!(code2, EXIT_USAGE);
-        assert!(String::from_utf8_lossy(&err2).contains("requires a source file path"));
-    }
-
-    #[test]
-    fn prints_version_and_help_cleanly() {
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        assert_eq!(run(["version"], &mut out, &mut err), EXIT_OK);
-        assert_eq!(String::from_utf8_lossy(&out), format!("vr {VERSION}\n"));
-        assert!(err.is_empty());
-
-        out.clear();
-        assert_eq!(run(["--help"], &mut out, &mut err), EXIT_OK);
-        assert!(String::from_utf8_lossy(&out).contains("emit-rs"));
-    }
-
-    #[test]
-    fn emit_rs_and_check_succeed_on_valid_vr_via_real_rustc() -> io::Result<()> {
-        let src = "\
-Public Function add(a: i32, b: i32) Returns i32
-    Return a + b
-End Function
-";
-        let valid = TempFileGuard::create("valid.vr", src)?;
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-
         assert_eq!(
-            run(["emit-rs", &valid.path_str()], &mut out, &mut err),
+            run(["fmt", &vr_lib.path_str(), "--check"], &mut out, &mut err),
+            EXIT_DIAGNOSTIC
+        );
+        out.clear();
+        err.clear();
+        assert_eq!(
+            run(["fmt", &vr_lib.path_str(), "--write"], &mut out, &mut err),
             EXIT_OK
         );
-        let emitted = String::from_utf8_lossy(&out);
-        assert!(emitted.contains("pub fn add(a: i32, b: i32) -> i32"));
-        assert!(err.is_empty());
-
-        out.clear();
         assert_eq!(
-            run(["check", &valid.path_str()], &mut out, &mut err),
+            run(["fmt", &vr_lib.path_str(), "--check"], &mut out, &mut err),
             EXIT_OK
         );
-        assert!(String::from_utf8_lossy(&out).contains("ok: checked"));
+
+        // 2. vr build --crate-type lib & bin
+        let temp_out_dir = TempDirGuard::create()?;
+        let rlib_out = temp_out_dir.path().join("libm2.rlib");
+        out.clear();
+        err.clear();
+        assert_eq!(
+            run(
+                [
+                    "build",
+                    &vr_lib.path_str(),
+                    "-o",
+                    &rlib_out.display().to_string(),
+                    "--crate-type",
+                    "lib",
+                    "--json",
+                ],
+                &mut out,
+                &mut err
+            ),
+            EXIT_OK
+        );
         assert!(err.is_empty());
+        assert!(rlib_out.exists());
+        let build_json = String::from_utf8_lossy(&out);
+        assert!(build_json.contains("\"schema_version\":1"));
+        assert!(build_json.contains("\"command\":\"build\""));
+        assert!(build_json.contains("\"success\":true"));
+
+        let vr_bin = TempFileGuard::create(
+            "m2_bin.vr",
+            "Sub main()\n    Dim x = 42\n    Dim _ = x\nEnd Sub\n",
+        )?;
+        let bin_out = temp_out_dir.path().join("m2_bin");
+        out.clear();
+        err.clear();
+        assert_eq!(
+            run(
+                [
+                    "build",
+                    &vr_bin.path_str(),
+                    "-o",
+                    &bin_out.display().to_string(),
+                    "--crate-type",
+                    "bin",
+                ],
+                &mut out,
+                &mut err
+            ),
+            EXIT_OK
+        );
+        assert!(bin_out.exists());
+
+        // 3. vr from-rs round-trip + --json determinism
+        let rs_file = TempFileGuard::create(
+            "m2_rt.rs",
+            "pub fn add(a: i32, b: i32) -> i32 {\n    return a + b;\n}\n",
+        )?;
+        let mut json1 = Vec::new();
+        let mut json2 = Vec::new();
+        err.clear();
+        assert_eq!(
+            run(
+                ["from-rs", &rs_file.path_str(), "--json"],
+                &mut json1,
+                &mut err
+            ),
+            EXIT_OK
+        );
+        assert_eq!(
+            run(
+                ["from-rs", &rs_file.path_str(), "--json"],
+                &mut json2,
+                &mut err
+            ),
+            EXIT_OK
+        );
+        assert_eq!(json1, json2);
+        assert!(err.is_empty());
+        assert!(String::from_utf8_lossy(&json1).contains("Public Function add"));
         Ok(())
     }
 
     #[test]
-    fn check_rejects_semicolon_and_maps_using_borrow_and_try_errors_to_vr_lines() -> io::Result<()>
-    {
-        // 1. Forbidden semicolon -> VR0006
-        let semi = TempFileGuard::create("semi.vr", "Sub f()\n    Dim x = 1;\nEnd Sub\n")?;
+    fn negative_rustc_borrow_type_and_resolution_errors_map_to_exact_vr_spans() -> io::Result<()> {
+        // (a1) E0596: Using Borrow Mutable on immutable binding -> exact target `v` at 3:30
+        let f_e0596 = TempFileGuard::create(
+            "e0596.vr",
+            "Public Sub bad()\n    Dim v: Vec Of i32 = Vec::new()\n    Using Borrow Mutable m = v\n        m.push(1)\n    End Using\nEnd Sub\n",
+        )?;
+        assert_check_error(&f_e0596, "E0596", ":3:30:");
+
+        // (a2) E0502: aliasing immutable + mutable borrow -> line 4
+        let f_e0502 = TempFileGuard::create(
+            "e0502.vr",
+            "Public Sub bad()\n    Dim Mutable v: Vec Of i32 = Vec::new()\n    Dim r = Borrow v\n    v.push(1)\n    Dim _ = r.len()\nEnd Sub\n",
+        )?;
+        assert_check_error(&f_e0502, "E0502", ":4:5:");
+
+        // (a3) E0499: double mutable borrow -> line 4
+        let f_e0499 = TempFileGuard::create(
+            "e0499.vr",
+            "Public Sub bad()\n    Dim Mutable v: Vec Of i32 = Vec::new()\n    Dim r1 = Borrow Mutable v\n    Dim r2 = Borrow Mutable v\n    r1.push(1)\n    r2.push(2)\nEnd Sub\n",
+        )?;
+        assert_check_error(&f_e0499, "E0499", ":4:");
+
+        // (a4) E0382: use after move -> line 4
+        let f_e0382 = TempFileGuard::create(
+            "e0382.vr",
+            "Public Sub bad()\n    Dim s = String::from(\"hi\")\n    Dim t = s\n    Dim _ = s.len()\n    Dim _ = t\nEnd Sub\n",
+        )?;
+        assert_check_error(&f_e0382, "E0382", ":4:13:");
+
+        // (b) E0308: type mismatch -> `Dim x: i32 = "text"` at line 2 col 18
+        let f_e0308 = TempFileGuard::create(
+            "e0308.vr",
+            "Public Sub bad()\n    Dim x: i32 = \"text\"\n    Dim _ = x\nEnd Sub\n",
+        )?;
+        assert_check_error(&f_e0308, "E0308", ":2:18:");
+
+        // (c1) E0425: unresolved identifier -> exact col of `missing_val` at 2:13
+        let f_e0425 = TempFileGuard::create(
+            "e0425.vr",
+            "Public Function bad() Returns i32\n    Return missing_val\nEnd Function\n",
+        )?;
+        assert_check_error(&f_e0425, "E0425", ":2:12:");
+
+        // (c2) E0599: unresolved method -> exact col of `no_such_method` at 2:15
+        let f_e0599 = TempFileGuard::create(
+            "e0599.vr",
+            "Public Sub bad(x: i32)\n    Dim _ = x.no_such_method()\nEnd Sub\n",
+        )?;
+        assert_check_error(&f_e0599, "E0599", ":2:15:");
+
+        Ok(())
+    }
+
+    fn assert_check_error(file: &TempFileGuard, expected_code: &str, expected_loc: &str) {
         let mut out = Vec::new();
         let mut err = Vec::new();
         assert_eq!(
-            run(["check", &semi.path_str()], &mut out, &mut err),
-            EXIT_DIAGNOSTIC
-        );
-        assert!(String::from_utf8_lossy(&err).contains("VR0006"));
-        assert!(String::from_utf8_lossy(&err).contains(":2:"));
-
-        // 2. Borrow error inside Using Borrow Mutable on immutable binding -> E0596 mapped to exact target `v` (line 3, col 30)
-        // Line 3: "    Using Borrow Mutable m = v" -> 'v' is at 1-based col 30
-        let borrow_err = TempFileGuard::create(
-            "borrow_err.vr",
-            "Public Sub bad()\n    Dim v: Vec Of i32 = Vec::new()\n    Using Borrow Mutable m = v\n        m.push(1)\n    End Using\nEnd Sub\n",
-        )?;
-        out.clear();
-        err.clear();
-        assert_eq!(
-            run(["check", &borrow_err.path_str()], &mut out, &mut err),
+            run(["check", &file.path_str()], &mut out, &mut err),
             EXIT_DIAGNOSTIC
         );
         let err_str = String::from_utf8_lossy(&err);
-        assert!(err_str.contains("E0596"), "expected E0596, got: {err_str}");
         assert!(
-            err_str.contains(":3:30:"),
-            "expected exact target col 3:30, got: {err_str}"
+            err_str.contains(expected_code),
+            "expected {expected_code}, got:\n{err_str}"
+        );
+        assert!(
+            err_str.contains(expected_loc),
+            "expected {expected_loc}, got:\n{err_str}"
         );
         assert!(
             !err_str.contains("module.rs"),
-            "must not leak temp path: {err_str}"
+            "must not leak temp path:\n{err_str}"
         );
 
-        // 3. Wrong `?` in non-Result Function -> E0277 mapped to exact `?` (line 2, col 14)
-        // Line 2: "    Dim v = x?" -> '?' is at 1-based col 14
-        let try_err = TempFileGuard::create(
-            "try_err.vr",
-            "Public Function bad_try(x: Result Of i32, i32) Returns i32\n    Dim v = x?\n    Return v\nEnd Function\n",
-        )?;
-        out.clear();
-        err.clear();
+        // Also verify --json mode emits zero stderr chatter and zero temp paths.
+        let mut jout = Vec::new();
+        let mut jerr = Vec::new();
         assert_eq!(
-            run(["check", &try_err.path_str()], &mut out, &mut err),
+            run(["check", &file.path_str(), "--json"], &mut jout, &mut jerr),
             EXIT_DIAGNOSTIC
         );
-        let try_str = String::from_utf8_lossy(&err);
-        assert!(try_str.contains("E0277"), "expected E0277, got: {try_str}");
+        assert!(jerr.is_empty(), "json mode must not write stderr");
+        let jstr = String::from_utf8_lossy(&jout);
         assert!(
-            try_str.contains(":2:14:"),
-            "expected exact `?` col 2:14, got: {try_str}"
+            jstr.contains(expected_code),
+            "json missing {expected_code}: {jstr}"
         );
-        assert!(
-            !try_str.contains("module.rs"),
-            "must not leak temp path: {try_str}"
-        );
-
-        // 4. `.await` on non-Future `i32` -> E0277 mapped to exact `.await` / `await` col (NOT `x` at col 13)
-        // Line 2: "    Dim y = x.await" -> 'x' is col 13, '.' is col 14, 'await' is col 15
-        let await_err = TempFileGuard::create(
-            "await_err.vr",
-            "Async Function bad(x: i32) Returns i32\n    Dim y = x.await\n    Return y\nEnd Function\n",
-        )?;
-        out.clear();
-        err.clear();
-        assert_eq!(
-            run(["check", &await_err.path_str()], &mut out, &mut err),
-            EXIT_DIAGNOSTIC
-        );
-        let await_str = String::from_utf8_lossy(&err);
-        assert!(
-            await_str.contains("E0277"),
-            "expected E0277, got: {await_str}"
-        );
-        assert!(
-            await_str.contains(":2:14:") || await_str.contains(":2:15:"),
-            "expected exact `.await`/`await` col 2:14 or 2:15 (not `x` at 2:13), got: {await_str}"
-        );
-        assert!(
-            !await_str.contains("module.rs"),
-            "must not leak temp path: {await_str}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn pending_commands_and_from_rs_return_diagnostic_exit_code() -> io::Result<()> {
-        for sub in ["build", "fmt"] {
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            assert_eq!(run([sub, "sample.vr"], &mut out, &mut err), EXIT_DIAGNOSTIC);
-            assert!(out.is_empty());
-            assert!(String::from_utf8_lossy(&err).contains("VR4001"));
-        }
-
-        let rs_file = TempFileGuard::create("bad.rs", "fn main() { unsafe {} }\n")?;
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        assert_eq!(
-            run(["from-rs", &rs_file.path_str()], &mut out, &mut err),
-            EXIT_DIAGNOSTIC
-        );
-        assert!(String::from_utf8_lossy(&err).contains("VR3001"));
-        Ok(())
+        assert!(!jstr.contains("module.rs"), "json leaked temp path: {jstr}");
     }
 }

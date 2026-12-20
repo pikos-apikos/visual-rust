@@ -68,6 +68,8 @@ entity Diagnostic {
 
 contract DeterministicTranspiler {
     lower: (vr_source: String) -> String
+    unlower: (rs_source: String) -> String
+    format_vr: (vr_source: String) -> String
     using_borrows_are_lexical: (vr_source: String, rs_output: String) -> Boolean
     round_trip_holds: (vr_source: String, rs_output: String) -> Boolean
 
@@ -76,6 +78,12 @@ contract DeterministicTranspiler {
 
     @invariant ParserDeterminism
         -- Identical .vr source produces identical AST and parser diagnostics.
+
+    @invariant FormatterIdempotence
+        -- format_vr(format_vr(v)) == format_vr(v) and lower(format_vr(v)) == lower(v).
+
+    @invariant RoundTripEquivalence
+        -- lower(unlower(lower(v))) == lower(v) for all valid Visual Rust modules.
 
     @invariant ZeroRuntimeSemantics
         -- Lowered Rust uses native rustc borrow checking with no custom runtime.

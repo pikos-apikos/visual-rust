@@ -1,0 +1,24 @@
+#[derive(Debug, PartialEq, Eq)]
+Public Struct TransferError
+    Public code: u32
+End Struct
+
+Async Function authorize_transfer(amount: u64) Returns Result Of String, TransferError
+    If amount == 0 Then
+        Return Err(TransferError { code: 1 })
+    End If
+    Return Ok(format!("ok:{}", amount))
+End Function
+
+Public Async Function collect_receipts(
+    amounts: Borrow [u64]
+) Returns Result Of Vec Of String, TransferError
+    Dim Mutable buffer: Vec Of String = Vec::new()
+    For amount In amounts
+        Dim receipt = authorize_transfer(*amount).await?
+        Using Borrow Mutable out = buffer
+            out.push(receipt)
+        End Using
+    End For
+    Return Ok(buffer)
+End Function

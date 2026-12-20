@@ -1,0 +1,19 @@
+Public Function sum_positive_squares(values: Borrow [i64]) Returns i64
+    Dim total: i64 = values
+        .iter()
+        .copied()
+        .filter(Function(x) => *x > 0)
+        .map(Function(x) => x * x)
+        .sum()
+    Return total
+End Function
+
+Public Function sum_squares_above(values: Borrow [i64], threshold: i64) Returns i64
+    Dim total: i64 = values
+        .iter()
+        .copied()
+        .filter(Function(x) => *x > threshold)
+        .map(Function(x) => x * x)
+        .sum()
+    Return total
+End Function

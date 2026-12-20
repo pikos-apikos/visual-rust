@@ -2,6 +2,8 @@
 
 pub mod formatter;
 pub mod lowerer;
+mod rs_lexer;
+mod rs_parser;
 pub mod unlowerer;
 
 pub use formatter::Formatter;
