@@ -2,6 +2,7 @@
 
 pub mod ast;
 pub mod lexer;
+pub mod parser;
 pub mod token;
 
 pub use ast::{
@@ -13,4 +14,5 @@ pub use ast::{
     WhileStmt,
 };
 pub use lexer::{LexOutput, Lexer};
+pub use parser::{ParseOutput, Parser, parse};
 pub use token::{Keyword, Token, TokenKind};

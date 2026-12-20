@@ -137,7 +137,24 @@ impl RsEmitter {
         })
     }
 
+    fn emit_spanned_docs(&mut self, docs: &[(String, Span)]) {
+        for (doc, span) in docs {
+            self.push_indent(span.start);
+            self.push_seg(doc, *span, SegmentKind::Copied);
+            self.push_synth("\n", span.end);
+        }
+    }
+
+    fn emit_docs(&mut self, docs: &[String], anchor: usize) {
+        for doc in docs {
+            self.push_indent(anchor);
+            self.push_synth(doc, anchor);
+            self.push_synth("\n", anchor);
+        }
+    }
+
     fn emit_module(&mut self, module: &AstModule) {
+        self.emit_docs(&module.inner_docs, module.span.start);
         for attr in &module.inner_attrs {
             self.emit_attr(attr);
             self.push_synth("\n", attr.span.end);
@@ -304,6 +321,7 @@ impl RsEmitter {
     }
 
     fn emit_function(&mut self, f: &FunctionDecl) {
+        self.emit_docs(&f.docs, f.span.start);
         for attr in &f.attrs {
             self.emit_attr(attr);
             self.push_synth("\n", attr.span.end);
@@ -318,8 +336,8 @@ impl RsEmitter {
         if let Some(generics) = &f.generics {
             self.emit_generics(generics);
         }
-        self.emit_params(&f.params, f.span.start);
-        self.push_synth(" -> ", f.span.start);
+        self.emit_params(&f.params, f.name_span.end);
+        self.push_synth(" -> ", f.returns_span.start);
         self.emit_type(&f.return_type);
         if let Some(wc) = &f.where_clause {
             self.emit_where(wc);
@@ -335,6 +353,7 @@ impl RsEmitter {
     }
 
     fn emit_function_sig(&mut self, f: &FunctionSig) {
+        self.emit_docs(&f.docs, f.span.start);
         for attr in &f.attrs {
             self.emit_attr(attr);
             self.push_synth("\n", attr.span.end);
@@ -348,8 +367,8 @@ impl RsEmitter {
         if let Some(generics) = &f.generics {
             self.emit_generics(generics);
         }
-        self.emit_params(&f.params, f.span.start);
-        self.push_synth(" -> ", f.span.start);
+        self.emit_params(&f.params, f.name_span.end);
+        self.push_synth(" -> ", f.returns_span.start);
         self.emit_type(&f.return_type);
         if let Some(wc) = &f.where_clause {
             self.emit_where(wc);
@@ -358,6 +377,7 @@ impl RsEmitter {
     }
 
     fn emit_sub(&mut self, s: &SubDecl) {
+        self.emit_docs(&s.docs, s.span.start);
         for attr in &s.attrs {
             self.emit_attr(attr);
             self.push_synth("\n", attr.span.end);
@@ -387,6 +407,7 @@ impl RsEmitter {
     }
 
     fn emit_sub_sig(&mut self, s: &SubSig) {
+        self.emit_docs(&s.docs, s.span.start);
         for attr in &s.attrs {
             self.emit_attr(attr);
             self.push_synth("\n", attr.span.end);
@@ -408,6 +429,7 @@ impl RsEmitter {
     }
 
     fn emit_struct(&mut self, st: &StructDecl) {
+        self.emit_docs(&st.docs, st.span.start);
         for attr in &st.attrs {
             self.emit_attr(attr);
             self.push_synth("\n", attr.span.end);
@@ -425,6 +447,7 @@ impl RsEmitter {
         self.push_synth(" {\n", st.span.start);
         self.indent += 1;
         for field in &st.fields {
+            self.emit_spanned_docs(&field.docs);
             for attr in &field.attrs {
                 self.emit_attr(attr);
                 self.push_synth("\n", attr.span.end);
@@ -442,6 +465,7 @@ impl RsEmitter {
     }
 
     fn emit_enum(&mut self, en: &EnumDecl) {
+        self.emit_docs(&en.docs, en.span.start);
         for attr in &en.attrs {
             self.emit_attr(attr);
             self.push_synth("\n", attr.span.end);
@@ -459,6 +483,7 @@ impl RsEmitter {
         self.push_synth(" {\n", en.span.start);
         self.indent += 1;
         for variant in &en.variants {
+            self.emit_spanned_docs(&variant.docs);
             for attr in &variant.attrs {
                 self.emit_attr(attr);
                 self.push_synth("\n", attr.span.end);
@@ -498,6 +523,18 @@ impl RsEmitter {
     }
 
     fn emit_trait(&mut self, tr: &TraitDecl) {
+        let has_async_fn = tr.items.iter().any(|item| match item {
+            TraitItem::FunctionSig(f) => f.is_async,
+            TraitItem::SubSig(s) => s.is_async,
+            TraitItem::Function(f) => f.is_async,
+            TraitItem::Sub(s) => s.is_async,
+            TraitItem::AssocType { .. } => false,
+        });
+        if has_async_fn {
+            self.push_indent(tr.span.start);
+            self.push_synth("#[allow(async_fn_in_trait)]\n", tr.span.start);
+        }
+        self.emit_docs(&tr.docs, tr.span.start);
         for attr in &tr.attrs {
             self.emit_attr(attr);
             self.push_synth("\n", attr.span.end);
@@ -516,7 +553,8 @@ impl RsEmitter {
         self.indent += 1;
         for item in &tr.items {
             match item {
-                TraitItem::AssocType { name, span } => {
+                TraitItem::AssocType { docs, name, span } => {
+                    self.emit_spanned_docs(docs);
                     self.push_indent(span.start);
                     self.push_seg(&format!("type {name}"), *span, SegmentKind::Rewritten);
                     self.push_synth(";\n", span.end);
@@ -533,6 +571,7 @@ impl RsEmitter {
     }
 
     fn emit_impl(&mut self, im: &ImplDecl) {
+        self.emit_docs(&im.docs, im.span.start);
         for attr in &im.attrs {
             self.emit_attr(attr);
             self.push_synth("\n", attr.span.end);
@@ -555,7 +594,13 @@ impl RsEmitter {
         self.indent += 1;
         for item in &im.items {
             match item {
-                ImplItem::AssocType { name, ty, span } => {
+                ImplItem::AssocType {
+                    docs,
+                    name,
+                    ty,
+                    span,
+                } => {
+                    self.emit_spanned_docs(docs);
                     self.push_indent(span.start);
                     self.push_seg(&format!("type {name} = "), *span, SegmentKind::Rewritten);
                     self.emit_type(ty);
@@ -630,16 +675,17 @@ impl RsEmitter {
     }
 
     fn emit_using(&mut self, u: &UsingStmt) {
+        let target_start = expr_span(&u.target).start;
         self.push_indent(u.span.start);
         self.push_synth("{\n", u.span.start);
         self.indent += 1;
         self.push_indent(u.span.start);
-        self.push_seg("let ", u.span, SegmentKind::Rewritten);
-        self.push_seg(&u.binding, u.span, SegmentKind::Rewritten);
+        self.push_synth("let ", u.binding_span.start);
+        self.push_seg(&u.binding, u.binding_span, SegmentKind::Copied);
         let borrow_op = if u.is_mutable { " = &mut " } else { " = &" };
-        self.push_seg(borrow_op, u.span, SegmentKind::Rewritten);
+        self.push_synth(borrow_op, target_start);
         self.emit_expr(&u.target);
-        self.push_synth(";\n", u.span.start);
+        self.push_synth(";\n", target_start);
         for stmt in &u.body {
             self.emit_stmt(stmt);
         }
@@ -651,7 +697,7 @@ impl RsEmitter {
     fn emit_if(&mut self, i: &IfStmt) {
         self.push_indent(i.span.start);
         self.push_seg("if ", i.span, SegmentKind::Rewritten);
-        self.emit_expr(&i.condition);
+        self.emit_header_expr(&i.condition);
         self.push_synth(" {\n", i.span.start);
         self.indent += 1;
         for stmt in &i.then_body {
@@ -661,7 +707,7 @@ impl RsEmitter {
         for (cond, body) in &i.else_if_branches {
             self.push_indent(i.span.start);
             self.push_seg("} else if ", i.span, SegmentKind::Rewritten);
-            self.emit_expr(cond);
+            self.emit_header_expr(cond);
             self.push_synth(" {\n", i.span.start);
             self.indent += 1;
             for stmt in body {
@@ -691,7 +737,7 @@ impl RsEmitter {
             } => {
                 self.push_indent(span.start);
                 self.push_seg("while ", *span, SegmentKind::Rewritten);
-                self.emit_expr(condition);
+                self.emit_header_expr(condition);
                 self.push_synth(" {\n", span.start);
                 self.indent += 1;
                 for stmt in body {
@@ -711,7 +757,7 @@ impl RsEmitter {
                 self.push_seg("while let ", *span, SegmentKind::Rewritten);
                 self.emit_pattern(pattern);
                 self.push_synth(" = ", span.start);
-                self.emit_expr(expr);
+                self.emit_header_expr(expr);
                 self.push_synth(" {\n", span.start);
                 self.indent += 1;
                 for stmt in body {
@@ -729,7 +775,7 @@ impl RsEmitter {
         self.push_seg("for ", f.span, SegmentKind::Rewritten);
         self.emit_pattern(&f.pattern);
         self.push_seg(" in ", f.span, SegmentKind::Rewritten);
-        self.emit_expr(&f.iter);
+        self.emit_header_expr(&f.iter);
         self.push_synth(" {\n", f.span.start);
         self.indent += 1;
         for stmt in &f.body {
@@ -743,7 +789,7 @@ impl RsEmitter {
     fn emit_match(&mut self, m: &MatchStmt) {
         self.push_indent(m.span.start);
         self.push_seg("match ", m.span, SegmentKind::Rewritten);
-        self.emit_expr(&m.scrutinee);
+        self.emit_header_expr(&m.scrutinee);
         self.push_synth(" {\n", m.span.start);
         self.indent += 1;
         for arm in &m.arms {
@@ -850,6 +896,14 @@ impl RsEmitter {
                     self.push_seg(name, *span, SegmentKind::Copied);
                 }
             }
+            Pattern::Path { segments, .. } => {
+                for (i, (seg, seg_span)) in segments.iter().enumerate() {
+                    if i > 0 {
+                        self.push_synth("::", seg_span.start);
+                    }
+                    self.push_seg(seg, *seg_span, SegmentKind::Copied);
+                }
+            }
             Pattern::Literal { raw, span } => self.push_seg(raw, *span, SegmentKind::Copied),
             Pattern::Tuple { elems, span } => {
                 self.push_synth("(", span.start);
@@ -878,6 +932,11 @@ impl RsEmitter {
         }
     }
 
+    fn emit_header_expr(&mut self, expr: &Expr) {
+        let needs_parens = contains_bare_struct_lit(expr);
+        self.emit_expr_with_parens(expr, needs_parens);
+    }
+
     fn emit_expr_with_parens(&mut self, expr: &Expr, needs_parens: bool) {
         let span = expr_span(expr);
         if needs_parens {
@@ -892,7 +951,61 @@ impl RsEmitter {
     fn emit_expr(&mut self, expr: &Expr) {
         match expr {
             Expr::Ident { name, span } => self.push_seg(name, *span, SegmentKind::Copied),
+            Expr::Path { segments, .. } => {
+                for (i, (seg, seg_span)) in segments.iter().enumerate() {
+                    if i > 0 {
+                        self.push_synth("::", seg_span.start);
+                    }
+                    self.push_seg(seg, *seg_span, SegmentKind::Copied);
+                }
+            }
             Expr::Literal { raw, span } => self.push_seg(raw, *span, SegmentKind::Copied),
+            Expr::StructLit { path, fields, span } => {
+                for (i, (seg, seg_span)) in path.iter().enumerate() {
+                    if i > 0 {
+                        self.push_synth("::", seg_span.start);
+                    }
+                    self.push_seg(seg, *seg_span, SegmentKind::Copied);
+                }
+                self.push_synth(" { ", span.start);
+                for (i, (fname, val, fspan)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        self.push_synth(", ", fspan.start);
+                    }
+                    self.push_seg(fname, *fspan, SegmentKind::Rewritten);
+                    if let Some(v) = val {
+                        self.push_synth(": ", fspan.start);
+                        self.emit_expr(v);
+                    }
+                }
+                self.push_synth(" }", span.end);
+            }
+            Expr::Index {
+                receiver,
+                index,
+                span,
+            } => {
+                let wrap = needs_postfix_receiver_parens(receiver);
+                self.emit_expr_with_parens(receiver, wrap);
+                self.push_synth("[", span.start);
+                self.emit_expr(index);
+                self.push_synth("]", span.end);
+            }
+            Expr::Range {
+                start,
+                end,
+                inclusive,
+                span,
+            } => {
+                if let Some(s_expr) = start {
+                    self.emit_expr(s_expr);
+                }
+                let op = if *inclusive { "..=" } else { ".." };
+                self.push_seg(op, *span, SegmentKind::Rewritten);
+                if let Some(e_expr) = end {
+                    self.emit_expr(e_expr);
+                }
+            }
             Expr::Paren { inner, span } => {
                 self.push_synth("(", span.start);
                 self.emit_expr(inner);
@@ -942,15 +1055,19 @@ impl RsEmitter {
                     self.push_synth(")", span.end);
                 }
             },
-            Expr::Await { inner, span } => {
+            Expr::Await {
+                inner, await_span, ..
+            } => {
                 let wrap = needs_postfix_receiver_parens(inner);
                 self.emit_expr_with_parens(inner, wrap);
-                self.push_seg(".await", *span, SegmentKind::Rewritten);
+                self.push_seg(".await", *await_span, SegmentKind::Copied);
             }
-            Expr::Try { inner, span } => {
+            Expr::Try {
+                inner, qmark_span, ..
+            } => {
                 let wrap = needs_postfix_receiver_parens(inner);
                 self.emit_expr_with_parens(inner, wrap);
-                self.push_seg("?", *span, SegmentKind::Rewritten);
+                self.push_seg("?", *qmark_span, SegmentKind::Copied);
             }
             Expr::Field {
                 base,
@@ -1120,13 +1237,16 @@ pub(crate) fn needs_binary_child_parens(child: &Expr, parent_prec: u8, is_right:
             let child_prec = binary_precedence(*op);
             child_prec < parent_prec || (is_right && child_prec == parent_prec)
         }
-        Expr::Closure(_) => true,
+        Expr::Closure(_) | Expr::Range { .. } => true,
         _ => false,
     }
 }
 
 pub(crate) fn needs_unary_operand_parens(inner: &Expr) -> bool {
-    matches!(inner, Expr::Binary { .. } | Expr::Closure(_))
+    matches!(
+        inner,
+        Expr::Binary { .. } | Expr::Closure(_) | Expr::Range { .. }
+    )
 }
 
 pub(crate) fn needs_postfix_receiver_parens(receiver: &Expr) -> bool {
@@ -1137,13 +1257,41 @@ pub(crate) fn needs_postfix_receiver_parens(receiver: &Expr) -> bool {
             | Expr::Borrow { .. }
             | Expr::Move { .. }
             | Expr::Closure(_)
+            | Expr::Range { .. }
     )
+}
+
+fn contains_bare_struct_lit(expr: &Expr) -> bool {
+    match expr {
+        Expr::StructLit { .. } => true,
+        Expr::Binary { left, right, .. } => {
+            contains_bare_struct_lit(left) || contains_bare_struct_lit(right)
+        }
+        Expr::Unary { inner, .. }
+        | Expr::Borrow { inner, .. }
+        | Expr::Move { inner, .. }
+        | Expr::Await { inner, .. }
+        | Expr::Try { inner, .. } => contains_bare_struct_lit(inner),
+        Expr::Field { base, .. } => contains_bare_struct_lit(base),
+        Expr::MethodCall { receiver, .. } | Expr::Index { receiver, .. } => {
+            contains_bare_struct_lit(receiver)
+        }
+        Expr::Range { start, end, .. } => {
+            start.as_deref().is_some_and(contains_bare_struct_lit)
+                || end.as_deref().is_some_and(contains_bare_struct_lit)
+        }
+        _ => false,
+    }
 }
 
 fn expr_span(expr: &Expr) -> Span {
     match expr {
         Expr::Ident { span, .. }
+        | Expr::Path { span, .. }
         | Expr::Literal { span, .. }
+        | Expr::StructLit { span, .. }
+        | Expr::Index { span, .. }
+        | Expr::Range { span, .. }
         | Expr::Paren { span, .. }
         | Expr::Borrow { span, .. }
         | Expr::Move { span, .. }
@@ -1186,8 +1334,10 @@ mod tests {
         );
         let span = Span::new(0, vr.len());
         let module = AstModule {
+            inner_docs: vec![],
             inner_attrs: vec![],
             items: vec![Item::Sub(SubDecl {
+                docs: vec![],
                 attrs: vec![],
                 visibility: Visibility::Private,
                 is_async: false,
@@ -1227,6 +1377,7 @@ mod tests {
                     Stmt::Using(UsingStmt {
                         is_mutable: true,
                         binding: String::from("out"),
+                        binding_span: span,
                         target: Expr::Ident {
                             name: String::from("buffer"),
                             span,
@@ -1283,8 +1434,10 @@ mod tests {
         );
         let s = Span::new(0, vr.len());
         let module = AstModule {
+            inner_docs: vec![],
             inner_attrs: vec![],
             items: vec![Item::Trait(TraitDecl {
+                docs: vec![],
                 attrs: vec![],
                 visibility: Visibility::Public,
                 name: String::from("Container"),
@@ -1292,10 +1445,12 @@ mod tests {
                 where_clause: None,
                 items: vec![
                     TraitItem::AssocType {
+                        docs: vec![],
                         name: String::from("Item"),
                         span: s,
                     },
                     TraitItem::FunctionSig(FunctionSig {
+                        docs: vec![],
                         attrs: vec![],
                         is_async: false,
                         name: String::from("pop"),
@@ -1305,6 +1460,7 @@ mod tests {
                             kind: SelfKind::BorrowMut,
                             span: s,
                         }],
+                        returns_span: s,
                         return_type: TypeExpr::Path {
                             segments: vec![String::from("Option")],
                             args: vec![TypeExpr::Path {
@@ -1442,8 +1598,10 @@ mod tests {
         });
 
         let module = AstModule {
+            inner_docs: vec![],
             inner_attrs: vec![],
             items: vec![Item::Sub(SubDecl {
+                docs: vec![],
                 attrs: vec![],
                 visibility: Visibility::Private,
                 is_async: false,
@@ -1492,8 +1650,10 @@ mod tests {
 
         // Move wrapping an already-move closure must not emit `move move`.
         let valid_mod = AstModule {
+            inner_docs: vec![],
             inner_attrs: vec![],
             items: vec![Item::Sub(SubDecl {
+                docs: vec![],
                 attrs: vec![],
                 visibility: Visibility::Private,
                 is_async: false,
@@ -1532,8 +1692,10 @@ mod tests {
 
         // Move wrapping a non-closure expression returns VR2002 LowerError.
         let invalid_mod = AstModule {
+            inner_docs: vec![],
             inner_attrs: vec![],
             items: vec![Item::Sub(SubDecl {
+                docs: vec![],
                 attrs: vec![],
                 visibility: Visibility::Private,
                 is_async: false,
@@ -1571,8 +1733,10 @@ mod tests {
         let vr = String::from("Sub run()\nEnd Sub\n");
         let s = Span::new(0, vr.len());
         let module = AstModule {
+            inner_docs: vec![],
             inner_attrs: vec![],
             items: vec![Item::Sub(SubDecl {
+                docs: vec![],
                 attrs: vec![],
                 visibility: Visibility::Private,
                 is_async: false,
@@ -1660,8 +1824,10 @@ mod tests {
         let full_span = Span::new(0, vr.len());
 
         let module = AstModule {
+            inner_docs: vec![],
             inner_attrs: vec![],
             items: vec![Item::Sub(SubDecl {
+                docs: vec![],
                 attrs: vec![],
                 visibility: Visibility::Private,
                 is_async: false,
@@ -1699,6 +1865,71 @@ mod tests {
             vr.get(mapped.vr_span.start..mapped.vr_span.end),
             Some("balance")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_doc_comments_through_parse_lower_and_format() -> Result<(), LowerError> {
+        let vr = "\
+//! Inner module doc
+/// Outer function doc
+Public Function id(x: i32) Returns i32
+    Return x
+End Function
+";
+        let parsed = vr_syntax::parse(vr);
+        assert!(parsed.diagnostics.is_empty());
+        let lowered = Lowerer::new().lower_module(vr, &parsed.module)?;
+        assert!(lowered.rs_source.contains("//! Inner module doc\n"));
+        assert!(lowered.rs_source.contains("/// Outer function doc\n"));
+
+        let formatted = crate::Formatter::new().format_module(&parsed.module);
+        assert!(formatted.contains("//! Inner module doc\n"));
+        assert!(formatted.contains("/// Outer function doc\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_field_variant_and_assoc_type_doc_comments() -> Result<(), LowerError> {
+        let vr = "\
+Public Struct S
+    /// field doc
+    Public x: i32
+End Struct
+
+Public Enum E
+    /// variant doc
+    Unit
+End Enum
+
+Public Trait T
+    /// assoc doc
+    Type Item
+End Trait
+
+Impl T For S
+    /// impl assoc doc
+    Type Item = i32
+End Impl
+";
+        let parsed = vr_syntax::parse(vr);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            parsed.diagnostics
+        );
+
+        let lowered = Lowerer::new().lower_module(vr, &parsed.module)?;
+        assert!(lowered.rs_source.contains("/// field doc\n"));
+        assert!(lowered.rs_source.contains("/// variant doc\n"));
+        assert!(lowered.rs_source.contains("/// assoc doc\n"));
+        assert!(lowered.rs_source.contains("/// impl assoc doc\n"));
+
+        let formatted = crate::Formatter::new().format_module(&parsed.module);
+        assert!(formatted.contains("/// field doc\n"));
+        assert!(formatted.contains("/// variant doc\n"));
+        assert!(formatted.contains("/// assoc doc\n"));
+        assert!(formatted.contains("/// impl assoc doc\n"));
         Ok(())
     }
 }

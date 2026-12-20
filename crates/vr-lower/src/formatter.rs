@@ -67,7 +67,24 @@ impl VrFmt {
         }
     }
 
+    fn format_spanned_docs(&mut self, docs: &[(String, vr_spans::Span)], indent: usize) {
+        for (doc, _) in docs {
+            self.push_indent(indent);
+            self.out.push_str(doc);
+            self.out.push('\n');
+        }
+    }
+
+    fn format_docs(&mut self, docs: &[String], indent: usize) {
+        for doc in docs {
+            self.push_indent(indent);
+            self.out.push_str(doc);
+            self.out.push('\n');
+        }
+    }
+
     fn format_module(&mut self, module: &AstModule) {
+        self.format_docs(&module.inner_docs, 0);
         for attr in &module.inner_attrs {
             self.format_attr(attr, 0);
             self.out.push('\n');
@@ -211,6 +228,7 @@ impl VrFmt {
             }
             Item::Struct(st) => {
                 let saved = self.push_generics_scope(st.generics.as_ref());
+                self.format_docs(&st.docs, 0);
                 for attr in &st.attrs {
                     self.format_attr(attr, 0);
                     self.out.push('\n');
@@ -226,6 +244,7 @@ impl VrFmt {
                 }
                 self.out.push('\n');
                 for f in &st.fields {
+                    self.format_spanned_docs(&f.docs, 1);
                     for attr in &f.attrs {
                         self.format_attr(attr, 1);
                         self.out.push('\n');
@@ -242,6 +261,7 @@ impl VrFmt {
             }
             Item::Enum(en) => {
                 let saved = self.push_generics_scope(en.generics.as_ref());
+                self.format_docs(&en.docs, 0);
                 for attr in &en.attrs {
                     self.format_attr(attr, 0);
                     self.out.push('\n');
@@ -257,6 +277,7 @@ impl VrFmt {
                 }
                 self.out.push('\n');
                 for v in &en.variants {
+                    self.format_spanned_docs(&v.docs, 1);
                     for attr in &v.attrs {
                         self.format_attr(attr, 1);
                         self.out.push('\n');
@@ -295,6 +316,7 @@ impl VrFmt {
             }
             Item::Trait(tr) => {
                 let saved = self.push_generics_scope(tr.generics.as_ref());
+                self.format_docs(&tr.docs, 0);
                 for attr in &tr.attrs {
                     self.format_attr(attr, 0);
                     self.out.push('\n');
@@ -311,7 +333,8 @@ impl VrFmt {
                 self.out.push('\n');
                 for trait_item in &tr.items {
                     match trait_item {
-                        TraitItem::AssocType { name, .. } => {
+                        TraitItem::AssocType { docs, name, .. } => {
+                            self.format_spanned_docs(docs, 1);
                             self.push_indent(1);
                             self.out.push_str("Type ");
                             self.out.push_str(name);
@@ -328,6 +351,7 @@ impl VrFmt {
             }
             Item::Impl(im) => {
                 let saved = self.push_generics_scope(im.generics.as_ref());
+                self.format_docs(&im.docs, 0);
                 for attr in &im.attrs {
                     self.format_attr(attr, 0);
                     self.out.push('\n');
@@ -348,7 +372,8 @@ impl VrFmt {
                 self.out.push('\n');
                 for impl_item in &im.items {
                     match impl_item {
-                        ImplItem::AssocType { name, ty, .. } => {
+                        ImplItem::AssocType { docs, name, ty, .. } => {
+                            self.format_spanned_docs(docs, 1);
                             self.push_indent(1);
                             self.out.push_str("Type ");
                             self.out.push_str(name);
@@ -379,6 +404,7 @@ impl VrFmt {
 
     fn format_function_sig(&mut self, f: &FunctionSig, indent: usize) {
         let saved = self.push_generics_scope(f.generics.as_ref());
+        self.format_docs(&f.docs, indent);
         for attr in &f.attrs {
             self.format_attr(attr, indent);
             self.out.push('\n');
@@ -404,6 +430,7 @@ impl VrFmt {
 
     fn format_sub_sig(&mut self, s: &SubSig, indent: usize) {
         let saved = self.push_generics_scope(s.generics.as_ref());
+        self.format_docs(&s.docs, indent);
         for attr in &s.attrs {
             self.format_attr(attr, indent);
             self.out.push('\n');
@@ -427,6 +454,7 @@ impl VrFmt {
 
     fn format_function(&mut self, f: &FunctionDecl, indent: usize) {
         let saved = self.push_generics_scope(f.generics.as_ref());
+        self.format_docs(&f.docs, indent);
         for attr in &f.attrs {
             self.format_attr(attr, indent);
             self.out.push('\n');
@@ -458,6 +486,7 @@ impl VrFmt {
 
     fn format_sub(&mut self, s: &SubDecl, indent: usize) {
         let saved = self.push_generics_scope(s.generics.as_ref());
+        self.format_docs(&s.docs, indent);
         for attr in &s.attrs {
             self.format_attr(attr, indent);
             self.out.push('\n');
@@ -720,6 +749,14 @@ impl VrFmt {
                 }
                 self.out.push_str(name);
             }
+            Pattern::Path { segments, .. } => {
+                for (i, (seg, _)) in segments.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str("::");
+                    }
+                    self.out.push_str(seg);
+                }
+            }
             Pattern::Literal { raw, .. } => self.out.push_str(raw),
             Pattern::Tuple { elems, .. } => {
                 self.out.push('(');
@@ -761,7 +798,58 @@ impl VrFmt {
     fn format_expr(&mut self, expr: &Expr, indent: usize) {
         match expr {
             Expr::Ident { name, .. } => self.out.push_str(name),
+            Expr::Path { segments, .. } => {
+                for (i, (seg, _)) in segments.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str("::");
+                    }
+                    self.out.push_str(seg);
+                }
+            }
             Expr::Literal { raw, .. } => self.out.push_str(raw),
+            Expr::StructLit { path, fields, .. } => {
+                for (i, (seg, _)) in path.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str("::");
+                    }
+                    self.out.push_str(seg);
+                }
+                self.out.push_str(" { ");
+                for (i, (fname, val, _)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.out.push_str(fname);
+                    if let Some(v) = val {
+                        self.out.push_str(": ");
+                        self.format_expr(v, indent);
+                    }
+                }
+                self.out.push_str(" }");
+            }
+            Expr::Index {
+                receiver, index, ..
+            } => {
+                let wrap = needs_postfix_receiver_parens(receiver);
+                self.format_expr_with_parens(receiver, indent, wrap);
+                self.out.push('[');
+                self.format_expr(index, indent);
+                self.out.push(']');
+            }
+            Expr::Range {
+                start,
+                end,
+                inclusive,
+                ..
+            } => {
+                if let Some(s_expr) = start {
+                    self.format_expr(s_expr, indent);
+                }
+                self.out.push_str(if *inclusive { "..=" } else { ".." });
+                if let Some(e_expr) = end {
+                    self.format_expr(e_expr, indent);
+                }
+            }
             Expr::Paren { inner, .. } => {
                 self.out.push('(');
                 self.format_expr(inner, indent);
@@ -946,8 +1034,10 @@ mod tests {
     fn formats_using_borrow_canonically() {
         let s = Span::point(0);
         let module = AstModule {
+            inner_docs: vec![],
             inner_attrs: vec![],
             items: vec![Item::Sub(SubDecl {
+                docs: vec![],
                 attrs: vec![],
                 visibility: Visibility::Public,
                 is_async: false,
@@ -959,6 +1049,7 @@ mod tests {
                 body: vec![Stmt::Using(UsingStmt {
                     is_mutable: false,
                     binding: String::from("view"),
+                    binding_span: s,
                     target: Expr::Ident {
                         name: String::from("data"),
                         span: s,
@@ -1008,9 +1099,11 @@ mod tests {
         };
 
         let module = AstModule {
+            inner_docs: vec![],
             inner_attrs: vec![],
             items: vec![
                 Item::Struct(StructDecl {
+                    docs: vec![],
                     attrs: vec![derive_attr.clone()],
                     visibility: Visibility::Public,
                     name: String::from("Boxed"),
@@ -1023,6 +1116,7 @@ mod tests {
                     }),
                     where_clause: Some(wc.clone()),
                     fields: vec![StructField {
+                        docs: vec![],
                         attrs: vec![field_attr.clone()],
                         visibility: Visibility::Private,
                         name: String::from("inner"),
@@ -1036,6 +1130,7 @@ mod tests {
                     span: s,
                 }),
                 Item::Enum(EnumDecl {
+                    docs: vec![],
                     attrs: vec![derive_attr.clone()],
                     visibility: Visibility::Public,
                     name: String::from("Event"),
@@ -1043,6 +1138,7 @@ mod tests {
                     where_clause: Some(wc.clone()),
                     variants: vec![
                         EnumVariant {
+                            docs: vec![],
                             attrs: vec![field_attr.clone()],
                             name: String::from("Pair"),
                             payload: VariantPayload::Tuple(vec![
@@ -1060,9 +1156,11 @@ mod tests {
                             span: s,
                         },
                         EnumVariant {
+                            docs: vec![],
                             attrs: vec![],
                             name: String::from("Named"),
                             payload: VariantPayload::Struct(vec![StructField {
+                                docs: vec![],
                                 attrs: vec![],
                                 visibility: Visibility::Private,
                                 name: String::from("code"),
@@ -1079,6 +1177,7 @@ mod tests {
                     span: s,
                 }),
                 Item::Trait(TraitDecl {
+                    docs: vec![],
                     attrs: vec![derive_attr.clone()],
                     visibility: Visibility::Public,
                     name: String::from("Container"),
@@ -1086,10 +1185,12 @@ mod tests {
                     where_clause: Some(wc.clone()),
                     items: vec![
                         TraitItem::AssocType {
+                            docs: vec![],
                             name: String::from("Item"),
                             span: s,
                         },
                         TraitItem::FunctionSig(FunctionSig {
+                            docs: vec![],
                             attrs: vec![],
                             is_async: false,
                             name: String::from("pop"),
@@ -1099,6 +1200,7 @@ mod tests {
                                 kind: SelfKind::BorrowMut,
                                 span: s,
                             }],
+                            returns_span: s,
                             return_type: TypeExpr::Path {
                                 segments: vec![String::from("Option")],
                                 args: vec![TypeExpr::Path {
@@ -1115,6 +1217,7 @@ mod tests {
                     span: s,
                 }),
                 Item::Impl(ImplDecl {
+                    docs: vec![],
                     attrs: vec![derive_attr],
                     generics: Some(GenericParams {
                         params: vec![GenericParam::Type {
@@ -1140,6 +1243,7 @@ mod tests {
                     where_clause: Some(wc),
                     items: vec![
                         ImplItem::AssocType {
+                            docs: vec![],
                             name: String::from("Item"),
                             ty: TypeExpr::Path {
                                 segments: vec![String::from("T")],
@@ -1149,6 +1253,7 @@ mod tests {
                             span: s,
                         },
                         ImplItem::Sub(SubDecl {
+                            docs: vec![],
                             attrs: vec![],
                             visibility: Visibility::Private,
                             is_async: false,
@@ -1209,8 +1314,10 @@ mod tests {
     fn preserves_generic_type_param_projection_and_deduplicates_move_closure() {
         let s = Span::point(0);
         let module = AstModule {
+            inner_docs: vec![],
             inner_attrs: vec![],
             items: vec![Item::Function(FunctionDecl {
+                docs: vec![],
                 attrs: vec![],
                 visibility: Visibility::Public,
                 is_async: false,
@@ -1238,6 +1345,7 @@ mod tests {
                     },
                     span: s,
                 }],
+                returns_span: s,
                 return_type: TypeExpr::Path {
                     segments: vec![String::from("Option")],
                     args: vec![TypeExpr::Path {

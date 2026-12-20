@@ -2,6 +2,7 @@ use vr_spans::Span;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AstModule {
+    pub inner_docs: Vec<String>,
     pub inner_attrs: Vec<OpaqueAttr>,
     pub items: Vec<Item>,
     pub span: Span,
@@ -117,6 +118,7 @@ pub enum Param {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionDecl {
+    pub docs: Vec<String>,
     pub attrs: Vec<OpaqueAttr>,
     pub visibility: Visibility,
     pub is_async: bool,
@@ -124,6 +126,7 @@ pub struct FunctionDecl {
     pub name_span: Span,
     pub generics: Option<GenericParams>,
     pub params: Vec<Param>,
+    pub returns_span: Span,
     pub return_type: TypeExpr,
     pub where_clause: Option<WhereClause>,
     pub body: Vec<Stmt>,
@@ -132,6 +135,7 @@ pub struct FunctionDecl {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubDecl {
+    pub docs: Vec<String>,
     pub attrs: Vec<OpaqueAttr>,
     pub visibility: Visibility,
     pub is_async: bool,
@@ -146,6 +150,7 @@ pub struct SubDecl {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructDecl {
+    pub docs: Vec<String>,
     pub attrs: Vec<OpaqueAttr>,
     pub visibility: Visibility,
     pub name: String,
@@ -157,6 +162,7 @@ pub struct StructDecl {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructField {
+    pub docs: Vec<(String, Span)>,
     pub attrs: Vec<OpaqueAttr>,
     pub visibility: Visibility,
     pub name: String,
@@ -166,6 +172,7 @@ pub struct StructField {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumDecl {
+    pub docs: Vec<String>,
     pub attrs: Vec<OpaqueAttr>,
     pub visibility: Visibility,
     pub name: String,
@@ -177,6 +184,7 @@ pub struct EnumDecl {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumVariant {
+    pub docs: Vec<(String, Span)>,
     pub attrs: Vec<OpaqueAttr>,
     pub name: String,
     pub payload: VariantPayload,
@@ -192,6 +200,7 @@ pub enum VariantPayload {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraitDecl {
+    pub docs: Vec<String>,
     pub attrs: Vec<OpaqueAttr>,
     pub visibility: Visibility,
     pub name: String,
@@ -203,12 +212,14 @@ pub struct TraitDecl {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionSig {
+    pub docs: Vec<String>,
     pub attrs: Vec<OpaqueAttr>,
     pub is_async: bool,
     pub name: String,
     pub name_span: Span,
     pub generics: Option<GenericParams>,
     pub params: Vec<Param>,
+    pub returns_span: Span,
     pub return_type: TypeExpr,
     pub where_clause: Option<WhereClause>,
     pub span: Span,
@@ -216,6 +227,7 @@ pub struct FunctionSig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubSig {
+    pub docs: Vec<String>,
     pub attrs: Vec<OpaqueAttr>,
     pub is_async: bool,
     pub name: String,
@@ -228,7 +240,11 @@ pub struct SubSig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TraitItem {
-    AssocType { name: String, span: Span },
+    AssocType {
+        docs: Vec<(String, Span)>,
+        name: String,
+        span: Span,
+    },
     FunctionSig(FunctionSig),
     SubSig(SubSig),
     Function(FunctionDecl),
@@ -237,6 +253,7 @@ pub enum TraitItem {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImplDecl {
+    pub docs: Vec<String>,
     pub attrs: Vec<OpaqueAttr>,
     pub generics: Option<GenericParams>,
     pub trait_type: Option<TypeExpr>,
@@ -249,6 +266,7 @@ pub struct ImplDecl {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImplItem {
     AssocType {
+        docs: Vec<(String, Span)>,
         name: String,
         ty: TypeExpr,
         span: Span,
@@ -304,6 +322,7 @@ pub struct DimStmt {
 pub struct UsingStmt {
     pub is_mutable: bool,
     pub binding: String,
+    pub binding_span: Span,
     pub target: Expr,
     pub body: Vec<Stmt>,
     pub span: Span,
@@ -396,6 +415,10 @@ pub enum Pattern {
         name: String,
         span: Span,
     },
+    Path {
+        segments: Vec<(String, Span)>,
+        span: Span,
+    },
     Literal {
         raw: String,
         span: Span,
@@ -466,8 +489,28 @@ pub enum Expr {
         name: String,
         span: Span,
     },
+    Path {
+        segments: Vec<(String, Span)>,
+        span: Span,
+    },
     Literal {
         raw: String,
+        span: Span,
+    },
+    StructLit {
+        path: Vec<(String, Span)>,
+        fields: Vec<(String, Option<Expr>, Span)>,
+        span: Span,
+    },
+    Index {
+        receiver: Box<Expr>,
+        index: Box<Expr>,
+        span: Span,
+    },
+    Range {
+        start: Option<Box<Expr>>,
+        end: Option<Box<Expr>>,
+        inclusive: bool,
         span: Span,
     },
     Borrow {
@@ -489,10 +532,12 @@ pub enum Expr {
     },
     Await {
         inner: Box<Expr>,
+        await_span: Span,
         span: Span,
     },
     Try {
         inner: Box<Expr>,
+        qmark_span: Span,
         span: Span,
     },
     Field {

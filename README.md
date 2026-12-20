@@ -57,6 +57,7 @@ End Function
 Public Function sum_positive_squares(values: Borrow [i64]) Returns i64
     Dim total: i64 = values
         .iter()
+        .copied()
         .filter(Function(x) => *x > 0)
         .map(Function(x) => x * x)
         .sum()

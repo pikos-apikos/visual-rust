@@ -74,6 +74,9 @@ contract DeterministicTranspiler {
     @invariant Determinism
         -- Identical .vr source produces byte-identical .rs output and span map.
 
+    @invariant ParserDeterminism
+        -- Identical .vr source produces identical AST and parser diagnostics.
+
     @invariant ZeroRuntimeSemantics
         -- Lowered Rust uses native rustc borrow checking with no custom runtime.
 }

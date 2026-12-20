@@ -1,9 +1,14 @@
 #![forbid(unsafe_code)]
 
+pub mod rustc_json;
 pub mod rustc_map;
 pub mod span_map;
 
-pub use rustc_map::{RustcDiagnostic, RustcExpansion, RustcSpan, map_rustc_diagnostic};
+pub use rustc_json::parse_rustc_json_diagnostics;
+pub use rustc_map::{
+    RustcChild, RustcDiagnostic, RustcExpansion, RustcSpan, map_rustc_diagnostic,
+    map_rustc_diagnostic_for_file,
+};
 pub use span_map::{
     MappedSpan, SPAN_MAP_SCHEMA_VERSION, SegmentKind, SpanMap, SpanMapError, SpanMapHeader,
     SpanSegment, digest_bytes,

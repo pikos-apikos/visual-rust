@@ -93,13 +93,13 @@ UseDecl         := [ Visibility ] "Use" Path [ "As" Ident ] NEWLINE ;
 
 FunctionDecl    := { OuterAttr } [ Visibility ] [ "Async" ] "Function" Ident
                    [ GenericParams ] "(" [ ParamList ] ")" "Returns" TypeExpr
-                   [ WhereClause ] NEWLINE
+                   [ [ NEWLINE ] WhereClause ] NEWLINE
                    { Stmt }
                    "End" "Function" NEWLINE ;
 
 SubDecl         := { OuterAttr } [ Visibility ] [ "Async" ] "Sub" Ident
                    [ GenericParams ] "(" [ ParamList ] ")"
-                   [ WhereClause ] NEWLINE
+                   [ [ NEWLINE ] WhereClause ] NEWLINE
                    { Stmt }
                    "End" "Sub" NEWLINE ;
 
@@ -210,7 +210,10 @@ Expr            := ClosureExpr
                  | ChannelExpr
                  | BorrowExpr
                  | MoveExpr
-                 | BinaryExpr ;
+                 | RangeExpr ;
+
+RangeExpr       := BinaryExpr [ ( ".." | "..=" ) [ BinaryExpr ] ]
+                 | ( ".." | "..=" ) [ BinaryExpr ] ;
 
 BinaryExpr      := UnaryExpr { BinaryOp UnaryExpr } ;
 BinaryOp        := "||" | "&&" | "==" | "!=" | "<" | "<=" | ">" | ">="
@@ -262,9 +265,12 @@ OpaqueMacro     := Path "!" ( "(" RawRustTokenTree ")"
    - Implicit tail expressions are NOT permitted in `.vr`.
 2. **Associated Type Projections:**
    - Inside `Trait` and `Impl` blocks, associated type projections on `Self` or generic type parameters use dot notation (`Self.Item`, `T.Item`) and lower to `Self::Item`, `T::Item`.
-3. **Generics and Bounds:**
+3. **Generics, `Of` Disambiguation, and Bounds:**
    - Generic parameters are introduced with `Of`, with all `Lifetime` parameters strictly before type parameters (`Of Lifetime a, T`).
    - All trait and lifetime bounds live in `Where` clauses (`T Implements PartialOrd`, `T Outlives Lifetime a`, `Lifetime a Outlives Lifetime b`).
+   - **Two-level `Of` disambiguation:**
+     - Top-level generic type applications accept comma-separated `TypeArg` lists (`Result Of Vec Of String, TransferError`), stopping before an outer parameter, struct/variant field, `Where` predicate, or untyped closure parameter (`Function(x: Vec Of i32, y) => y`).
+     - Inside tuple types `(A, B)`, each element parses with single-argument `Of` (`(Vec Of i32, String)` -> `(Vec<i32>, String)`); multi-argument `Of` types inside tuples or nested inside another `Of` are grouped with parentheses (`((Result Of i32, String), bool)`, `Option Of (Result Of i32, String)`, `Result Of (HashMap Of String, i32), String`).
 4. **Explicit Concurrency Primitives:**
    - `Channel()` lowers to `std::sync::mpsc::channel()`.
    - `Channel(n)` lowers to `std::sync::mpsc::sync_channel(n)`.
