@@ -1,0 +1,8 @@
+Public Const LIMIT: usize = 4
+Const WEIGHTS: [i32; LIMIT] = [3, 5, 7, 11]
+Const PADDED: [i32; 3] = [2; 3]
+
+Sub main()
+    Dim total: i32 = WEIGHTS[0] + WEIGHTS[3] + PADDED[2]
+    println!("{}:{}", LIMIT, total)
+End Sub

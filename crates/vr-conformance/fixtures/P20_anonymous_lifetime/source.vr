@@ -1,0 +1,24 @@
+Struct View Of Lifetime a
+    data: Borrow Lifetime a i32
+End Struct
+
+Function read_ref(x: Borrow Lifetime _ i32) Returns i32
+    Return *x
+End Function
+
+Sub bump_ref(x: Borrow Lifetime _ Mutable i32)
+    *x += 5
+End Sub
+
+Function read_view(v: View Of Lifetime _) Returns i32
+    Return *v.data
+End Function
+
+Sub main()
+    Dim Mutable n: i32 = 10
+    bump_ref(Borrow Mutable n)
+    Dim a: i32 = read_ref(Borrow n)
+    Dim v = View { data: Borrow n }
+    Dim b: i32 = read_view(v)
+    println!("{}:{}", a, b)
+End Sub

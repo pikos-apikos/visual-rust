@@ -8,7 +8,7 @@ This document defines the normative lexical rules, grammar, and syntactic conven
 - Source files are UTF-8 text.
 - Horizontal whitespace (`' '`, `'\t'`) separates tokens and carries no semantic meaning. Indentation is conventional only.
 - Newlines (`\n` or `\r\n`) are significant statement terminators.
-- Semicolons (`;`) are NOT valid statement terminators in `.vr` source outside opaque Rust islands.
+- Semicolons (`;`) are NOT valid statement terminators in `.vr` source outside opaque Rust islands and fixed-size array delimiters (`[T; N]` / `[e; N]`).
 
 ### 1.2 Comments
 - Line comments begin with `//` and extend to the end of the line (not including the newline).
@@ -21,16 +21,16 @@ Keywords are **case-sensitive** and written in canonical PascalCase (except `sel
 ```text
 Use        As         Public     Crate      Super      Async
 Function   Sub        Dim        Struct     Enum       Trait
-Impl       Type       Returns    Of         Lifetime   Where
-Implements Outlives   If         Then       Else       Match
-Case       While      Let        In         For        Return
-Mutable    Move       Borrow     Using      Spawn      Channel
-End        Self       self
+Impl       Type       Const      Static     Returns    Of
+Lifetime   Where      Implements Outlives   If         Then
+Else       Match      Case       While      Let        In
+For        Return     Mutable    Move       Borrow     Using
+Spawn      Channel    End        Self       self
 ```
 
 ### 1.4 Identifiers and Backtick Escaping
 - In the std-only lexer, identifiers start with `_` or any Unicode alphabetic scalar (`char::is_alphabetic`) and continue with `_` or any Unicode alphanumeric scalar (`char::is_alphanumeric`).
-- **Case-insensitive keyword reservation:** An unescaped identifier MUST NOT match any Visual Rust keyword case-insensitively (for example, `function`, `FUNCTION`, `using`, `borrow`, `end`, `as` are rejected as invalid identifiers with `VR0004`). Exception: lowercase `crate` or `super` immediately followed on the same line (with optional spaces/tabs) by `::` is lexed as a qualified path root (`crate::`, `super::`).
+- **Case-insensitive keyword reservation:** An unescaped identifier MUST NOT match any Visual Rust keyword case-insensitively (for example, `function`, `FUNCTION`, `using`, `borrow`, `end`, `as` are rejected as invalid identifiers with `VR0004`). Exceptions: (1) lowercase `crate` or `super` immediately followed on the same line (with optional spaces/tabs) by `::` is lexed as a qualified path root (`crate::`, `super::`); (2) lowercase `static` immediately following the `Lifetime` keyword (`Lifetime static`) is lexed as the built-in `'static` lifetime name without `VR0004`.
 - **Backtick-escaped identifiers (Wave 1):** Any valid Rust identifier (other than `_` and raw-forbidden `crate`, `super`, `self`, `Self`) may be escaped in backticks as `` `ident` `` (for example, `` `end` ``, `` `dim` ``, `` `match` ``). Lowering emits plain `ident` for non-Rust keywords (`end`, `dim`) and Rust raw identifier `r#ident` for strict/reserved Rust keywords (`r#match`, `r#type`). Escaped identifiers are accepted everywhere an identifier is valid except lifetimes and `.await`.
 - `Self` refers to the implementing type; `self` refers to the receiver parameter/value (and `self::` in path root position).
 
@@ -84,6 +84,8 @@ Visibility      := "Public" [ "(" ( "Crate" | "Super" | "In" VisPath ) ")" ] ;
 VisPath         := ( "crate::" | "super::" { "super::" } ) Ident { "::" Ident } ;
 
 Item            := UseDecl
+                 | ConstDecl
+                 | StaticDecl
                  | FunctionDecl
                  | SubDecl
                  | StructDecl
@@ -91,6 +93,10 @@ Item            := UseDecl
                  | TraitDecl
                  | ImplDecl
                  | OpaqueMacro ;
+
+ConstDecl       := { OuterAttr } [ Visibility ] "Const" Ident ":" TypeExpr "=" Expr NEWLINE ;
+StaticDecl      := { OuterAttr } [ Visibility ] "Static" Ident ":" TypeExpr "=" Expr NEWLINE ;
+(* `Static Mutable` and `Const Function` / `Const Sub` are rejected. *)
 
 UseDecl         := [ Visibility ] "Use" UseTree NEWLINE ;
 UseTree         := UsePath [ "As" Ident ]
@@ -198,18 +204,21 @@ ForStmt         := "For" Pattern "In" Expr NEWLINE
 MatchStmt       := "Match" Expr NEWLINE
                    { CaseArm }
                    "End" "Match" NEWLINE ;
-CaseArm         := "Case" Pattern [ "If" Expr ] NEWLINE
-                   { Stmt } ;
+CaseArm         := "Case" Pattern [ "If" Expr ] "=>" Expr NEWLINE
+                 | "Case" Pattern [ "If" Expr ] NEWLINE { Stmt } ;
+(* Expression-bodied `Case` arms cannot contain `Return`; use a block-bodied `Case` arm instead. *)
 
 AssignStmt      := Expr ( "=" | "+=" | "-=" | "*=" | "/=" | "%=" ) Expr NEWLINE ;
 ExprStmt        := Expr NEWLINE ;
 
-TypeExpr        := "Borrow" [ "Lifetime" Ident ] [ "Mutable" ] TypeExpr
+TypeExpr        := "Borrow" [ "Lifetime" ( Ident | "_" ) ] [ "Mutable" ] TypeExpr
                  | "(" [ TypeExpr { "," TypeExpr } [ "," ] ] ")"
-                 | "[" TypeExpr "]"
+                 | "[" TypeExpr [ ";" ArrayLength ] "]"
                  | TypePath [ "Of" TypeArg { "," TypeArg } ] ;
 TypePath        := [ PathRoots ] ( "Self" | Ident ) { ( "::" | "." ) Ident } ;
-TypeArg         := "Lifetime" Ident | TypeExpr ;
+TypeArg         := "Lifetime" ( Ident | "_" ) | TypeExpr ;
+ArrayLength     := IntLit | Path ;
+(* Anonymous `Lifetime _` is permitted in Borrow types and TypeArgs, and rejected in GenericParams and WhereClause. *)
 
 Pattern         := "_"
                  | Literal
@@ -260,6 +269,7 @@ PrimaryExpr     := Path [ StructLitBody ]
                  | Literal
                  | "(" Expr ")"
                  | "(" [ Expr "," { Expr "," } [ Expr ] ] ")"
+                 | "[" [ Expr ";" ArrayLength | Expr { "," Expr } [ "," ] ] "]"
                  | OpaqueMacro ;
 StructLitBody   := "{" [ StructLitField { "," StructLitField } [ "," ] ] "}" ;
 StructLitField  := Ident [ ":" Expr ] ;

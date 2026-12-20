@@ -501,5 +501,60 @@
         "warmed_vr_over_rs": 0.9974
       }
     ]
+  },
+  "wave2_upstream_conversion_proof": {
+    "repo": "https://github.com/pingdotgg/ts-rust",
+    "pinned_commit": "91f3d021c4f1f102cebee704ac285e85ae0c8ff5",
+    "files_audited": 10,
+    "files_converted": 2,
+    "lossy_conversions": 0,
+    "total_raw_vr3001_m2_baseline": 3206,
+    "total_raw_vr3001_wave1": 2783,
+    "total_raw_vr3001_wave2": 2554,
+    "aggregate_blockers_wave2": {
+      "implicit_tail_expression": 25,
+      "other_unsupported_rust_or_cascade": 2516,
+      "unsupported_control_flow": 13
+    },
+    "converted_files": [
+      {
+        "relative_path": "crates/ts_goport/src/frontend/scanner/scanner_ls.rs",
+        "orig_rs_bytes": 1480,
+        "orig_rs_sha256": "9e8911dca2c2b4228c27fca2f932a48121a48bd3b4bdd936278615f6c52c33ce",
+        "generated_vr_bytes": 1220,
+        "generated_vr_sha256": "ad75bfab0e328cf4799268ca0d88759c60c022354b27f17cde8d76ede896b336",
+        "emitted_rs_bytes": 1156,
+        "emitted_rs_sha256": "827ef4e68a0dab1105c430cef934e75a13bd19698145c566132f36e0fa3baf1d",
+        "r2_vr_exact": true,
+        "r3_rs_stable": true
+      },
+      {
+        "relative_path": "crates/ts_goport/src/scanner_util/js_case_tables.rs",
+        "orig_rs_bytes": 16110,
+        "orig_rs_sha256": "7913e856ef2d50781fb2c72d89c0fc72d1cbada948a4f9a7fe2984afdb12d515",
+        "generated_vr_bytes": 16153,
+        "generated_vr_sha256": "6afa5062553c518fa92197ed09923dc287b4d7e27051b2823c4de79f2526f1d2",
+        "emitted_rs_bytes": 14431,
+        "emitted_rs_sha256": "4d15dfd5746d1c3fbeb5cba02139b9ef66ba48ee08dc0c69b2fed7cf928fd390",
+        "r2_vr_exact": true,
+        "r3_rs_stable": true
+      }
+    ],
+    "isolated_upstream_tests": {
+      "go_baselines_scanner_parser": {
+        "command": "(in <upstream-checkout>) cargo test -p ts_goport --no-default-features --test go_baselines units_emit::scanner_parser",
+        "baseline_exit_code": 0,
+        "baseline_summary": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 1776 filtered out",
+        "converted_exit_code": 0,
+        "converted_summary": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 1776 filtered out",
+        "exact_parity": true
+      },
+      "ts_goport_lib": {
+        "command": "(in <upstream-checkout>) cargo test -p ts_goport --no-default-features --lib",
+        "baseline_summary": "test result: FAILED. 118 passed; 5 failed; 0 ignored; 0 measured; 0 filtered out",
+        "converted_summary": "test result: FAILED. 119 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out",
+        "scanner_or_case_table_regressions": 0
+      }
+    }
   }
 }

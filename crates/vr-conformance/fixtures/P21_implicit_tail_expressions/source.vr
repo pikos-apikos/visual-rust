@@ -1,0 +1,18 @@
+Function add_one(x: i32) Returns i32
+    Dim y: i32 = x + 1
+    Return y
+End Function
+
+Function explicit_return(x: i32) Returns i32
+    Return x * 2
+End Function
+
+Sub emit_sum(a: i32, b: i32)
+    println!("{}", a + b)
+End Sub
+
+Sub main()
+    Dim a: i32 = add_one(10)
+    Dim b: i32 = explicit_return(5)
+    emit_sum(a, b)
+End Sub

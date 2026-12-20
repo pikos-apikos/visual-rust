@@ -1,9 +1,9 @@
 use vr_syntax::{
-    AssignOp, AstModule, BinaryOp, ClosureExpr, ClosureKind, ClosureParam, Expr, FunctionDecl,
-    FunctionSig, GenericParam, GenericParams, ImplItem, Item, MacroDelim, OpaqueAttr, OpaqueMacro,
-    Param, PathRootKind, Pattern, SelfKind, Stmt, SubDecl, SubSig, TraitItem, TypeExpr, UnaryOp,
-    UseDecl, UsePath, UseTree, VariantPayload, Visibility, WhereClause, WherePredicate,
-    canonical_vr_ident,
+    ArrayLength, AssignOp, AstModule, BinaryOp, CaseArmBody, ClosureExpr, ClosureKind,
+    ClosureParam, ConstDecl, Expr, FunctionDecl, FunctionSig, GenericParam, GenericParams,
+    ImplItem, Item, MacroDelim, OpaqueAttr, OpaqueMacro, Param, PathRootKind, Pattern, SelfKind,
+    StaticDecl, Stmt, SubDecl, SubSig, TraitItem, TypeExpr, UnaryOp, UseDecl, UsePath, UseTree,
+    VariantPayload, Visibility, WhereClause, WherePredicate, canonical_vr_ident,
 };
 
 use crate::lowerer::{
@@ -246,6 +246,8 @@ impl VrFmt {
     fn format_item(&mut self, item: &Item) {
         match item {
             Item::Use(u) => self.format_use(u),
+            Item::Const(c) => self.format_const(c),
+            Item::Static(s) => self.format_static(s),
             Item::Function(f) => self.format_function(f, 0),
             Item::Sub(s) => self.format_sub(s, 0),
             Item::OpaqueMacro(m) => {
@@ -422,6 +424,45 @@ impl VrFmt {
         self.out.push_str("Use ");
         self.format_use_tree(&u.tree);
         self.out.push('\n');
+    }
+
+    fn format_const(&mut self, c: &ConstDecl) {
+        self.format_docs(&c.docs, 0);
+        for attr in &c.attrs {
+            self.format_attr(attr, 0);
+            self.out.push('\n');
+        }
+        self.format_visibility(&c.visibility);
+        self.out.push_str("Const ");
+        self.push_ident(&c.name);
+        self.out.push_str(": ");
+        self.format_type(&c.ty);
+        self.out.push_str(" = ");
+        self.format_expr(&c.value, 0);
+        self.out.push('\n');
+    }
+
+    fn format_static(&mut self, s: &StaticDecl) {
+        self.format_docs(&s.docs, 0);
+        for attr in &s.attrs {
+            self.format_attr(attr, 0);
+            self.out.push('\n');
+        }
+        self.format_visibility(&s.visibility);
+        self.out.push_str("Static ");
+        self.push_ident(&s.name);
+        self.out.push_str(": ");
+        self.format_type(&s.ty);
+        self.out.push_str(" = ");
+        self.format_expr(&s.value, 0);
+        self.out.push('\n');
+    }
+
+    fn format_array_length(&mut self, len: &ArrayLength) {
+        match len {
+            ArrayLength::IntegerLit { raw, .. } => self.out.push_str(raw),
+            ArrayLength::Path { expr, .. } => self.format_expr(expr, 0),
+        }
     }
 
     fn format_use_path(&mut self, p: &UsePath) {
@@ -735,9 +776,18 @@ impl VrFmt {
                         self.out.push_str(" If ");
                         self.format_expr(g, indent + 1);
                     }
-                    self.out.push('\n');
-                    for s in &arm.body {
-                        self.format_stmt(s, indent + 2);
+                    match &arm.body {
+                        CaseArmBody::Block(stmts) => {
+                            self.out.push('\n');
+                            for s in stmts {
+                                self.format_stmt(s, indent + 2);
+                            }
+                        }
+                        CaseArmBody::Expr(expr) => {
+                            self.out.push_str(" => ");
+                            self.format_expr(expr, indent + 1);
+                            self.out.push('\n');
+                        }
                     }
                 }
                 self.push_indent(indent);
@@ -833,6 +883,13 @@ impl VrFmt {
             TypeExpr::Slice { elem, .. } => {
                 self.out.push('[');
                 self.format_type(elem);
+                self.out.push(']');
+            }
+            TypeExpr::Array { elem, len, .. } => {
+                self.out.push('[');
+                self.format_type(elem);
+                self.out.push_str("; ");
+                self.format_array_length(len);
                 self.out.push(']');
             }
         }
@@ -1105,6 +1162,34 @@ impl VrFmt {
                     self.out.push(',');
                 }
                 self.out.push(')');
+            }
+            Expr::ArrayLit { elems, .. } => {
+                if elems.len() <= 4 {
+                    self.out.push('[');
+                    for (i, e) in elems.iter().enumerate() {
+                        if i > 0 {
+                            self.out.push_str(", ");
+                        }
+                        self.format_expr(e, indent);
+                    }
+                    self.out.push(']');
+                } else {
+                    self.out.push_str("[\n");
+                    for e in elems {
+                        self.push_indent(indent + 1);
+                        self.format_expr(e, indent + 1);
+                        self.out.push_str(",\n");
+                    }
+                    self.push_indent(indent);
+                    self.out.push(']');
+                }
+            }
+            Expr::ArrayRepeat { value, len, .. } => {
+                self.out.push('[');
+                self.format_expr(value, indent);
+                self.out.push_str("; ");
+                self.format_array_length(len);
+                self.out.push(']');
             }
             Expr::Closure(c) => self.format_closure_with_move(c, c.is_move, indent),
             Expr::OpaqueMacro(m) => self.format_macro(m),

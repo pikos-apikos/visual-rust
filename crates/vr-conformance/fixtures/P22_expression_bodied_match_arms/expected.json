@@ -1,0 +1,8 @@
+{
+  "id": "P22",
+  "category": "C13_real_world_ts_rust_fail_closed",
+  "description": "Expression-bodied and mixed block-bodied Match Case arms round-trip identically (promoted from U21)",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}

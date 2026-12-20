@@ -161,7 +161,7 @@ pub fn demo() {
     }
 
     #[test]
-    fn rejects_non_borrow_bare_blocks_and_tail_expressions() {
+    fn rejects_non_borrow_bare_blocks_and_nested_or_untyped_tail_expressions() {
         let bare = "fn f() { { let x = 1; } }\n";
         assert!(matches!(
             Unlowerer::new().unlower(bare),
@@ -169,13 +169,22 @@ pub fn demo() {
                 if diagnostics[0].code.as_deref() == Some("VR3001")
         ));
 
-        let tail = "fn f() -> i32 { 42 }\n";
-        assert!(matches!(
-            Unlowerer::new().unlower(tail),
-            Err(UnlowerError { ref diagnostics })
-                if diagnostics[0].code.as_deref() == Some("VR3001")
-                    && diagnostics[0].message.contains("tail")
-        ));
+        // Nested block tail, untyped closure tail, compound match arm tail, and value-position match tail remain fail-closed.
+        for bad in [
+            "fn f(c: bool) { if c { 42 } }\n",
+            "fn f() { let g = |x: i32| { x }; }\n",
+            "fn f(x: i32) { match x { _ => { let y = 1; y } }; }\n",
+            "fn f(x: i32) -> i32 { match x { 0 => 1, _ => 2 } }\n",
+        ] {
+            assert!(
+                matches!(
+                    Unlowerer::new().unlower(bad),
+                    Err(UnlowerError { ref diagnostics })
+                        if diagnostics[0].code.as_deref() == Some("VR3001")
+                ),
+                "expected VR3001 for: {bad}"
+            );
+        }
     }
 
     #[test]
@@ -315,17 +324,130 @@ End Function
     }
 
     #[test]
-    fn rejects_anonymous_lifetime_in_borrow_and_type_positions() {
-        let rs = "pub fn anon(x: &'_ i32) -> &i32 { return x; }\n";
-        let ast_res = Unlowerer::new().unlower_to_ast(rs);
-        let str_res = Unlowerer::new().unlower(rs);
-        assert!(ast_res.is_err());
-        assert!(str_res.is_err());
-        if let Err(UnlowerError { diagnostics }) = str_res {
-            assert_eq!(diagnostics[0].code.as_deref(), Some("VR3001"));
-            assert!(diagnostics[0].message.contains("anonymous lifetime"));
-            let sp = diagnostics[0].spans[0].span;
-            assert_eq!(rs.get(sp.start..sp.end), Some("'_"));
+    fn allows_anonymous_lifetime_in_borrow_and_type_args_and_rejects_in_decl_and_where() {
+        let valid = "pub fn anon(x: &'_ i32, s: Scanner<'_>) -> &'_ i32 { x }\n";
+        let vr = Unlowerer::new().unlower(valid);
+        assert!(vr.is_ok(), "unlower failed: {vr:?}");
+        if let Ok(vr) = vr {
+            assert!(vr.contains("Borrow Lifetime _ i32"), "{vr}");
+            assert!(vr.contains("Scanner Of Lifetime _"), "{vr}");
+            assert!(vr.contains("Return x"), "{vr}");
+        }
+
+        for bad in [
+            "pub fn bad<'_>(x: &'_ i32) -> &'_ i32 { return x; }\n",
+            "pub fn bad<T>(x: T) -> T where T: '_ { return x; }\n",
+            "pub fn bad<'a>(x: &'a i32) -> &'a i32 where '_: 'a { return x; }\n",
+        ] {
+            let res = Unlowerer::new().unlower(bad);
+            assert!(res.is_err(), "expected VR3001 for: {bad}");
+            if let Err(UnlowerError { diagnostics }) = res {
+                assert_eq!(diagnostics[0].code.as_deref(), Some("VR3001"));
+                let sp = diagnostics[0].spans[0].span;
+                assert_eq!(bad.get(sp.start..sp.end), Some("'_"));
+            }
+        }
+    }
+
+    #[test]
+    fn round_trips_wave2_const_static_arrays_tails_and_expr_match_arms() {
+        let rs = concat!(
+            "pub const LIMIT: usize = 5;\n",
+            "static TABLE: [u8; LIMIT] = [1, 2, 3, 4, 5];\n",
+            "static ZEROS: [u8; 4] = [0; 4];\n",
+            "pub fn check(x: i32) -> i32 {\n",
+            "    match x {\n",
+            "        0 => return 10,\n",
+            "        1 => { println!(\"one\") }\n",
+            "        _ => println!(\"other\"),\n",
+            "    };\n",
+            "    let f = |n: i32| -> i32 { n + 1 };\n",
+            "    f(x)\n",
+            "}\n",
+            "pub fn unit_tail(x: i32) {\n",
+            "    println!(\"{}\", x)\n",
+            "}\n",
+        );
+        let vr1 = Unlowerer::new().unlower(rs);
+        assert!(vr1.is_ok(), "unlower failed: {vr1:?}");
+        if let Ok(vr1) = vr1 {
+            // >4 elements formats multiline with trailing comma; <=4 stays single-line
+            assert!(vr1.contains("Static TABLE: [u8; LIMIT] = [\n"), "{vr1}");
+            assert!(vr1.contains("Static ZEROS: [u8; 4] = [0; 4]\n"), "{vr1}");
+            assert!(vr1.contains("Case 0\n            Return 10\n"), "{vr1}");
+            assert!(vr1.contains("Case 1 => println!(\"one\")\n"), "{vr1}");
+
+            let parsed1 = vr_syntax::parse(&vr1);
+            assert!(
+                parsed1.diagnostics.is_empty(),
+                "parse failed: {:?}\nVR:\n{vr1}",
+                parsed1.diagnostics
+            );
+            let vr_fmt = crate::Formatter::new().format_module(&parsed1.module);
+            assert_eq!(vr1, vr_fmt, "R2 idempotence failed");
+
+            let lowered1 = Lowerer::new().lower_module(&vr1, &parsed1.module);
+            assert!(lowered1.is_ok(), "lower failed: {lowered1:?}");
+            if let Ok(out1) = lowered1 {
+                let vr2 = Unlowerer::new().unlower(&out1.rs_source);
+                assert!(vr2.is_ok(), "second unlower failed: {vr2:?}");
+                if let Ok(vr2) = vr2 {
+                    let parsed2 = vr_syntax::parse(&vr2);
+                    assert!(parsed2.diagnostics.is_empty());
+                    if let Ok(out2) = Lowerer::new().lower_module(&vr2, &parsed2.module) {
+                        assert_eq!(out2.rs_source, out1.rs_source, "R3 stability failed");
+                    }
+                }
+            }
+        }
+
+        // Fail-closed Wave 2 checks: static mut, const fn, complex array len
+        for bad in [
+            "static mut BAD: i32 = 1;\n",
+            "const fn bad() -> i32 { return 1; }\n",
+            "static BAD: [u8; 1 + 2] = [0; 3];\n",
+            "fn bad_bare_ret() -> i32 { return; }\n",
+            "fn bad_untyped_closure() { let g = |x: i32| { return x; }; }\n",
+            "fn bad_sub_ret() { return 1; }\n",
+            "fn bad_nested_match(x: i32, c: bool) { if c { match x { _ => 1 } } }\n",
+        ] {
+            assert!(
+                Unlowerer::new().unlower(bad).is_err(),
+                "expected VR3001 for: {bad}"
+            );
+        }
+
+        // Round-trip: range ending in array literal, Self::N array length, unit-fn & unit-closure bare `return;`.
+        let edge_rs = concat!(
+            "impl S {\n",
+            "    fn arr(x: [u8; Self::N]) {\n",
+            "        let r1 = [0]..[1];\n",
+            "        let r2 = ..[1, 2];\n",
+            "        let f = || -> () {\n",
+            "            return;\n",
+            "        };\n",
+            "        let _ = (x, r1, r2, f);\n",
+            "    }\n",
+            "    fn unit_fn() -> () {\n",
+            "        return;\n",
+            "    }\n",
+            "}\n",
+        );
+        let vr_edge = Unlowerer::new().unlower(edge_rs);
+        assert!(vr_edge.is_ok(), "unlower failed: {vr_edge:?}");
+        if let Ok(vr_edge) = vr_edge {
+            assert!(vr_edge.contains("[u8; Self::N]"), "{vr_edge}");
+            assert!(vr_edge.contains("[0]..[1]"), "{vr_edge}");
+            assert!(vr_edge.contains("..[1, 2]"), "{vr_edge}");
+            assert!(vr_edge.contains("Return ()"), "{vr_edge}");
+            let parsed = vr_syntax::parse(&vr_edge);
+            assert!(
+                parsed.diagnostics.is_empty(),
+                "re-parse failed: {:?}\nVR:\n{vr_edge}",
+                parsed.diagnostics
+            );
+            let lowered = Lowerer::new().lower_module(&vr_edge, &parsed.module);
+            assert!(lowered.is_ok(), "lower failed: {lowered:?}");
         }
     }
 

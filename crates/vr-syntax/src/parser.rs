@@ -1,12 +1,12 @@
 use vr_spans::{Diagnostic, DiagnosticOrigin, LineIndex, Span};
 
 use crate::ast::{
-    AssignOp, AstModule, BinaryOp, CaseArm, ClosureExpr, ClosureKind, ClosureParam, DimStmt,
-    EnumDecl, EnumVariant, Expr, ForStmt, FunctionDecl, FunctionSig, GenericParam, GenericParams,
-    IfStmt, ImplDecl, ImplItem, Item, MacroDelim, MatchStmt, OpaqueAttr, OpaqueMacro, Param,
-    Pattern, SelfKind, Stmt, StructDecl, StructField, SubDecl, SubSig, TraitDecl, TraitItem,
-    TypeExpr, UnaryOp, UseDecl, UsePath, UseTree, UsingStmt, VariantPayload, Visibility,
-    WhereClause, WherePredicate, WhileStmt,
+    ArrayLength, AssignOp, AstModule, BinaryOp, CaseArm, CaseArmBody, ClosureExpr, ClosureKind,
+    ClosureParam, ConstDecl, DimStmt, EnumDecl, EnumVariant, Expr, ForStmt, FunctionDecl,
+    FunctionSig, GenericParam, GenericParams, IfStmt, ImplDecl, ImplItem, Item, MacroDelim,
+    MatchStmt, OpaqueAttr, OpaqueMacro, Param, Pattern, SelfKind, StaticDecl, Stmt, StructDecl,
+    StructField, SubDecl, SubSig, TraitDecl, TraitItem, TypeExpr, UnaryOp, UseDecl, UsePath,
+    UseTree, UsingStmt, VariantPayload, Visibility, WhereClause, WherePredicate, WhileStmt,
 };
 use crate::lexer::Lexer;
 use crate::token::{Keyword, PathRootKind, Token, TokenKind};
@@ -710,6 +710,24 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
+            TokenKind::Keyword(Keyword::Const) => {
+                let start = if visibility == Visibility::Private {
+                    self.peek_span()
+                } else {
+                    vis_start
+                };
+                self.parse_const(docs, attrs, visibility, start)
+                    .map(Item::Const)
+            }
+            TokenKind::Keyword(Keyword::Static) => {
+                let start = if visibility == Visibility::Private {
+                    self.peek_span()
+                } else {
+                    vis_start
+                };
+                self.parse_static(docs, attrs, visibility, start)
+                    .map(Item::Static)
+            }
             TokenKind::Keyword(Keyword::Function) => {
                 let start = if visibility == Visibility::Private {
                     self.peek_span()
@@ -768,12 +786,86 @@ impl<'a> Parser<'a> {
             _ => {
                 self.error(
                     "VR1004",
-                    "expected top-level item (`Use`, `Function`, `Sub`, `Struct`, `Enum`, `Trait`, `Impl`)",
+                    "expected top-level item (`Use`, `Const`, `Static`, `Function`, `Sub`, `Struct`, `Enum`, `Trait`, `Impl`)",
                     self.peek_span(),
                 );
                 None
             }
         }
+    }
+
+    fn parse_const(
+        &mut self,
+        docs: Vec<String>,
+        attrs: Vec<OpaqueAttr>,
+        visibility: Visibility,
+        start: Span,
+    ) -> Option<ConstDecl> {
+        let const_span = self.expect_kw(Keyword::Const)?;
+        if self.at_kw(Keyword::Function) || self.at_kw(Keyword::Sub) {
+            self.error(
+                "VR1004",
+                "`Const Function` / `Const Sub` declarations are not supported",
+                const_span,
+            );
+            self.sync_line();
+            return None;
+        }
+        let (name, name_span) = self.expect_ident("const name")?;
+        self.expect_token(&TokenKind::Colon, ":")?;
+        let ty = self.parse_type()?;
+        self.expect_token(&TokenKind::Eq, "=")?;
+        self.skip_newlines();
+        let value = self.parse_expr()?;
+        let end = self.prev_span();
+        self.expect_newline_or_eof();
+        Some(ConstDecl {
+            docs,
+            attrs,
+            visibility,
+            name,
+            name_span,
+            ty,
+            value,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_static(
+        &mut self,
+        docs: Vec<String>,
+        attrs: Vec<OpaqueAttr>,
+        visibility: Visibility,
+        start: Span,
+    ) -> Option<StaticDecl> {
+        self.expect_kw(Keyword::Static)?;
+        if let Some(mut_span) = self.eat_kw(Keyword::Mutable) {
+            self.error(
+                "VR1004",
+                "mutable statics (`Static Mutable`) are not supported",
+                mut_span,
+            );
+            self.sync_line();
+            return None;
+        }
+        let (name, name_span) = self.expect_ident("static name")?;
+        self.expect_token(&TokenKind::Colon, ":")?;
+        let ty = self.parse_type()?;
+        self.expect_token(&TokenKind::Eq, "=")?;
+        self.skip_newlines();
+        let value = self.parse_expr()?;
+        let end = self.prev_span();
+        self.expect_newline_or_eof();
+        Some(StaticDecl {
+            docs,
+            attrs,
+            visibility,
+            name,
+            name_span,
+            ty,
+            value,
+            span: start.merge(end),
+        })
     }
 
     fn parse_use(&mut self, visibility: Visibility, start: Span) -> Option<UseDecl> {
@@ -2003,9 +2095,36 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            self.expect_newline_or_eof();
-            let body = self.parse_block_stmts(&[BlockKind::Match]);
-            let arm_end = self.prev_span();
+            let (body, arm_end) = if self.eat(&TokenKind::FatArrow).is_some() {
+                self.skip_newlines();
+                if self.at_kw(Keyword::Return) {
+                    self.error(
+                        "VR1004",
+                        "expression-bodied `Case` arm cannot contain `Return`; use a block-bodied `Case` arm",
+                        self.peek_span(),
+                    );
+                    self.sync_line();
+                    if self.pos == before && !self.at_eof() {
+                        self.bump();
+                    }
+                    continue;
+                }
+                let Some(expr) = self.parse_expr() else {
+                    self.sync_line();
+                    if self.pos == before && !self.at_eof() {
+                        self.bump();
+                    }
+                    continue;
+                };
+                let end = self.prev_span();
+                self.expect_newline_or_eof();
+                (CaseArmBody::Expr(expr), end)
+            } else {
+                self.expect_newline_or_eof();
+                let stmts = self.parse_block_stmts(&[BlockKind::Match]);
+                let end = self.prev_span();
+                (CaseArmBody::Block(stmts), end)
+            };
             arms.push(CaseArm {
                 pattern,
                 guard,
@@ -2092,6 +2211,63 @@ impl<'a> Parser<'a> {
         res
     }
 
+    fn parse_array_length(&mut self) -> Option<ArrayLength> {
+        let start = self.peek_span();
+        if let TokenKind::IntLit(raw) = self.peek().clone() {
+            let sp = self.bump().span;
+            self.skip_newlines();
+            if *self.peek() != TokenKind::RBracket {
+                self.error(
+                    "VR1004",
+                    "array length must be an integer literal or simple constant path",
+                    self.peek_span(),
+                );
+                return None;
+            }
+            return Some(ArrayLength::IntegerLit { raw, span: sp });
+        }
+        let roots = self.parse_path_roots().ok()?;
+        let (first, first_span) =
+            if roots.is_empty() && *self.peek() == TokenKind::Keyword(Keyword::SelfType) {
+                (String::from("Self"), self.bump().span)
+            } else {
+                self.expect_ident("array length")?
+            };
+        let mut segments = vec![(first.clone(), first_span)];
+        let mut end = first_span;
+        while self.eat(&TokenKind::ColonColon).is_some() {
+            let (seg, seg_span) = self.expect_ident("array length path segment")?;
+            segments.push((seg, seg_span));
+            end = seg_span;
+        }
+        self.skip_newlines();
+        if *self.peek() != TokenKind::RBracket {
+            self.error(
+                "VR1004",
+                "array length must be an integer literal or simple constant path",
+                self.peek_span(),
+            );
+            return None;
+        }
+        let full_span = start.merge(end);
+        let expr = if roots.is_empty() && segments.len() == 1 {
+            Expr::Ident {
+                name: first,
+                span: first_span,
+            }
+        } else {
+            Expr::Path {
+                roots,
+                segments,
+                span: full_span,
+            }
+        };
+        Some(ArrayLength::Path {
+            expr: Box::new(expr),
+            span: full_span,
+        })
+    }
+
     fn parse_type_inner(
         &mut self,
         allow_multi_of: bool,
@@ -2099,20 +2275,28 @@ impl<'a> Parser<'a> {
     ) -> Option<TypeExpr> {
         let start = self.peek_span();
 
-        // Lifetime argument: `Lifetime a`
+        // Lifetime argument: `Lifetime a` or anonymous `Lifetime _`
         if self.eat_kw(Keyword::Lifetime).is_some() {
-            let (name, nspan) = self.expect_plain_ident("lifetime name")?;
+            let (name, nspan) = if let Some(us_span) = self.eat(&TokenKind::Underscore) {
+                (String::from("_"), us_span)
+            } else {
+                self.expect_plain_ident("lifetime name")?
+            };
             return Some(TypeExpr::Lifetime {
                 name,
                 span: start.merge(nspan),
             });
         }
 
-        // Borrow type: `Borrow [Lifetime a] [Mutable] Type`
+        // Borrow type: `Borrow [Lifetime a|_] [Mutable] Type`
         if self.eat_kw(Keyword::Borrow).is_some() {
             let lifetime = if self.eat_kw(Keyword::Lifetime).is_some() {
-                let (lt, _) = self.expect_plain_ident("lifetime name")?;
-                Some(lt)
+                if self.eat(&TokenKind::Underscore).is_some() {
+                    Some(String::from("_"))
+                } else {
+                    let (lt, _) = self.expect_plain_ident("lifetime name")?;
+                    Some(lt)
+                }
             } else {
                 None
             };
@@ -2177,11 +2361,22 @@ impl<'a> Parser<'a> {
             return Some(first);
         }
 
-        // Slice type: `[T]`
+        // Slice type `[T]` or fixed-size array type `[T; N]`
         if self.eat(&TokenKind::LBracket).is_some() {
             self.skip_newlines();
             let elem = self.parse_type()?;
             self.skip_newlines();
+            if self.eat(&TokenKind::Semicolon).is_some() {
+                self.skip_newlines();
+                let len = self.parse_array_length()?;
+                self.skip_newlines();
+                let rb = self.expect_token(&TokenKind::RBracket, "]")?;
+                return Some(TypeExpr::Array {
+                    elem: Box::new(elem),
+                    len,
+                    span: start.merge(rb),
+                });
+            }
             let rb = self.expect_token(&TokenKind::RBracket, "]")?;
             return Some(TypeExpr::Slice {
                 elem: Box::new(elem),
@@ -2703,6 +2898,7 @@ impl<'a> Parser<'a> {
                 | TokenKind::ByteLit(_)
                 | TokenKind::BoolLit(_)
                 | TokenKind::LParen
+                | TokenKind::LBracket
                 | TokenKind::Minus
                 | TokenKind::Bang
                 | TokenKind::Star
@@ -3067,6 +3263,47 @@ impl<'a> Parser<'a> {
                 Some(Expr::Paren {
                     inner: Box::new(first),
                     span: start.merge(rp),
+                })
+            }
+            TokenKind::LBracket => {
+                self.bump();
+                self.skip_newlines();
+                if let Some(rb) = self.eat(&TokenKind::RBracket) {
+                    return Some(Expr::ArrayLit {
+                        elems: Vec::new(),
+                        span: start.merge(rb),
+                    });
+                }
+                let first = self.parse_expr()?;
+                self.skip_newlines();
+                if self.eat(&TokenKind::Semicolon).is_some() {
+                    self.skip_newlines();
+                    let len = self.parse_array_length()?;
+                    self.skip_newlines();
+                    let rb = self.expect_token(&TokenKind::RBracket, "]")?;
+                    return Some(Expr::ArrayRepeat {
+                        value: Box::new(first),
+                        len,
+                        span: start.merge(rb),
+                    });
+                }
+                let mut elems = vec![first];
+                while self.eat(&TokenKind::Comma).is_some() {
+                    self.skip_newlines();
+                    if matches!(self.peek(), TokenKind::RBracket | TokenKind::Eof) {
+                        break;
+                    }
+                    if let Some(e) = self.parse_expr() {
+                        elems.push(e);
+                    } else {
+                        break;
+                    }
+                    self.skip_newlines();
+                }
+                let rb = self.expect_token(&TokenKind::RBracket, "]")?;
+                Some(Expr::ArrayLit {
+                    elems,
+                    span: start.merge(rb),
                 })
             }
             TokenKind::Keyword(Keyword::SelfValue)
@@ -3545,5 +3782,46 @@ End Function
             !where_out.diagnostics.is_empty(),
             "expected parser diagnostic for escaped lifetime in Where clause"
         );
+    }
+
+    #[test]
+    fn parses_wave2_const_static_arrays_anon_lifetime_and_expr_match_arms() {
+        let src = "\
+Public Const LIMIT: usize = 4
+Static TABLE: [u8; LIMIT] = [1, 2, 3, 4]
+Static ZEROS: [u8; 8] = [0; 8]
+
+Function peek(x: Borrow Lifetime _ i32, s: Scanner Of Lifetime _) Returns Borrow Lifetime _ i32
+    Match *x
+        Case 0 => println!(\"zero\")
+        Case n If n > 0 => println!(\"{}\", n)
+        Case _
+            Return x
+    End Match
+    Return x
+End Function
+";
+        let out = parse(src);
+        assert!(
+            out.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            out.diagnostics
+        );
+        assert_eq!(out.module.items.len(), 4);
+
+        // Fail-closed Wave 2 syntax checks:
+        for bad in [
+            "Static Mutable BAD: i32 = 1\n",
+            "Const Function bad() Returns i32\n    Return 1\nEnd Function\n",
+            "Function bad Of Lifetime _(x: Borrow Lifetime _ i32) Returns i32\n    Return *x\nEnd Function\n",
+            "Static BAD: [u8; 1 + 2] = [0; 3]\n",
+            "Sub bad(x: i32)\n    Match x\n        Case _ => Return\n    End Match\nEnd Sub\n",
+        ] {
+            let res = parse(bad);
+            assert!(
+                !res.diagnostics.is_empty(),
+                "expected parser diagnostic for:\n{bad}"
+            );
+        }
     }
 }

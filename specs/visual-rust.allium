@@ -93,6 +93,11 @@ contract DeterministicTranspiler {
         -- Backtick-escaped identifiers lower to plain Rust names for non-Rust keywords and
         -- r#<name> only for raw-able Rust strict/reserved keywords, preserving lossless round-trips.
 
+    @invariant Wave2SyntaxFidelity
+        -- Static and Const items, fixed-size arrays, anonymous Lifetime _ in borrow and type-arg
+        -- positions, Rust implicit tail normalization, and expression-bodied Match Case arms
+        -- round-trip deterministically while keeping unsupported Rust constructs fail-closed.
+
     @invariant ZeroRuntimeSemantics
         -- Lowered Rust uses native rustc borrow checking with no custom runtime.
 }

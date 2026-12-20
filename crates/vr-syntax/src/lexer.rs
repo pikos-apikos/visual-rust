@@ -15,6 +15,7 @@ pub struct Lexer<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    delim_stack: Vec<u8>,
     tokens: Vec<Token>,
     diagnostics: Vec<Diagnostic>,
 }
@@ -26,6 +27,7 @@ impl<'a> Lexer<'a> {
             src,
             bytes: src.as_bytes(),
             pos: 0,
+            delim_stack: Vec::new(),
             tokens: Vec::new(),
             diagnostics: Vec::new(),
         }
@@ -872,6 +874,16 @@ impl<'a> Lexer<'a> {
                 .push(Token::new(TokenKind::PathRoot(PathRootKind::Super), span));
             return;
         }
+        if text == "static"
+            && self
+                .tokens
+                .last()
+                .is_some_and(|t| t.kind == TokenKind::Keyword(Keyword::Lifetime))
+        {
+            self.tokens
+                .push(Token::new(TokenKind::Ident(text.to_owned()), span));
+            return;
+        }
         if let Some(kw) = Keyword::from_exact(text) {
             self.tokens.push(Token::new(TokenKind::Keyword(kw), span));
             return;
@@ -923,12 +935,36 @@ impl<'a> Lexer<'a> {
             (b'%', Some(b'='), _) => (TokenKind::PercentEq, 2),
             (b'&', Some(b'&'), _) => (TokenKind::AmpAmp, 2),
             (b'|', Some(b'|'), _) => (TokenKind::PipePipe, 2),
-            (b'(', _, _) => (TokenKind::LParen, 1),
-            (b')', _, _) => (TokenKind::RParen, 1),
-            (b'[', _, _) => (TokenKind::LBracket, 1),
-            (b']', _, _) => (TokenKind::RBracket, 1),
-            (b'{', _, _) => (TokenKind::LBrace, 1),
-            (b'}', _, _) => (TokenKind::RBrace, 1),
+            (b'(', _, _) => {
+                self.delim_stack.push(b'(');
+                (TokenKind::LParen, 1)
+            }
+            (b')', _, _) => {
+                if self.delim_stack.last() == Some(&b'(') {
+                    self.delim_stack.pop();
+                }
+                (TokenKind::RParen, 1)
+            }
+            (b'[', _, _) => {
+                self.delim_stack.push(b'[');
+                (TokenKind::LBracket, 1)
+            }
+            (b']', _, _) => {
+                if self.delim_stack.last() == Some(&b'[') {
+                    self.delim_stack.pop();
+                }
+                (TokenKind::RBracket, 1)
+            }
+            (b'{', _, _) => {
+                self.delim_stack.push(b'{');
+                (TokenKind::LBrace, 1)
+            }
+            (b'}', _, _) => {
+                if self.delim_stack.last() == Some(&b'{') {
+                    self.delim_stack.pop();
+                }
+                (TokenKind::RBrace, 1)
+            }
             (b',', _, _) => (TokenKind::Comma, 1),
             (b':', _, _) => (TokenKind::Colon, 1),
             (b'.', _, _) => (TokenKind::Dot, 1),
@@ -961,14 +997,16 @@ impl<'a> Lexer<'a> {
             (b';', _, _) => {
                 self.pos += 1;
                 let span = Span::new(start, self.pos);
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        DiagnosticOrigin::Lexer,
-                        "semicolons are not valid statement terminators in Visual Rust",
-                        span,
-                    )
-                    .with_code("VR0006"),
-                );
+                if self.delim_stack.last() != Some(&b'[') {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            DiagnosticOrigin::Lexer,
+                            "semicolons are not valid statement terminators in Visual Rust",
+                            span,
+                        )
+                        .with_code("VR0006"),
+                    );
+                }
                 self.tokens.push(Token::new(TokenKind::Semicolon, span));
                 return;
             }

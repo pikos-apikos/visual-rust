@@ -1,0 +1,8 @@
+{
+  "id": "P18",
+  "category": "C13_real_world_ts_rust_fail_closed",
+  "description": "Static array and repeat lookup tables round-trip and execute identically (promoted from U15)",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}

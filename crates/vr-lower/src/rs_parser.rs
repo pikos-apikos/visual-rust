@@ -1,17 +1,40 @@
 use vr_spans::{Diagnostic, DiagnosticOrigin, Span};
 use vr_syntax::{
-    AssignOp, AstModule, BinaryOp, CaseArm, ClosureExpr, ClosureKind, ClosureParam, DimStmt,
-    EnumDecl, EnumVariant, Expr, ForStmt, FunctionDecl, FunctionSig, GenericParam, GenericParams,
-    IfStmt, ImplDecl, ImplItem, Item, MacroDelim, MatchStmt, OpaqueAttr, OpaqueMacro, Param,
-    PathRootKind, Pattern, SelfKind, Stmt, StructDecl, StructField, SubDecl, SubSig, TraitDecl,
-    TraitItem, TypeExpr, UnaryOp, UseDecl, UsePath, UseTree, UsingStmt, VariantPayload, Visibility,
-    WhereClause, WherePredicate, WhileStmt, is_rust_raw_forbidden,
+    ArrayLength, AssignOp, AstModule, BinaryOp, CaseArm, CaseArmBody, ClosureExpr, ClosureKind,
+    ClosureParam, ConstDecl, DimStmt, EnumDecl, EnumVariant, Expr, ForStmt, FunctionDecl,
+    FunctionSig, GenericParam, GenericParams, IfStmt, ImplDecl, ImplItem, Item, MacroDelim,
+    MatchStmt, OpaqueAttr, OpaqueMacro, Param, PathRootKind, Pattern, SelfKind, StaticDecl, Stmt,
+    StructDecl, StructField, SubDecl, SubSig, TraitDecl, TraitItem, TypeExpr, UnaryOp, UseDecl,
+    UsePath, UseTree, UsingStmt, VariantPayload, Visibility, WhereClause, WherePredicate,
+    WhileStmt, is_rust_raw_forbidden,
 };
 
 use crate::lowerer::contains_bare_struct_lit;
 use crate::rs_lexer::{RsLexer, RsToken, RsTokenKind};
 
 const MAX_DEPTH: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockTailMode {
+    ReturnValue,
+    UnitExpr,
+    ForbidTail,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReturnMode {
+    Sub,
+    FunctionUnit,
+    FunctionValue,
+}
+
+fn return_mode_for_type(ret: Option<&TypeExpr>) -> ReturnMode {
+    match ret {
+        None => ReturnMode::Sub,
+        Some(TypeExpr::Unit { .. }) => ReturnMode::FunctionUnit,
+        Some(_) => ReturnMode::FunctionValue,
+    }
+}
 
 pub(crate) fn parse_rust_to_vr_ast(source: &str) -> Result<AstModule, Vec<Diagnostic>> {
     let lexed = RsLexer::new(source).tokenize();
@@ -33,6 +56,7 @@ struct RsParser {
     pos: usize,
     depth: usize,
     pending_gt: Option<Span>,
+    return_mode: ReturnMode,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -44,6 +68,7 @@ impl RsParser {
             pos: 0,
             depth: 0,
             pending_gt: None,
+            return_mode: ReturnMode::Sub,
             diagnostics: Vec::new(),
         }
     }
@@ -547,8 +572,6 @@ impl RsParser {
             ("unsafe", "unsafe items are not supported"),
             ("extern", "extern items are not supported"),
             ("mod", "nested mod declarations are not supported"),
-            ("const", "const items are not supported"),
-            ("static", "static items are not supported"),
             ("type", "top-level type aliases are not supported"),
         ] {
             if self.at_kw(kw) {
@@ -560,6 +583,16 @@ impl RsParser {
 
         if self.at_kw("use") {
             return self.parse_use(visibility, start).map(Item::Use);
+        }
+        if self.at_kw("const") {
+            return self
+                .parse_const(docs, attrs, visibility, start)
+                .map(Item::Const);
+        }
+        if self.at_kw("static") {
+            return self
+                .parse_static(docs, attrs, visibility, start)
+                .map(Item::Static);
         }
         if self.at_kw("async") {
             self.bump();
@@ -602,6 +635,66 @@ impl RsParser {
         Some(UseDecl {
             visibility,
             tree,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_const(
+        &mut self,
+        docs: Vec<String>,
+        attrs: Vec<OpaqueAttr>,
+        visibility: Visibility,
+        start: Span,
+    ) -> Option<ConstDecl> {
+        let const_span = self.eat_kw("const")?;
+        if self.at_kw("fn") || self.at_kw("unsafe") || self.at_kw("async") || self.at_kw("extern") {
+            self.unsupported("const functions are not supported", const_span);
+            return None;
+        }
+        let (name, name_span) = self.expect_ident("const name")?;
+        self.expect_tok(&RsTokenKind::Colon, ":")?;
+        let ty = self.parse_type()?;
+        self.expect_tok(&RsTokenKind::Eq, "=")?;
+        let value = self.parse_expr(true)?;
+        let end = self.expect_tok(&RsTokenKind::Semicolon, ";")?;
+        Some(ConstDecl {
+            docs,
+            attrs,
+            visibility,
+            name,
+            name_span,
+            ty,
+            value,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_static(
+        &mut self,
+        docs: Vec<String>,
+        attrs: Vec<OpaqueAttr>,
+        visibility: Visibility,
+        start: Span,
+    ) -> Option<StaticDecl> {
+        self.eat_kw("static")?;
+        if let Some(mut_span) = self.eat_kw("mut") {
+            self.unsupported("mutable statics (`static mut`) are not supported", mut_span);
+            return None;
+        }
+        let (name, name_span) = self.expect_ident("static name")?;
+        self.expect_tok(&RsTokenKind::Colon, ":")?;
+        let ty = self.parse_type()?;
+        self.expect_tok(&RsTokenKind::Eq, "=")?;
+        let value = self.parse_expr(true)?;
+        let end = self.expect_tok(&RsTokenKind::Semicolon, ";")?;
+        Some(StaticDecl {
+            docs,
+            attrs,
+            visibility,
+            name,
+            name_span,
+            ty,
+            value,
             span: start.merge(end),
         })
     }
@@ -1002,7 +1095,13 @@ impl RsParser {
             None
         };
         let where_clause = self.parse_where_clause();
-        let (body, end) = self.parse_stmt_block()?;
+        let ret_mode = return_mode_for_type(ret.as_ref().map(|(_, ty)| ty));
+        let tail_mode = if ret.is_some() {
+            BlockTailMode::ReturnValue
+        } else {
+            BlockTailMode::UnitExpr
+        };
+        let (body, end) = self.parse_body_with_modes(ret_mode, tail_mode)?;
 
         if let Some((returns_span, return_type)) = ret {
             Some(Item::Function(FunctionDecl {
@@ -1247,7 +1346,13 @@ impl RsParser {
                         }));
                     }
                 } else {
-                    let (body, end) = self.parse_stmt_block()?;
+                    let ret_mode = return_mode_for_type(ret.as_ref().map(|(_, ty)| ty));
+                    let tail_mode = if ret.is_some() {
+                        BlockTailMode::ReturnValue
+                    } else {
+                        BlockTailMode::UnitExpr
+                    };
+                    let (body, end) = self.parse_body_with_modes(ret_mode, tail_mode)?;
                     if let Some((returns_span, return_type)) = ret {
                         items.push(TraitItem::Function(FunctionDecl {
                             docs: item_docs,
@@ -1393,7 +1498,58 @@ impl RsParser {
     // Statements
     // -------------------------------------------------------------------------
 
+    fn parse_body_with_modes(
+        &mut self,
+        ret_mode: ReturnMode,
+        tail_mode: BlockTailMode,
+    ) -> Option<(Vec<Stmt>, Span)> {
+        let saved = self.return_mode;
+        self.return_mode = ret_mode;
+        let res = self.parse_stmt_block_with_mode(tail_mode);
+        self.return_mode = saved;
+        res
+    }
+
+    fn normalize_return(&mut self, value: Option<Expr>, start: Span, end: Span) -> Option<Stmt> {
+        let span = start.merge(end);
+        match (self.return_mode, value) {
+            (ReturnMode::FunctionUnit, None) => Some(Stmt::Return {
+                value: Some(Expr::Tuple {
+                    elems: Vec::new(),
+                    span,
+                }),
+                span,
+            }),
+            (ReturnMode::FunctionUnit | ReturnMode::FunctionValue, Some(v)) => Some(Stmt::Return {
+                value: Some(v),
+                span,
+            }),
+            (ReturnMode::FunctionValue, None) => {
+                self.unsupported(
+                    "bare `return;` in a non-unit function is not supported",
+                    span,
+                );
+                None
+            }
+            (ReturnMode::Sub, None) => Some(Stmt::Return { value: None, span }),
+            (ReturnMode::Sub, Some(_)) => {
+                self.unsupported(
+                    "unit functions and untyped block closures cannot return a value; add explicit `-> Type`",
+                    span,
+                );
+                None
+            }
+        }
+    }
+
     fn parse_stmt_block(&mut self) -> Option<(Vec<Stmt>, Span)> {
+        self.parse_stmt_block_with_mode(BlockTailMode::ForbidTail)
+    }
+
+    fn parse_stmt_block_with_mode(
+        &mut self,
+        tail_mode: BlockTailMode,
+    ) -> Option<(Vec<Stmt>, Span)> {
         let start = self.expect_tok(&RsTokenKind::LBrace, "{")?;
         let mut stmts = Vec::new();
         while !matches!(self.peek(), RsTokenKind::RBrace | RsTokenKind::Eof) {
@@ -1402,7 +1558,7 @@ impl RsParser {
                 self.bump();
                 continue;
             }
-            let stmt = self.parse_stmt()?;
+            let stmt = self.parse_stmt_with_mode(tail_mode)?;
             stmts.push(stmt);
             if self.pos == before {
                 break;
@@ -1413,15 +1569,19 @@ impl RsParser {
     }
 
     fn parse_stmt(&mut self) -> Option<Stmt> {
+        self.parse_stmt_with_mode(BlockTailMode::ForbidTail)
+    }
+
+    fn parse_stmt_with_mode(&mut self, tail_mode: BlockTailMode) -> Option<Stmt> {
         if !self.enter_depth(self.peek_span()) {
             return None;
         }
-        let res = self.parse_stmt_inner();
+        let res = self.parse_stmt_inner(tail_mode);
         self.exit_depth();
         res
     }
 
-    fn parse_stmt_inner(&mut self) -> Option<Stmt> {
+    fn parse_stmt_inner(&mut self, tail_mode: BlockTailMode) -> Option<Stmt> {
         // Reject unsupported statement-level keywords immediately with exact spans.
         for &(kw, desc) in &[
             ("unsafe", "unsafe blocks are not supported"),
@@ -1466,7 +1626,25 @@ impl RsParser {
             return self.parse_for().map(Stmt::For);
         }
         if self.at_kw("match") {
-            return self.parse_match().map(Stmt::Match);
+            let m = self.parse_match()?;
+            let has_semi = self.eat(&RsTokenKind::Semicolon).is_some();
+            if !has_semi
+                && matches!(
+                    tail_mode,
+                    BlockTailMode::ReturnValue | BlockTailMode::ForbidTail
+                )
+                && *self.peek() == RsTokenKind::RBrace
+                && m.arms
+                    .iter()
+                    .any(|arm| matches!(arm.body, CaseArmBody::Expr(_)))
+            {
+                self.unsupported(
+                    "value-position `match` tail expressions without `;` are not supported",
+                    m.span,
+                );
+                return None;
+            }
+            return Some(Stmt::Match(m));
         }
 
         let start = self.peek_span();
@@ -1497,6 +1675,25 @@ impl RsParser {
                 expr,
                 span: start.merge(semi),
             })
+        } else if *self.peek() == RsTokenKind::RBrace {
+            let expr_end = self.prev_span();
+            match tail_mode {
+                BlockTailMode::ReturnValue => Some(Stmt::Return {
+                    value: Some(expr),
+                    span: start.merge(expr_end),
+                }),
+                BlockTailMode::UnitExpr => Some(Stmt::Expr {
+                    expr,
+                    span: start.merge(expr_end),
+                }),
+                BlockTailMode::ForbidTail => {
+                    self.unsupported(
+                        "implicit tail expressions without `;` or `return` are not supported",
+                        start.merge(expr_end),
+                    );
+                    None
+                }
+            }
         } else {
             self.unsupported(
                 "implicit tail expressions without `;` or `return` are not supported",
@@ -1590,16 +1787,19 @@ impl RsParser {
 
     fn parse_return(&mut self) -> Option<Stmt> {
         let start = self.eat_kw("return")?;
-        let value = if *self.peek() == RsTokenKind::Semicolon {
+        let value = if matches!(self.peek(), RsTokenKind::Semicolon | RsTokenKind::RBrace) {
             None
         } else {
             Some(self.parse_expr(true)?)
         };
-        let semi = self.expect_tok(&RsTokenKind::Semicolon, ";")?;
-        Some(Stmt::Return {
-            value,
-            span: start.merge(semi),
-        })
+        let end = if let Some(semi) = self.eat(&RsTokenKind::Semicolon) {
+            semi
+        } else if *self.peek() == RsTokenKind::RBrace {
+            self.prev_span()
+        } else {
+            self.expect_tok(&RsTokenKind::Semicolon, ";")?
+        };
+        self.normalize_return(value, start, end)
     }
 
     fn parse_if(&mut self) -> Option<IfStmt> {
@@ -1698,14 +1898,22 @@ impl RsParser {
                 None
             };
             self.expect_tok(&RsTokenKind::FatArrow, "=>")?;
-            let (body, arm_end) = if *self.peek() == RsTokenKind::LBrace {
-                self.parse_stmt_block()?
+            let (body, arm_end) = if self.at_kw("return") {
+                let rstart = self.bump().span;
+                let value = if matches!(self.peek(), RsTokenKind::Comma | RsTokenKind::RBrace) {
+                    None
+                } else {
+                    Some(self.parse_expr(true)?)
+                };
+                let rend = self.prev_span();
+                let ret_stmt = self.normalize_return(value, rstart, rend)?;
+                (CaseArmBody::Block(vec![ret_stmt]), rend)
+            } else if *self.peek() == RsTokenKind::LBrace {
+                self.parse_match_block_arm()?
             } else {
-                self.unsupported(
-                    "match arms must use block bodies `{ ... }`",
-                    self.peek_span(),
-                );
-                return None;
+                let expr = self.parse_expr(true)?;
+                let end = self.prev_span();
+                (CaseArmBody::Expr(expr), end)
             };
             let _ = self.eat(&RsTokenKind::Comma);
             arms.push(CaseArm {
@@ -1726,9 +1934,140 @@ impl RsParser {
         })
     }
 
+    fn parse_match_block_arm(&mut self) -> Option<(CaseArmBody, Span)> {
+        let start = self.expect_tok(&RsTokenKind::LBrace, "{")?;
+        let mut stmts = Vec::new();
+        while !matches!(self.peek(), RsTokenKind::RBrace | RsTokenKind::Eof) {
+            let before = self.pos;
+            if let RsTokenKind::DocComment { .. } = self.peek() {
+                self.bump();
+                continue;
+            }
+            // Check for single-expr block `{ expr }` vs compound `{ stmts; tail }` vs normal stmts.
+            if !matches!(self.peek(), RsTokenKind::LBrace)
+                && !self.at_kw("let")
+                && !self.at_kw("return")
+                && !self.at_kw("if")
+                && !self.at_kw("while")
+                && !self.at_kw("for")
+                && !self.at_kw("match")
+                && !self.at_kw("unsafe")
+                && !self.at_kw("loop")
+                && !self.at_kw("break")
+                && !self.at_kw("continue")
+                && !self.at_kw("const")
+                && !self.at_kw("static")
+                && !self.at_kw("extern")
+                && !self.at_kw("mod")
+                && !(matches!(self.peek(), RsTokenKind::Lifetime(_))
+                    && *self.peek_at(1) == RsTokenKind::Colon)
+            {
+                let estart = self.peek_span();
+                let expr = self.parse_expr(true)?;
+                let assign_op = match self.peek() {
+                    RsTokenKind::Eq => Some(AssignOp::Assign),
+                    RsTokenKind::PlusEq => Some(AssignOp::AddAssign),
+                    RsTokenKind::MinusEq => Some(AssignOp::SubAssign),
+                    RsTokenKind::StarEq => Some(AssignOp::MulAssign),
+                    RsTokenKind::SlashEq => Some(AssignOp::DivAssign),
+                    RsTokenKind::PercentEq => Some(AssignOp::RemAssign),
+                    _ => None,
+                };
+                if let Some(op) = assign_op {
+                    self.bump();
+                    let value = self.parse_expr(true)?;
+                    let semi = self.expect_tok(&RsTokenKind::Semicolon, ";")?;
+                    stmts.push(Stmt::Assign {
+                        target: expr,
+                        op,
+                        value,
+                        span: estart.merge(semi),
+                    });
+                } else if let Some(semi) = self.eat(&RsTokenKind::Semicolon) {
+                    stmts.push(Stmt::Expr {
+                        expr,
+                        span: estart.merge(semi),
+                    });
+                } else if *self.peek() == RsTokenKind::RBrace {
+                    if stmts.is_empty() {
+                        let end = self.expect_tok(&RsTokenKind::RBrace, "}")?;
+                        return Some((CaseArmBody::Expr(expr), start.merge(end)));
+                    }
+                    self.unsupported(
+                        "compound block match arms with tail expressions are not supported",
+                        estart.merge(self.prev_span()),
+                    );
+                    return None;
+                } else {
+                    self.unsupported(
+                        "implicit tail expressions without `;` or `return` are not supported",
+                        estart.merge(self.prev_span()),
+                    );
+                    return None;
+                }
+            } else {
+                let stmt = self.parse_stmt()?;
+                stmts.push(stmt);
+            }
+            if self.pos == before {
+                break;
+            }
+        }
+        let end = self.expect_tok(&RsTokenKind::RBrace, "}")?;
+        Some((CaseArmBody::Block(stmts), start.merge(end)))
+    }
+
     // -------------------------------------------------------------------------
     // Types
     // -------------------------------------------------------------------------
+
+    fn parse_rs_array_length(&mut self) -> Option<ArrayLength> {
+        let start = self.peek_span();
+        if let RsTokenKind::IntLit(raw) = self.peek().clone() {
+            let sp = self.bump().span;
+            if *self.peek() != RsTokenKind::RBracket {
+                self.unsupported(
+                    "complex constant array length expressions are not supported",
+                    self.peek_span(),
+                );
+                return None;
+            }
+            return Some(ArrayLength::IntegerLit { raw, span: sp });
+        }
+        let roots = self.parse_rs_path_roots();
+        let (first, first_span) = self.expect_ident("array length")?;
+        let mut segments = vec![(first.clone(), first_span)];
+        let mut end = first_span;
+        while self.eat(&RsTokenKind::ColonColon).is_some() {
+            let (seg, seg_span) = self.expect_ident("array length path segment")?;
+            segments.push((seg, seg_span));
+            end = seg_span;
+        }
+        if *self.peek() != RsTokenKind::RBracket {
+            self.unsupported(
+                "complex constant array length expressions are not supported",
+                self.peek_span(),
+            );
+            return None;
+        }
+        let full_span = start.merge(end);
+        let expr = if roots.is_empty() && segments.len() == 1 {
+            Expr::Ident {
+                name: first,
+                span: first_span,
+            }
+        } else {
+            Expr::Path {
+                roots,
+                segments,
+                span: full_span,
+            }
+        };
+        Some(ArrayLength::Path {
+            expr: Box::new(expr),
+            span: full_span,
+        })
+    }
 
     fn parse_type(&mut self) -> Option<TypeExpr> {
         self.parse_type_with_generics(true)
@@ -1766,17 +2105,11 @@ impl RsParser {
         }
         if let RsTokenKind::Lifetime(lt) = self.peek().clone() {
             let sp = self.bump().span;
-            if !self.check_lifetime(&lt, sp) {
-                return None;
-            }
             return Some(TypeExpr::Lifetime { name: lt, span: sp });
         }
         if self.eat(&RsTokenKind::Amp).is_some() {
             let lifetime = if let RsTokenKind::Lifetime(lt) = self.peek().clone() {
-                let lspan = self.bump().span;
-                if !self.check_lifetime(&lt, lspan) {
-                    return None;
-                }
+                self.bump();
                 Some(lt)
             } else {
                 None
@@ -1818,9 +2151,14 @@ impl RsParser {
         }
         if self.eat(&RsTokenKind::LBracket).is_some() {
             let elem = self.parse_type()?;
-            if *self.peek() == RsTokenKind::Semicolon {
-                self.unsupported("fixed-size array types `[T; N]` are not supported", start);
-                return None;
+            if self.eat(&RsTokenKind::Semicolon).is_some() {
+                let len = self.parse_rs_array_length()?;
+                let rb = self.expect_tok(&RsTokenKind::RBracket, "]")?;
+                return Some(TypeExpr::Array {
+                    elem: Box::new(elem),
+                    len,
+                    span: start.merge(rb),
+                });
             }
             let rb = self.expect_tok(&RsTokenKind::RBracket, "]")?;
             return Some(TypeExpr::Slice {
@@ -2108,7 +2446,8 @@ impl RsParser {
 
         if self.eat(&RsTokenKind::Arrow).is_some() {
             let return_type = self.parse_type()?;
-            let (body, end) = self.parse_stmt_block()?;
+            let ret_mode = return_mode_for_type(Some(&return_type));
+            let (body, end) = self.parse_body_with_modes(ret_mode, BlockTailMode::ReturnValue)?;
             return Some(ClosureExpr {
                 is_move,
                 params,
@@ -2117,7 +2456,8 @@ impl RsParser {
             });
         }
         if *self.peek() == RsTokenKind::LBrace {
-            let (body, end) = self.parse_stmt_block()?;
+            let (body, end) =
+                self.parse_body_with_modes(ReturnMode::Sub, BlockTailMode::ForbidTail)?;
             return Some(ClosureExpr {
                 is_move,
                 params,
@@ -2185,6 +2525,7 @@ impl RsParser {
                 | RsTokenKind::CharLit(_)
                 | RsTokenKind::BoolLit(_)
                 | RsTokenKind::LParen
+                | RsTokenKind::LBracket
                 | RsTokenKind::Minus
                 | RsTokenKind::Bang
                 | RsTokenKind::Star
@@ -2507,6 +2848,41 @@ impl RsParser {
                 Some(Expr::Paren {
                     inner: Box::new(first),
                     span: start.merge(rp),
+                })
+            }
+            RsTokenKind::LBracket => {
+                self.bump();
+                if let Some(rb) = self.eat(&RsTokenKind::RBracket) {
+                    return Some(Expr::ArrayLit {
+                        elems: Vec::new(),
+                        span: start.merge(rb),
+                    });
+                }
+                let first = self.parse_expr(true)?;
+                if self.eat(&RsTokenKind::Semicolon).is_some() {
+                    let len = self.parse_rs_array_length()?;
+                    let rb = self.expect_tok(&RsTokenKind::RBracket, "]")?;
+                    return Some(Expr::ArrayRepeat {
+                        value: Box::new(first),
+                        len,
+                        span: start.merge(rb),
+                    });
+                }
+                let mut elems = vec![first];
+                while self.eat(&RsTokenKind::Comma).is_some() {
+                    if matches!(self.peek(), RsTokenKind::RBracket | RsTokenKind::Eof) {
+                        break;
+                    }
+                    let before = self.pos;
+                    elems.push(self.parse_expr(true)?);
+                    if self.pos == before {
+                        break;
+                    }
+                }
+                let rb = self.expect_tok(&RsTokenKind::RBracket, "]")?;
+                Some(Expr::ArrayLit {
+                    elems,
+                    span: start.merge(rb),
                 })
             }
             RsTokenKind::Ident(_) | RsTokenKind::RawIdent(_) => {

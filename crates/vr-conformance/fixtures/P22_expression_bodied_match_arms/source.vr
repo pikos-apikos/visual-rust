@@ -1,0 +1,17 @@
+Function classify(n: i32, out: Borrow Mutable Vec Of i32) Returns i32
+    Match n
+        Case 0 => out.push(10)
+        Case k If k > 0 => out.push(k * 2)
+        Case _
+            Return -1
+    End Match
+    Return out.len() As i32
+End Function
+
+Sub main()
+    Dim Mutable out: Vec Of i32 = Vec::new()
+    Dim a: i32 = classify(0, Borrow Mutable out)
+    Dim b: i32 = classify(4, Borrow Mutable out)
+    Dim c: i32 = classify(-3, Borrow Mutable out)
+    println!("{}:{}:{}:{}:{}", a, b, c, out[0], out[1])
+End Sub

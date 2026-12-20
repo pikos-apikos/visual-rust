@@ -8,7 +8,8 @@ use std::process;
 
 use vr_lower::Lowerer;
 use vr_syntax::ast::{
-    AstModule, ClosureKind, Expr, ImplItem, Item, Stmt, TraitItem, VariantPayload, WhileStmt,
+    AstModule, CaseArmBody, ClosureKind, Expr, ImplItem, Item, Stmt, TraitItem, VariantPayload,
+    WhileStmt,
 };
 use vr_syntax::{Lexer, Parser};
 
@@ -56,12 +57,13 @@ fn check_no_opaque_expr(expr: &Expr, file: &str) -> Result<(), String> {
             check_no_opaque_expr(receiver, file)?;
             check_no_opaque_expr(index, file)
         }
-        Expr::Tuple { elems, .. } => {
+        Expr::Tuple { elems, .. } | Expr::ArrayLit { elems, .. } => {
             for e in elems {
                 check_no_opaque_expr(e, file)?;
             }
             Ok(())
         }
+        Expr::ArrayRepeat { value, .. } => check_no_opaque_expr(value, file),
         Expr::StructLit { fields, .. } => {
             for (_, val_opt, _) in fields {
                 if let Some(val) = val_opt {
@@ -124,7 +126,10 @@ fn check_no_opaque_stmts(stmts: &[Stmt], file: &str) -> Result<(), String> {
                     if let Some(g) = &arm.guard {
                         check_no_opaque_expr(g, file)?;
                     }
-                    check_no_opaque_stmts(&arm.body, file)?;
+                    match &arm.body {
+                        CaseArmBody::Block(stmts) => check_no_opaque_stmts(stmts, file)?,
+                        CaseArmBody::Expr(expr) => check_no_opaque_expr(expr, file)?,
+                    }
                 }
             }
             Stmt::While(w) => match w {
@@ -287,6 +292,18 @@ fn check_no_opaque_module(module: &AstModule, file: &str) -> Result<(), String> 
                         ImplItem::AssocType { .. } => {}
                     }
                 }
+            }
+            Item::Const(c) => {
+                if !c.attrs.is_empty() {
+                    return Err(format!("{file}: OpaqueAttr forbidden on Const {}", c.name));
+                }
+                check_no_opaque_expr(&c.value, file)?;
+            }
+            Item::Static(s) => {
+                if !s.attrs.is_empty() {
+                    return Err(format!("{file}: OpaqueAttr forbidden on Static {}", s.name));
+                }
+                check_no_opaque_expr(&s.value, file)?;
             }
             Item::Use(_) => {}
         }

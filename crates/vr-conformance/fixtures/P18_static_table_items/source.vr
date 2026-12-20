@@ -1,0 +1,15 @@
+Static SMALL: [u8; 4] = [1, 2, 3, 4]
+Static TABLE: [u8; 6] = [
+    10,
+    20,
+    30,
+    40,
+    50,
+    60,
+]
+Static ZEROS: [u8; 4] = [0; 4]
+
+Sub main()
+    Dim s: usize = SMALL[3] As usize + TABLE[5] As usize + ZEROS[0] As usize
+    println!("{}", s)
+End Sub

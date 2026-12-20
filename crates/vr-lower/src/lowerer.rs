@@ -3,12 +3,12 @@ use vr_spans::{
     SpanMapHeader, SpanSegment, digest_bytes,
 };
 use vr_syntax::{
-    AssignOp, AstModule, BinaryOp, CaseArm, ClosureExpr, ClosureKind, DimStmt, EnumDecl, Expr,
-    ForStmt, FunctionDecl, FunctionSig, GenericParam, GenericParams, IfStmt, ImplDecl, ImplItem,
-    Item, MacroDelim, MatchStmt, OpaqueAttr, OpaqueMacro, Param, PathRootKind, Pattern, SelfKind,
-    Stmt, StructDecl, SubDecl, SubSig, TraitDecl, TraitItem, TypeExpr, UnaryOp, UseDecl, UsePath,
-    UseTree, UsingStmt, VariantPayload, Visibility, WhereClause, WherePredicate, WhileStmt,
-    lower_ident,
+    ArrayLength, AssignOp, AstModule, BinaryOp, CaseArm, CaseArmBody, ClosureExpr, ClosureKind,
+    ConstDecl, DimStmt, EnumDecl, Expr, ForStmt, FunctionDecl, FunctionSig, GenericParam,
+    GenericParams, IfStmt, ImplDecl, ImplItem, Item, MacroDelim, MatchStmt, OpaqueAttr,
+    OpaqueMacro, Param, PathRootKind, Pattern, SelfKind, StaticDecl, Stmt, StructDecl, SubDecl,
+    SubSig, TraitDecl, TraitItem, TypeExpr, UnaryOp, UseDecl, UsePath, UseTree, UsingStmt,
+    VariantPayload, Visibility, WhereClause, WherePredicate, WhileStmt, lower_ident,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,6 +242,8 @@ impl<'a> RsEmitter<'a> {
     fn emit_item(&mut self, item: &Item) {
         match item {
             Item::Use(u) => self.emit_use(u),
+            Item::Const(c) => self.emit_const(c),
+            Item::Static(s) => self.emit_static(s),
             Item::Function(f) => self.emit_function(f),
             Item::Sub(s) => self.emit_sub(s),
             Item::Struct(st) => self.emit_struct(st),
@@ -269,6 +271,49 @@ impl<'a> RsEmitter<'a> {
         self.push_seg("use ", u.span, SegmentKind::Rewritten);
         self.emit_use_tree(&u.tree);
         self.push_synth(";\n", u.span.end);
+    }
+
+    fn emit_const(&mut self, c: &ConstDecl) {
+        self.emit_docs(&c.docs, c.span.start);
+        for attr in &c.attrs {
+            self.emit_attr(attr);
+            self.push_synth("\n", attr.span.end);
+        }
+        self.push_indent(c.span.start);
+        self.emit_visibility(&c.visibility, c.span);
+        self.push_seg("const ", c.span, SegmentKind::Rewritten);
+        self.emit_ident(&c.name, c.name_span);
+        self.push_synth(": ", c.name_span.end);
+        self.emit_type(&c.ty);
+        self.push_synth(" = ", c.span.start);
+        self.emit_expr(&c.value);
+        self.push_synth(";\n", c.span.end);
+    }
+
+    fn emit_static(&mut self, s: &StaticDecl) {
+        self.emit_docs(&s.docs, s.span.start);
+        for attr in &s.attrs {
+            self.emit_attr(attr);
+            self.push_synth("\n", attr.span.end);
+        }
+        self.push_indent(s.span.start);
+        self.emit_visibility(&s.visibility, s.span);
+        self.push_seg("static ", s.span, SegmentKind::Rewritten);
+        self.emit_ident(&s.name, s.name_span);
+        self.push_synth(": ", s.name_span.end);
+        self.emit_type(&s.ty);
+        self.push_synth(" = ", s.span.start);
+        self.emit_expr(&s.value);
+        self.push_synth(";\n", s.span.end);
+    }
+
+    fn emit_array_length(&mut self, len: &ArrayLength) {
+        match len {
+            ArrayLength::IntegerLit { raw, span } => {
+                self.push_seg(raw, *span, SegmentKind::Copied);
+            }
+            ArrayLength::Path { expr, .. } => self.emit_expr(expr),
+        }
     }
 
     fn emit_use_path(&mut self, p: &UsePath) {
@@ -930,7 +975,7 @@ impl<'a> RsEmitter<'a> {
         }
         self.indent = self.indent.saturating_sub(1);
         self.push_indent(m.span.end);
-        self.push_synth("}\n", m.span.end);
+        self.push_synth("};\n", m.span.end);
     }
 
     fn emit_case_arm(&mut self, arm: &CaseArm) {
@@ -940,14 +985,23 @@ impl<'a> RsEmitter<'a> {
             self.push_seg(" if ", arm.span, SegmentKind::Rewritten);
             self.emit_expr(guard);
         }
-        self.push_synth(" => {\n", arm.span.start);
-        self.indent += 1;
-        for stmt in &arm.body {
-            self.emit_stmt(stmt);
+        match &arm.body {
+            CaseArmBody::Block(stmts) => {
+                self.push_synth(" => {\n", arm.span.start);
+                self.indent += 1;
+                for stmt in stmts {
+                    self.emit_stmt(stmt);
+                }
+                self.indent = self.indent.saturating_sub(1);
+                self.push_indent(arm.span.end);
+                self.push_synth("}\n", arm.span.end);
+            }
+            CaseArmBody::Expr(expr) => {
+                self.push_synth(" => ", arm.span.start);
+                self.emit_expr(expr);
+                self.push_synth(",\n", arm.span.end);
+            }
         }
-        self.indent = self.indent.saturating_sub(1);
-        self.push_indent(arm.span.end);
-        self.push_synth("}\n", arm.span.end);
     }
 
     fn emit_type(&mut self, ty: &TypeExpr) {
@@ -1012,6 +1066,13 @@ impl<'a> RsEmitter<'a> {
             TypeExpr::Slice { elem, span } => {
                 self.push_synth("[", span.start);
                 self.emit_type(elem);
+                self.push_synth("]", span.end);
+            }
+            TypeExpr::Array { elem, len, span } => {
+                self.push_synth("[", span.start);
+                self.emit_type(elem);
+                self.push_synth("; ", span.start);
+                self.emit_array_length(len);
                 self.push_synth("]", span.end);
             }
         }
@@ -1328,6 +1389,23 @@ impl<'a> RsEmitter<'a> {
                 }
                 self.push_synth(")", span.end);
             }
+            Expr::ArrayLit { elems, span } => {
+                self.push_synth("[", span.start);
+                for (i, elem) in elems.iter().enumerate() {
+                    if i > 0 {
+                        self.push_synth(", ", span.start);
+                    }
+                    self.emit_expr(elem);
+                }
+                self.push_synth("]", span.end);
+            }
+            Expr::ArrayRepeat { value, len, span } => {
+                self.push_synth("[", span.start);
+                self.emit_expr(value);
+                self.push_synth("; ", span.start);
+                self.emit_array_length(len);
+                self.push_synth("]", span.end);
+            }
             Expr::Closure(closure) => {
                 self.emit_closure_with_move(closure, closure.is_move, closure.span);
             }
@@ -1487,7 +1565,9 @@ fn expr_span(expr: &Expr) -> Span {
         | Expr::Binary { span, .. }
         | Expr::Cast { span, .. }
         | Expr::Unary { span, .. }
-        | Expr::Tuple { span, .. } => *span,
+        | Expr::Tuple { span, .. }
+        | Expr::ArrayLit { span, .. }
+        | Expr::ArrayRepeat { span, .. } => *span,
         Expr::Closure(c) => c.span,
         Expr::OpaqueMacro(m) => m.span,
     }
@@ -1496,6 +1576,8 @@ fn expr_span(expr: &Expr) -> Span {
 fn item_span(item: &Item) -> Span {
     match item {
         Item::Use(u) => u.span,
+        Item::Const(c) => c.span,
+        Item::Static(s) => s.span,
         Item::Function(f) => f.span,
         Item::Sub(s) => s.span,
         Item::Struct(st) => st.span,

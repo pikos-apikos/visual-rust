@@ -48,6 +48,8 @@ pub struct OpaqueMacro {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item {
     Use(UseDecl),
+    Const(ConstDecl),
+    Static(StaticDecl),
     Function(FunctionDecl),
     Sub(SubDecl),
     Struct(StructDecl),
@@ -55,6 +57,36 @@ pub enum Item {
     Trait(TraitDecl),
     Impl(ImplDecl),
     OpaqueMacro(OpaqueMacro),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstDecl {
+    pub docs: Vec<String>,
+    pub attrs: Vec<OpaqueAttr>,
+    pub visibility: Visibility,
+    pub name: String,
+    pub name_span: Span,
+    pub ty: TypeExpr,
+    pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticDecl {
+    pub docs: Vec<String>,
+    pub attrs: Vec<OpaqueAttr>,
+    pub visibility: Visibility,
+    pub name: String,
+    pub name_span: Span,
+    pub ty: TypeExpr,
+    pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArrayLength {
+    IntegerLit { raw: String, span: Span },
+    Path { expr: Box<Expr>, span: Span },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -406,10 +438,16 @@ pub struct MatchStmt {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaseArmBody {
+    Block(Vec<Stmt>),
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaseArm {
     pub pattern: Pattern,
     pub guard: Option<Expr>,
-    pub body: Vec<Stmt>,
+    pub body: CaseArmBody,
     pub span: Span,
 }
 
@@ -440,6 +478,11 @@ pub enum TypeExpr {
     },
     Slice {
         elem: Box<TypeExpr>,
+        span: Span,
+    },
+    Array {
+        elem: Box<TypeExpr>,
+        len: ArrayLength,
         span: Span,
     },
 }
@@ -624,6 +667,15 @@ pub enum Expr {
     },
     Tuple {
         elems: Vec<Expr>,
+        span: Span,
+    },
+    ArrayLit {
+        elems: Vec<Expr>,
+        span: Span,
+    },
+    ArrayRepeat {
+        value: Box<Expr>,
+        len: ArrayLength,
         span: Span,
     },
     Closure(ClosureExpr),

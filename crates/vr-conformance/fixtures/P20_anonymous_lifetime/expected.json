@@ -1,0 +1,8 @@
+{
+  "id": "P20",
+  "category": "C13_real_world_ts_rust_fail_closed",
+  "description": "Anonymous lifetime Lifetime _ in borrow and generic type-arg positions round-trips identically (promoted from U19)",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}
