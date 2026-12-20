@@ -1,0 +1,14 @@
+[package]
+name = "vr-syntax"
+description = "Lexer, keyword table, and AST definitions for Visual Rust (.vr)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+vr-spans = { path = "../vr-spans" }
+
+[lints]
+workspace = true

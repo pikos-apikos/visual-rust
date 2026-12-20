@@ -1,0 +1,537 @@
+use vr_spans::Span;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AstModule {
+    pub inner_attrs: Vec<OpaqueAttr>,
+    pub items: Vec<Item>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility {
+    Private,
+    Public,
+    PublicCrate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpaqueAttr {
+    pub is_inner: bool,
+    pub raw_tokens: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacroDelim {
+    Paren,
+    Bracket,
+    Brace,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpaqueMacro {
+    pub path: Vec<String>,
+    pub delim: MacroDelim,
+    pub raw_tokens: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Item {
+    Use(UseDecl),
+    Function(FunctionDecl),
+    Sub(SubDecl),
+    Struct(StructDecl),
+    Enum(EnumDecl),
+    Trait(TraitDecl),
+    Impl(ImplDecl),
+    OpaqueMacro(OpaqueMacro),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UseDecl {
+    pub visibility: Visibility,
+    pub path: Vec<String>,
+    pub alias: Option<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenericParams {
+    pub params: Vec<GenericParam>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenericParam {
+    Lifetime { name: String, span: Span },
+    Type { name: String, span: Span },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhereClause {
+    pub predicates: Vec<WherePredicate>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WherePredicate {
+    Implements {
+        target: String,
+        bounds: Vec<TypeExpr>,
+        span: Span,
+    },
+    TypeOutlives {
+        target: String,
+        lifetime: String,
+        span: Span,
+    },
+    LifetimeOutlives {
+        longer: String,
+        shorter: String,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelfKind {
+    Owned,
+    OwnedMut,
+    Borrow,
+    BorrowMut,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Param {
+    SelfParam {
+        kind: SelfKind,
+        span: Span,
+    },
+    Typed {
+        name: String,
+        name_span: Span,
+        ty: TypeExpr,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionDecl {
+    pub attrs: Vec<OpaqueAttr>,
+    pub visibility: Visibility,
+    pub is_async: bool,
+    pub name: String,
+    pub name_span: Span,
+    pub generics: Option<GenericParams>,
+    pub params: Vec<Param>,
+    pub return_type: TypeExpr,
+    pub where_clause: Option<WhereClause>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubDecl {
+    pub attrs: Vec<OpaqueAttr>,
+    pub visibility: Visibility,
+    pub is_async: bool,
+    pub name: String,
+    pub name_span: Span,
+    pub generics: Option<GenericParams>,
+    pub params: Vec<Param>,
+    pub where_clause: Option<WhereClause>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructDecl {
+    pub attrs: Vec<OpaqueAttr>,
+    pub visibility: Visibility,
+    pub name: String,
+    pub generics: Option<GenericParams>,
+    pub where_clause: Option<WhereClause>,
+    pub fields: Vec<StructField>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructField {
+    pub attrs: Vec<OpaqueAttr>,
+    pub visibility: Visibility,
+    pub name: String,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumDecl {
+    pub attrs: Vec<OpaqueAttr>,
+    pub visibility: Visibility,
+    pub name: String,
+    pub generics: Option<GenericParams>,
+    pub where_clause: Option<WhereClause>,
+    pub variants: Vec<EnumVariant>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumVariant {
+    pub attrs: Vec<OpaqueAttr>,
+    pub name: String,
+    pub payload: VariantPayload,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VariantPayload {
+    Unit,
+    Tuple(Vec<TypeExpr>),
+    Struct(Vec<StructField>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraitDecl {
+    pub attrs: Vec<OpaqueAttr>,
+    pub visibility: Visibility,
+    pub name: String,
+    pub generics: Option<GenericParams>,
+    pub where_clause: Option<WhereClause>,
+    pub items: Vec<TraitItem>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionSig {
+    pub attrs: Vec<OpaqueAttr>,
+    pub is_async: bool,
+    pub name: String,
+    pub name_span: Span,
+    pub generics: Option<GenericParams>,
+    pub params: Vec<Param>,
+    pub return_type: TypeExpr,
+    pub where_clause: Option<WhereClause>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubSig {
+    pub attrs: Vec<OpaqueAttr>,
+    pub is_async: bool,
+    pub name: String,
+    pub name_span: Span,
+    pub generics: Option<GenericParams>,
+    pub params: Vec<Param>,
+    pub where_clause: Option<WhereClause>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TraitItem {
+    AssocType { name: String, span: Span },
+    FunctionSig(FunctionSig),
+    SubSig(SubSig),
+    Function(FunctionDecl),
+    Sub(SubDecl),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImplDecl {
+    pub attrs: Vec<OpaqueAttr>,
+    pub generics: Option<GenericParams>,
+    pub trait_type: Option<TypeExpr>,
+    pub self_type: TypeExpr,
+    pub where_clause: Option<WhereClause>,
+    pub items: Vec<ImplItem>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImplItem {
+    AssocType {
+        name: String,
+        ty: TypeExpr,
+        span: Span,
+    },
+    Function(FunctionDecl),
+    Sub(SubDecl),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignOp {
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+    RemAssign,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stmt {
+    Dim(DimStmt),
+    Using(UsingStmt),
+    Return {
+        value: Option<Expr>,
+        span: Span,
+    },
+    If(IfStmt),
+    While(WhileStmt),
+    For(ForStmt),
+    Match(MatchStmt),
+    Assign {
+        target: Expr,
+        op: AssignOp,
+        value: Expr,
+        span: Span,
+    },
+    Expr {
+        expr: Expr,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DimStmt {
+    pub is_mutable: bool,
+    pub pattern: Pattern,
+    pub ty: Option<TypeExpr>,
+    pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsingStmt {
+    pub is_mutable: bool,
+    pub binding: String,
+    pub target: Expr,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IfStmt {
+    pub condition: Expr,
+    pub then_body: Vec<Stmt>,
+    pub else_if_branches: Vec<(Expr, Vec<Stmt>)>,
+    pub else_body: Option<Vec<Stmt>>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WhileStmt {
+    Condition {
+        condition: Expr,
+        body: Vec<Stmt>,
+        span: Span,
+    },
+    WhileLet {
+        pattern: Pattern,
+        expr: Expr,
+        body: Vec<Stmt>,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForStmt {
+    pub pattern: Pattern,
+    pub iter: Expr,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchStmt {
+    pub scrutinee: Expr,
+    pub arms: Vec<CaseArm>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaseArm {
+    pub pattern: Pattern,
+    pub guard: Option<Expr>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeExpr {
+    Unit {
+        span: Span,
+    },
+    Path {
+        segments: Vec<String>,
+        args: Vec<TypeExpr>,
+        span: Span,
+    },
+    Lifetime {
+        name: String,
+        span: Span,
+    },
+    Borrow {
+        lifetime: Option<String>,
+        is_mutable: bool,
+        inner: Box<TypeExpr>,
+        span: Span,
+    },
+    Tuple {
+        elems: Vec<TypeExpr>,
+        span: Span,
+    },
+    Slice {
+        elem: Box<TypeExpr>,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pattern {
+    Wildcard {
+        span: Span,
+    },
+    Ident {
+        is_mutable: bool,
+        name: String,
+        span: Span,
+    },
+    Literal {
+        raw: String,
+        span: Span,
+    },
+    Tuple {
+        elems: Vec<Pattern>,
+        span: Span,
+    },
+    TupleVariant {
+        path: Vec<String>,
+        elems: Vec<Pattern>,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Eq,
+    NotEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+    Not,
+    Deref,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosureParam {
+    pub name: String,
+    pub ty: Option<TypeExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClosureKind {
+    ExprFunction(Box<Expr>),
+    BlockFunction {
+        return_type: TypeExpr,
+        body: Vec<Stmt>,
+    },
+    Sub(Vec<Stmt>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosureExpr {
+    pub is_move: bool,
+    pub params: Vec<ClosureParam>,
+    pub kind: ClosureKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Expr {
+    Ident {
+        name: String,
+        span: Span,
+    },
+    Literal {
+        raw: String,
+        span: Span,
+    },
+    Borrow {
+        is_mutable: bool,
+        inner: Box<Expr>,
+        span: Span,
+    },
+    Move {
+        inner: Box<Expr>,
+        span: Span,
+    },
+    Spawn {
+        inner: Box<Expr>,
+        span: Span,
+    },
+    Channel {
+        capacity: Option<Box<Expr>>,
+        span: Span,
+    },
+    Await {
+        inner: Box<Expr>,
+        span: Span,
+    },
+    Try {
+        inner: Box<Expr>,
+        span: Span,
+    },
+    Field {
+        base: Box<Expr>,
+        field: String,
+        field_span: Span,
+        span: Span,
+    },
+    Call {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+        span: Span,
+    },
+    MethodCall {
+        receiver: Box<Expr>,
+        method: String,
+        method_span: Span,
+        args: Vec<Expr>,
+        span: Span,
+    },
+    Binary {
+        left: Box<Expr>,
+        op: BinaryOp,
+        right: Box<Expr>,
+        span: Span,
+    },
+    Unary {
+        op: UnaryOp,
+        inner: Box<Expr>,
+        span: Span,
+    },
+    Paren {
+        inner: Box<Expr>,
+        span: Span,
+    },
+    Tuple {
+        elems: Vec<Expr>,
+        span: Span,
+    },
+    Closure(ClosureExpr),
+    OpaqueMacro(OpaqueMacro),
+}

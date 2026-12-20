@@ -1,0 +1,15 @@
+[package]
+name = "vr-lower"
+description = "Deterministic .vr <-> .rs lowering, unlowering, and canonical formatting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+vr-spans = { path = "../vr-spans" }
+vr-syntax = { path = "../vr-syntax" }
+
+[lints]
+workspace = true

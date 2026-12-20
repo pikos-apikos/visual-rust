@@ -1,0 +1,271 @@
+-- allium: 3
+-- Visual Rust (.vr) Core Transformation and Diagnostic Specification
+
+entity CompilerCaller {
+    name: String
+}
+
+value SourceSpan {
+    start_byte: Integer
+    end_byte: Integer
+    is_valid: start_byte >= 0 and end_byte >= start_byte
+}
+
+value SpanSegment {
+    gen_start: Integer
+    gen_end: Integer
+    orig_start: Integer
+    orig_end: Integer
+    kind: copied | rewritten | synthetic | opaque
+    anchor_start: Integer
+    is_valid: gen_start >= 0 and gen_end >= gen_start and orig_start >= 0 and orig_end >= orig_start and anchor_start >= 0
+}
+
+entity SourceModule {
+    owner: CompilerCaller
+    path: String
+    vr_source: String
+    source_len: Integer
+    source_digest: String
+    status: received | lowered | rejected
+
+    rs_output: String when status = lowered
+    rs_len: Integer when status = lowered
+    lowered_digest: String when status = lowered
+    span_segments: List<SpanSegment> when status = lowered
+    segments_sorted_non_overlapping: Boolean when status = lowered
+    rejection_reason: String when status = rejected
+
+    -- Derived semantic invariants from module state
+    span_map_valid: status = lowered and segments_sorted_non_overlapping and span_segments.all(s => s.is_valid and s.gen_end <= rs_len and s.orig_end <= source_len and s.anchor_start <= source_len)
+    lexical_using_borrows_valid: status = lowered and using_borrows_are_lexical(vr_source, rs_output)
+    round_trip_equivalent: status = lowered and round_trip_holds(vr_source, rs_output)
+
+    diagnostics: Diagnostic with module = this
+
+    transitions status {
+        received -> lowered
+        received -> rejected
+        terminal: lowered, rejected
+    }
+}
+
+entity Diagnostic {
+    module: SourceModule
+    origin: lexer | parser | lower | unlower | rustc
+    level: error | warning | note | help
+    message: String
+    vr_span: SourceSpan
+    span_count: Integer
+    mapped_from_rs: Boolean
+    from_macro_expansion: Boolean
+    from_opaque_island: Boolean
+    has_macro_note: Boolean
+    has_opaque_note: Boolean
+    single_copied_identical_segment: Boolean
+    suggestion_retained: Boolean
+}
+
+contract DeterministicTranspiler {
+    lower: (vr_source: String) -> String
+    using_borrows_are_lexical: (vr_source: String, rs_output: String) -> Boolean
+    round_trip_holds: (vr_source: String, rs_output: String) -> Boolean
+
+    @invariant Determinism
+        -- Identical .vr source produces byte-identical .rs output and span map.
+
+    @invariant ZeroRuntimeSemantics
+        -- Lowered Rust uses native rustc borrow checking with no custom runtime.
+}
+
+rule SubmitSourceModule {
+    when: CallerSubmitsModule(caller, path, vr_source, source_len, source_digest)
+    requires: source_len >= 0
+    ensures: SourceModule.created(
+        owner: caller,
+        path: path,
+        vr_source: vr_source,
+        source_len: source_len,
+        source_digest: source_digest,
+        status: received
+    )
+}
+
+rule LowerSourceModule {
+    when: CompilerLowersModule(module, rs_output, rs_len, lowered_digest, span_segments, segments_sorted_non_overlapping)
+    requires: module.status = received
+    requires: rs_len >= 0
+    requires: segments_sorted_non_overlapping = true
+    requires: span_segments.all(s => s.is_valid and s.gen_end <= rs_len and s.orig_end <= module.source_len and s.anchor_start <= module.source_len)
+    requires: using_borrows_are_lexical(module.vr_source, rs_output)
+    requires: round_trip_holds(module.vr_source, rs_output)
+    ensures: module.status = lowered
+    ensures: module.rs_output = rs_output
+    ensures: module.rs_len = rs_len
+    ensures: module.lowered_digest = lowered_digest
+    ensures: module.span_segments = span_segments
+    ensures: module.segments_sorted_non_overlapping = true
+}
+
+rule RejectSourceModule {
+    when: CompilerRejectsModule(module, origin, message, vr_span)
+    requires: module.status = received
+    requires: origin in {lexer, parser, lower, unlower}
+    requires: vr_span.is_valid
+    requires: vr_span.end_byte <= module.source_len
+    ensures: module.status = rejected
+    ensures: module.rejection_reason = message
+    ensures: Diagnostic.created(
+        module: module,
+        origin: origin,
+        level: error,
+        message: message,
+        vr_span: vr_span,
+        span_count: 1,
+        mapped_from_rs: false,
+        from_macro_expansion: false,
+        from_opaque_island: false,
+        has_macro_note: false,
+        has_opaque_note: false,
+        single_copied_identical_segment: false,
+        suggestion_retained: false
+    )
+}
+
+rule MapRustcDiagnostic {
+    when: RustcEmitsDiagnostic(
+        module,
+        level,
+        message,
+        mapped_vr_span,
+        span_count,
+        from_macro_expansion,
+        from_opaque_island,
+        single_copied_identical_segment,
+        has_suggestion
+    )
+    requires: module.status = lowered
+    requires: module.span_map_valid
+    requires: mapped_vr_span.is_valid
+    requires: mapped_vr_span.end_byte <= module.source_len
+    requires: span_count >= 1
+    ensures: Diagnostic.created(
+        module: module,
+        origin: rustc,
+        level: level,
+        message: message,
+        vr_span: mapped_vr_span,
+        span_count: span_count,
+        mapped_from_rs: true,
+        from_macro_expansion: from_macro_expansion,
+        from_opaque_island: from_opaque_island,
+        has_macro_note: from_macro_expansion,
+        has_opaque_note: from_opaque_island and not from_macro_expansion,
+        single_copied_identical_segment: single_copied_identical_segment,
+        suggestion_retained: has_suggestion and single_copied_identical_segment and not from_macro_expansion and not from_opaque_island
+    )
+}
+
+invariant DeterministicLowering {
+    for a in SourceModules:
+        for b in SourceModules:
+            (a.status = lowered and b.status = lowered and a.source_digest = b.source_digest)
+                implies a.lowered_digest = b.lowered_digest
+}
+
+invariant SortedNonOverlappingSpanMap {
+    for m in SourceModules:
+        m.status = lowered implies m.span_map_valid
+}
+
+invariant LexicalUsingBorrowLowering {
+    for m in SourceModules:
+        m.status = lowered implies m.lexical_using_borrows_valid
+}
+
+invariant RoundTripEquivalence {
+    for m in SourceModules:
+        m.status = lowered implies m.round_trip_equivalent
+}
+
+invariant ValidDiagnosticSpan {
+    for d in Diagnostics:
+        d.vr_span.is_valid and d.vr_span.end_byte <= d.module.source_len and d.span_count >= 1
+}
+
+invariant MacroExpansionDiagnosticNote {
+    for d in Diagnostics:
+        d.from_macro_expansion implies d.has_macro_note
+}
+
+invariant OpaqueIslandDiagnosticNote {
+    for d in Diagnostics:
+        (d.from_opaque_island and not d.from_macro_expansion) implies d.has_opaque_note
+}
+
+invariant SuggestionRetentionSafety {
+    for d in Diagnostics:
+        d.suggestion_retained implies (d.single_copied_identical_segment and not d.from_macro_expansion and not d.from_opaque_island)
+}
+
+surface CompilerBoundary {
+    facing caller: CompilerCaller
+
+    context module: SourceModule where owner = caller
+
+    exposes:
+        module.owner.name
+        module.path
+        module.status
+        module.source_digest
+        module.rs_output when module.status = lowered
+        module.lowered_digest when module.status = lowered
+        module.rejection_reason when module.status = rejected
+
+    provides:
+        CallerSubmitsModule(caller, path, vr_source, source_len, source_digest)
+        CompilerLowersModule(module, rs_output, rs_len, lowered_digest, span_segments, segments_sorted_non_overlapping)
+            when module.status = received
+        CompilerRejectsModule(module, origin, message, vr_span)
+            when module.status = received
+
+    contracts:
+        fulfils DeterministicTranspiler
+
+    related:
+        DiagnosticBoundary(module)
+}
+
+surface DiagnosticBoundary {
+    facing caller: CompilerCaller
+
+    context module: SourceModule where owner = caller
+
+    exposes:
+        module.path
+        module.status
+        for d in module.diagnostics:
+            d.origin
+            d.level
+            d.message
+            d.vr_span
+            d.span_count
+            d.mapped_from_rs
+            d.has_macro_note
+            d.has_opaque_note
+            d.suggestion_retained
+
+    provides:
+        RustcEmitsDiagnostic(
+            module,
+            level,
+            message,
+            mapped_vr_span,
+            span_count,
+            from_macro_expansion,
+            from_opaque_island,
+            single_copied_identical_segment,
+            has_suggestion
+        )
+            when module.status = lowered
+}

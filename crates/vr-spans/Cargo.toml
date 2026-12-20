@@ -1,0 +1,11 @@
+[package]
+name = "vr-spans"
+description = "Source spans, line indexing, diagnostics, and SpanMap projection for Visual Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

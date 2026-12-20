@@ -1,0 +1,1704 @@
+use vr_spans::{
+    Diagnostic, DiagnosticOrigin, SPAN_MAP_SCHEMA_VERSION, SegmentKind, Span, SpanMap,
+    SpanMapHeader, SpanSegment, digest_bytes,
+};
+use vr_syntax::{
+    AssignOp, AstModule, BinaryOp, CaseArm, ClosureExpr, ClosureKind, DimStmt, EnumDecl, Expr,
+    ForStmt, FunctionDecl, FunctionSig, GenericParam, GenericParams, IfStmt, ImplDecl, ImplItem,
+    Item, MacroDelim, MatchStmt, OpaqueAttr, OpaqueMacro, Param, Pattern, SelfKind, Stmt,
+    StructDecl, SubDecl, SubSig, TraitDecl, TraitItem, TypeExpr, UnaryOp, UseDecl, UsingStmt,
+    VariantPayload, Visibility, WhereClause, WherePredicate, WhileStmt,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LowerOutput {
+    pub rs_source: String,
+    pub span_map: SpanMap,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LowerError {
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Deterministic `.vr` AST -> `.rs` + `SpanMap` lowerer.
+#[derive(Debug, Default)]
+pub struct Lowerer;
+
+impl Lowerer {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Lowers a parsed `AstModule` into idiomatic Rust source and a validated `SpanMap`.
+    ///
+    /// # Errors
+    /// Returns `LowerError` if lowering encounters an invalid construct or span-map violation.
+    pub fn lower_module(
+        &self,
+        vr_source: &str,
+        module: &AstModule,
+    ) -> Result<LowerOutput, LowerError> {
+        let mut emitter = RsEmitter::new(vr_source.len());
+        emitter.emit_module(module);
+        emitter.finish(vr_source)
+    }
+}
+
+struct RsEmitter {
+    out: String,
+    segments: Vec<SpanSegment>,
+    diagnostics: Vec<Diagnostic>,
+    source_len: usize,
+    indent: usize,
+}
+
+impl RsEmitter {
+    fn new(source_len: usize) -> Self {
+        Self {
+            out: String::new(),
+            segments: Vec::new(),
+            diagnostics: Vec::new(),
+            source_len,
+            indent: 0,
+        }
+    }
+
+    fn push_seg(&mut self, text: &str, orig: Span, kind: SegmentKind) {
+        if text.is_empty() {
+            return;
+        }
+        let gen_start = self.out.len();
+        self.out.push_str(text);
+        let gen_end = self.out.len();
+        let clamped = orig.clamp_to(self.source_len);
+        self.segments.push(SpanSegment {
+            gen_start,
+            gen_end,
+            orig_start: clamped.start,
+            orig_end: clamped.end,
+            kind,
+            anchor_start: clamped.start,
+        });
+    }
+
+    fn push_synth(&mut self, text: &str, anchor: usize) {
+        if text.is_empty() {
+            return;
+        }
+        let gen_start = self.out.len();
+        self.out.push_str(text);
+        let gen_end = self.out.len();
+        let clamped_anchor = anchor.min(self.source_len);
+        self.segments.push(SpanSegment {
+            gen_start,
+            gen_end,
+            orig_start: clamped_anchor,
+            orig_end: clamped_anchor,
+            kind: SegmentKind::Synthetic,
+            anchor_start: clamped_anchor,
+        });
+    }
+
+    fn push_indent(&mut self, anchor: usize) {
+        if self.indent > 0 {
+            let spaces = "    ".repeat(self.indent);
+            self.push_synth(&spaces, anchor);
+        }
+    }
+
+    fn finish(self, vr_source: &str) -> Result<LowerOutput, LowerError> {
+        if !self.diagnostics.is_empty() {
+            return Err(LowerError {
+                diagnostics: self.diagnostics,
+            });
+        }
+        let header = SpanMapHeader {
+            schema_version: SPAN_MAP_SCHEMA_VERSION,
+            source_digest: digest_bytes(vr_source.as_bytes()),
+            lowered_digest: digest_bytes(self.out.as_bytes()),
+            source_len: vr_source.len(),
+            rs_len: self.out.len(),
+        };
+        let span_map = SpanMap::new(header, self.segments).map_err(|err| LowerError {
+            diagnostics: vec![
+                Diagnostic::error(
+                    DiagnosticOrigin::Lower,
+                    format!("internal span map validation failed: {err:?}"),
+                    Span::point(0),
+                )
+                .with_code("VR2001"),
+            ],
+        })?;
+        Ok(LowerOutput {
+            rs_source: self.out,
+            span_map,
+        })
+    }
+
+    fn emit_module(&mut self, module: &AstModule) {
+        for attr in &module.inner_attrs {
+            self.emit_attr(attr);
+            self.push_synth("\n", attr.span.end);
+        }
+        for (idx, item) in module.items.iter().enumerate() {
+            if idx > 0 {
+                self.push_synth("\n", item_span(item).start);
+            }
+            self.emit_item(item);
+        }
+    }
+
+    fn emit_attr(&mut self, attr: &OpaqueAttr) {
+        self.push_indent(attr.span.start);
+        let prefix = if attr.is_inner { "#![" } else { "#[" };
+        let rendered = format!("{prefix}{}]", attr.raw_tokens);
+        self.push_seg(&rendered, attr.span, SegmentKind::Opaque);
+    }
+
+    fn emit_macro(&mut self, mac: &OpaqueMacro) {
+        let path = mac.path.join("::");
+        let (open, close) = match mac.delim {
+            MacroDelim::Paren => ("(", ")"),
+            MacroDelim::Bracket => ("[", "]"),
+            MacroDelim::Brace => ("{", "}"),
+        };
+        let rendered = format!("{path}!{open}{}{close}", mac.raw_tokens);
+        self.push_seg(&rendered, mac.span, SegmentKind::Opaque);
+    }
+
+    fn emit_visibility(&mut self, vis: Visibility, span: Span) {
+        match vis {
+            Visibility::Private => {}
+            Visibility::Public => self.push_seg("pub ", span, SegmentKind::Rewritten),
+            Visibility::PublicCrate => {
+                self.push_seg("pub(crate) ", span, SegmentKind::Rewritten);
+            }
+        }
+    }
+
+    fn emit_item(&mut self, item: &Item) {
+        match item {
+            Item::Use(u) => self.emit_use(u),
+            Item::Function(f) => self.emit_function(f),
+            Item::Sub(s) => self.emit_sub(s),
+            Item::Struct(st) => self.emit_struct(st),
+            Item::Enum(en) => self.emit_enum(en),
+            Item::Trait(tr) => self.emit_trait(tr),
+            Item::Impl(im) => self.emit_impl(im),
+            Item::OpaqueMacro(m) => {
+                self.push_indent(m.span.start);
+                self.emit_macro(m);
+                self.push_synth(";\n", m.span.end);
+            }
+        }
+    }
+
+    fn emit_use(&mut self, u: &UseDecl) {
+        self.push_indent(u.span.start);
+        self.emit_visibility(u.visibility, u.span);
+        self.push_seg("use ", u.span, SegmentKind::Rewritten);
+        self.push_seg(&u.path.join("::"), u.span, SegmentKind::Rewritten);
+        if let Some(alias) = &u.alias {
+            self.push_seg(" as ", u.span, SegmentKind::Rewritten);
+            self.push_seg(alias, u.span, SegmentKind::Rewritten);
+        }
+        self.push_synth(";\n", u.span.end);
+    }
+
+    fn emit_generics(&mut self, generics: &GenericParams) {
+        self.push_synth("<", generics.span.start);
+        for (i, param) in generics.params.iter().enumerate() {
+            if i > 0 {
+                self.push_synth(", ", generics.span.start);
+            }
+            match param {
+                GenericParam::Lifetime { name, span } => {
+                    self.push_seg(&format!("'{name}"), *span, SegmentKind::Rewritten);
+                }
+                GenericParam::Type { name, span } => {
+                    self.push_seg(name, *span, SegmentKind::Copied);
+                }
+            }
+        }
+        self.push_synth(">", generics.span.end);
+    }
+
+    fn emit_where(&mut self, wc: &WhereClause) {
+        self.push_seg(" where ", wc.span, SegmentKind::Rewritten);
+        for (i, pred) in wc.predicates.iter().enumerate() {
+            if i > 0 {
+                self.push_synth(", ", wc.span.start);
+            }
+            match pred {
+                WherePredicate::Implements {
+                    target,
+                    bounds,
+                    span,
+                } => {
+                    self.push_seg(target, *span, SegmentKind::Rewritten);
+                    self.push_synth(": ", span.start);
+                    for (bi, bound) in bounds.iter().enumerate() {
+                        if bi > 0 {
+                            self.push_synth(" + ", span.start);
+                        }
+                        self.emit_type(bound);
+                    }
+                }
+                WherePredicate::TypeOutlives {
+                    target,
+                    lifetime,
+                    span,
+                } => {
+                    self.push_seg(
+                        &format!("{target}: '{lifetime}"),
+                        *span,
+                        SegmentKind::Rewritten,
+                    );
+                }
+                WherePredicate::LifetimeOutlives {
+                    longer,
+                    shorter,
+                    span,
+                } => {
+                    self.push_seg(
+                        &format!("'{longer}: '{shorter}"),
+                        *span,
+                        SegmentKind::Rewritten,
+                    );
+                }
+            }
+        }
+    }
+
+    fn emit_params(&mut self, params: &[Param], anchor: usize) {
+        self.push_synth("(", anchor);
+        for (i, param) in params.iter().enumerate() {
+            if i > 0 {
+                self.push_synth(", ", anchor);
+            }
+            match param {
+                Param::SelfParam { kind, span } => {
+                    let s = match kind {
+                        SelfKind::Owned => "self",
+                        SelfKind::OwnedMut => "mut self",
+                        SelfKind::Borrow => "&self",
+                        SelfKind::BorrowMut => "&mut self",
+                    };
+                    self.push_seg(s, *span, SegmentKind::Rewritten);
+                }
+                Param::Typed {
+                    name,
+                    name_span,
+                    ty,
+                    span,
+                } => {
+                    self.push_seg(name, *name_span, SegmentKind::Copied);
+                    self.push_synth(": ", span.start);
+                    self.emit_type(ty);
+                }
+            }
+        }
+        self.push_synth(")", anchor);
+    }
+
+    fn emit_function(&mut self, f: &FunctionDecl) {
+        for attr in &f.attrs {
+            self.emit_attr(attr);
+            self.push_synth("\n", attr.span.end);
+        }
+        self.push_indent(f.span.start);
+        self.emit_visibility(f.visibility, f.span);
+        if f.is_async {
+            self.push_seg("async ", f.span, SegmentKind::Rewritten);
+        }
+        self.push_seg("fn ", f.span, SegmentKind::Rewritten);
+        self.push_seg(&f.name, f.name_span, SegmentKind::Copied);
+        if let Some(generics) = &f.generics {
+            self.emit_generics(generics);
+        }
+        self.emit_params(&f.params, f.span.start);
+        self.push_synth(" -> ", f.span.start);
+        self.emit_type(&f.return_type);
+        if let Some(wc) = &f.where_clause {
+            self.emit_where(wc);
+        }
+        self.push_synth(" {\n", f.span.start);
+        self.indent += 1;
+        for stmt in &f.body {
+            self.emit_stmt(stmt);
+        }
+        self.indent = self.indent.saturating_sub(1);
+        self.push_indent(f.span.end);
+        self.push_synth("}\n", f.span.end);
+    }
+
+    fn emit_function_sig(&mut self, f: &FunctionSig) {
+        for attr in &f.attrs {
+            self.emit_attr(attr);
+            self.push_synth("\n", attr.span.end);
+        }
+        self.push_indent(f.span.start);
+        if f.is_async {
+            self.push_seg("async ", f.span, SegmentKind::Rewritten);
+        }
+        self.push_seg("fn ", f.span, SegmentKind::Rewritten);
+        self.push_seg(&f.name, f.name_span, SegmentKind::Copied);
+        if let Some(generics) = &f.generics {
+            self.emit_generics(generics);
+        }
+        self.emit_params(&f.params, f.span.start);
+        self.push_synth(" -> ", f.span.start);
+        self.emit_type(&f.return_type);
+        if let Some(wc) = &f.where_clause {
+            self.emit_where(wc);
+        }
+        self.push_synth(";\n", f.span.end);
+    }
+
+    fn emit_sub(&mut self, s: &SubDecl) {
+        for attr in &s.attrs {
+            self.emit_attr(attr);
+            self.push_synth("\n", attr.span.end);
+        }
+        self.push_indent(s.span.start);
+        self.emit_visibility(s.visibility, s.span);
+        if s.is_async {
+            self.push_seg("async ", s.span, SegmentKind::Rewritten);
+        }
+        self.push_seg("fn ", s.span, SegmentKind::Rewritten);
+        self.push_seg(&s.name, s.name_span, SegmentKind::Copied);
+        if let Some(generics) = &s.generics {
+            self.emit_generics(generics);
+        }
+        self.emit_params(&s.params, s.span.start);
+        if let Some(wc) = &s.where_clause {
+            self.emit_where(wc);
+        }
+        self.push_synth(" {\n", s.span.start);
+        self.indent += 1;
+        for stmt in &s.body {
+            self.emit_stmt(stmt);
+        }
+        self.indent = self.indent.saturating_sub(1);
+        self.push_indent(s.span.end);
+        self.push_synth("}\n", s.span.end);
+    }
+
+    fn emit_sub_sig(&mut self, s: &SubSig) {
+        for attr in &s.attrs {
+            self.emit_attr(attr);
+            self.push_synth("\n", attr.span.end);
+        }
+        self.push_indent(s.span.start);
+        if s.is_async {
+            self.push_seg("async ", s.span, SegmentKind::Rewritten);
+        }
+        self.push_seg("fn ", s.span, SegmentKind::Rewritten);
+        self.push_seg(&s.name, s.name_span, SegmentKind::Copied);
+        if let Some(generics) = &s.generics {
+            self.emit_generics(generics);
+        }
+        self.emit_params(&s.params, s.span.start);
+        if let Some(wc) = &s.where_clause {
+            self.emit_where(wc);
+        }
+        self.push_synth(";\n", s.span.end);
+    }
+
+    fn emit_struct(&mut self, st: &StructDecl) {
+        for attr in &st.attrs {
+            self.emit_attr(attr);
+            self.push_synth("\n", attr.span.end);
+        }
+        self.push_indent(st.span.start);
+        self.emit_visibility(st.visibility, st.span);
+        self.push_seg("struct ", st.span, SegmentKind::Rewritten);
+        self.push_seg(&st.name, st.span, SegmentKind::Rewritten);
+        if let Some(generics) = &st.generics {
+            self.emit_generics(generics);
+        }
+        if let Some(wc) = &st.where_clause {
+            self.emit_where(wc);
+        }
+        self.push_synth(" {\n", st.span.start);
+        self.indent += 1;
+        for field in &st.fields {
+            for attr in &field.attrs {
+                self.emit_attr(attr);
+                self.push_synth("\n", attr.span.end);
+            }
+            self.push_indent(field.span.start);
+            self.emit_visibility(field.visibility, field.span);
+            self.push_seg(&field.name, field.span, SegmentKind::Rewritten);
+            self.push_synth(": ", field.span.start);
+            self.emit_type(&field.ty);
+            self.push_synth(",\n", field.span.end);
+        }
+        self.indent = self.indent.saturating_sub(1);
+        self.push_indent(st.span.end);
+        self.push_synth("}\n", st.span.end);
+    }
+
+    fn emit_enum(&mut self, en: &EnumDecl) {
+        for attr in &en.attrs {
+            self.emit_attr(attr);
+            self.push_synth("\n", attr.span.end);
+        }
+        self.push_indent(en.span.start);
+        self.emit_visibility(en.visibility, en.span);
+        self.push_seg("enum ", en.span, SegmentKind::Rewritten);
+        self.push_seg(&en.name, en.span, SegmentKind::Rewritten);
+        if let Some(generics) = &en.generics {
+            self.emit_generics(generics);
+        }
+        if let Some(wc) = &en.where_clause {
+            self.emit_where(wc);
+        }
+        self.push_synth(" {\n", en.span.start);
+        self.indent += 1;
+        for variant in &en.variants {
+            for attr in &variant.attrs {
+                self.emit_attr(attr);
+                self.push_synth("\n", attr.span.end);
+            }
+            self.push_indent(variant.span.start);
+            self.push_seg(&variant.name, variant.span, SegmentKind::Rewritten);
+            match &variant.payload {
+                VariantPayload::Unit => {}
+                VariantPayload::Tuple(tys) => {
+                    self.push_synth("(", variant.span.start);
+                    for (i, ty) in tys.iter().enumerate() {
+                        if i > 0 {
+                            self.push_synth(", ", variant.span.start);
+                        }
+                        self.emit_type(ty);
+                    }
+                    self.push_synth(")", variant.span.end);
+                }
+                VariantPayload::Struct(fields) => {
+                    self.push_synth(" { ", variant.span.start);
+                    for (i, field) in fields.iter().enumerate() {
+                        if i > 0 {
+                            self.push_synth(", ", field.span.start);
+                        }
+                        self.push_seg(&field.name, field.span, SegmentKind::Rewritten);
+                        self.push_synth(": ", field.span.start);
+                        self.emit_type(&field.ty);
+                    }
+                    self.push_synth(" }", variant.span.end);
+                }
+            }
+            self.push_synth(",\n", variant.span.end);
+        }
+        self.indent = self.indent.saturating_sub(1);
+        self.push_indent(en.span.end);
+        self.push_synth("}\n", en.span.end);
+    }
+
+    fn emit_trait(&mut self, tr: &TraitDecl) {
+        for attr in &tr.attrs {
+            self.emit_attr(attr);
+            self.push_synth("\n", attr.span.end);
+        }
+        self.push_indent(tr.span.start);
+        self.emit_visibility(tr.visibility, tr.span);
+        self.push_seg("trait ", tr.span, SegmentKind::Rewritten);
+        self.push_seg(&tr.name, tr.span, SegmentKind::Rewritten);
+        if let Some(generics) = &tr.generics {
+            self.emit_generics(generics);
+        }
+        if let Some(wc) = &tr.where_clause {
+            self.emit_where(wc);
+        }
+        self.push_synth(" {\n", tr.span.start);
+        self.indent += 1;
+        for item in &tr.items {
+            match item {
+                TraitItem::AssocType { name, span } => {
+                    self.push_indent(span.start);
+                    self.push_seg(&format!("type {name}"), *span, SegmentKind::Rewritten);
+                    self.push_synth(";\n", span.end);
+                }
+                TraitItem::FunctionSig(f) => self.emit_function_sig(f),
+                TraitItem::SubSig(s) => self.emit_sub_sig(s),
+                TraitItem::Function(f) => self.emit_function(f),
+                TraitItem::Sub(s) => self.emit_sub(s),
+            }
+        }
+        self.indent = self.indent.saturating_sub(1);
+        self.push_indent(tr.span.end);
+        self.push_synth("}\n", tr.span.end);
+    }
+
+    fn emit_impl(&mut self, im: &ImplDecl) {
+        for attr in &im.attrs {
+            self.emit_attr(attr);
+            self.push_synth("\n", attr.span.end);
+        }
+        self.push_indent(im.span.start);
+        self.push_seg("impl", im.span, SegmentKind::Rewritten);
+        if let Some(generics) = &im.generics {
+            self.emit_generics(generics);
+        }
+        self.push_synth(" ", im.span.start);
+        if let Some(tr) = &im.trait_type {
+            self.emit_type(tr);
+            self.push_seg(" for ", im.span, SegmentKind::Rewritten);
+        }
+        self.emit_type(&im.self_type);
+        if let Some(wc) = &im.where_clause {
+            self.emit_where(wc);
+        }
+        self.push_synth(" {\n", im.span.start);
+        self.indent += 1;
+        for item in &im.items {
+            match item {
+                ImplItem::AssocType { name, ty, span } => {
+                    self.push_indent(span.start);
+                    self.push_seg(&format!("type {name} = "), *span, SegmentKind::Rewritten);
+                    self.emit_type(ty);
+                    self.push_synth(";\n", span.end);
+                }
+                ImplItem::Function(f) => self.emit_function(f),
+                ImplItem::Sub(s) => self.emit_sub(s),
+            }
+        }
+        self.indent = self.indent.saturating_sub(1);
+        self.push_indent(im.span.end);
+        self.push_synth("}\n", im.span.end);
+    }
+
+    fn emit_stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::Dim(d) => self.emit_dim(d),
+            Stmt::Using(u) => self.emit_using(u),
+            Stmt::Return { value, span } => {
+                self.push_indent(span.start);
+                self.push_seg("return", *span, SegmentKind::Rewritten);
+                if let Some(expr) = value {
+                    self.push_synth(" ", span.start);
+                    self.emit_expr(expr);
+                }
+                self.push_synth(";\n", span.end);
+            }
+            Stmt::If(i) => self.emit_if(i),
+            Stmt::While(w) => self.emit_while(w),
+            Stmt::For(f) => self.emit_for(f),
+            Stmt::Match(m) => self.emit_match(m),
+            Stmt::Assign {
+                target,
+                op,
+                value,
+                span,
+            } => {
+                self.push_indent(span.start);
+                self.emit_expr(target);
+                let op_str = match op {
+                    AssignOp::Assign => " = ",
+                    AssignOp::AddAssign => " += ",
+                    AssignOp::SubAssign => " -= ",
+                    AssignOp::MulAssign => " *= ",
+                    AssignOp::DivAssign => " /= ",
+                    AssignOp::RemAssign => " %= ",
+                };
+                self.push_seg(op_str, *span, SegmentKind::Rewritten);
+                self.emit_expr(value);
+                self.push_synth(";\n", span.end);
+            }
+            Stmt::Expr { expr, span } => {
+                self.push_indent(span.start);
+                self.emit_expr(expr);
+                self.push_synth(";\n", span.end);
+            }
+        }
+    }
+
+    fn emit_dim(&mut self, d: &DimStmt) {
+        self.push_indent(d.span.start);
+        let kw = if d.is_mutable { "let mut " } else { "let " };
+        self.push_seg(kw, d.span, SegmentKind::Rewritten);
+        self.emit_pattern(&d.pattern);
+        if let Some(ty) = &d.ty {
+            self.push_synth(": ", d.span.start);
+            self.emit_type(ty);
+        }
+        self.push_synth(" = ", d.span.start);
+        self.emit_expr(&d.value);
+        self.push_synth(";\n", d.span.end);
+    }
+
+    fn emit_using(&mut self, u: &UsingStmt) {
+        self.push_indent(u.span.start);
+        self.push_synth("{\n", u.span.start);
+        self.indent += 1;
+        self.push_indent(u.span.start);
+        self.push_seg("let ", u.span, SegmentKind::Rewritten);
+        self.push_seg(&u.binding, u.span, SegmentKind::Rewritten);
+        let borrow_op = if u.is_mutable { " = &mut " } else { " = &" };
+        self.push_seg(borrow_op, u.span, SegmentKind::Rewritten);
+        self.emit_expr(&u.target);
+        self.push_synth(";\n", u.span.start);
+        for stmt in &u.body {
+            self.emit_stmt(stmt);
+        }
+        self.indent = self.indent.saturating_sub(1);
+        self.push_indent(u.span.end);
+        self.push_synth("}\n", u.span.end);
+    }
+
+    fn emit_if(&mut self, i: &IfStmt) {
+        self.push_indent(i.span.start);
+        self.push_seg("if ", i.span, SegmentKind::Rewritten);
+        self.emit_expr(&i.condition);
+        self.push_synth(" {\n", i.span.start);
+        self.indent += 1;
+        for stmt in &i.then_body {
+            self.emit_stmt(stmt);
+        }
+        self.indent = self.indent.saturating_sub(1);
+        for (cond, body) in &i.else_if_branches {
+            self.push_indent(i.span.start);
+            self.push_seg("} else if ", i.span, SegmentKind::Rewritten);
+            self.emit_expr(cond);
+            self.push_synth(" {\n", i.span.start);
+            self.indent += 1;
+            for stmt in body {
+                self.emit_stmt(stmt);
+            }
+            self.indent = self.indent.saturating_sub(1);
+        }
+        if let Some(else_body) = &i.else_body {
+            self.push_indent(i.span.start);
+            self.push_seg("} else {\n", i.span, SegmentKind::Rewritten);
+            self.indent += 1;
+            for stmt in else_body {
+                self.emit_stmt(stmt);
+            }
+            self.indent = self.indent.saturating_sub(1);
+        }
+        self.push_indent(i.span.end);
+        self.push_synth("}\n", i.span.end);
+    }
+
+    fn emit_while(&mut self, w: &WhileStmt) {
+        match w {
+            WhileStmt::Condition {
+                condition,
+                body,
+                span,
+            } => {
+                self.push_indent(span.start);
+                self.push_seg("while ", *span, SegmentKind::Rewritten);
+                self.emit_expr(condition);
+                self.push_synth(" {\n", span.start);
+                self.indent += 1;
+                for stmt in body {
+                    self.emit_stmt(stmt);
+                }
+                self.indent = self.indent.saturating_sub(1);
+                self.push_indent(span.end);
+                self.push_synth("}\n", span.end);
+            }
+            WhileStmt::WhileLet {
+                pattern,
+                expr,
+                body,
+                span,
+            } => {
+                self.push_indent(span.start);
+                self.push_seg("while let ", *span, SegmentKind::Rewritten);
+                self.emit_pattern(pattern);
+                self.push_synth(" = ", span.start);
+                self.emit_expr(expr);
+                self.push_synth(" {\n", span.start);
+                self.indent += 1;
+                for stmt in body {
+                    self.emit_stmt(stmt);
+                }
+                self.indent = self.indent.saturating_sub(1);
+                self.push_indent(span.end);
+                self.push_synth("}\n", span.end);
+            }
+        }
+    }
+
+    fn emit_for(&mut self, f: &ForStmt) {
+        self.push_indent(f.span.start);
+        self.push_seg("for ", f.span, SegmentKind::Rewritten);
+        self.emit_pattern(&f.pattern);
+        self.push_seg(" in ", f.span, SegmentKind::Rewritten);
+        self.emit_expr(&f.iter);
+        self.push_synth(" {\n", f.span.start);
+        self.indent += 1;
+        for stmt in &f.body {
+            self.emit_stmt(stmt);
+        }
+        self.indent = self.indent.saturating_sub(1);
+        self.push_indent(f.span.end);
+        self.push_synth("}\n", f.span.end);
+    }
+
+    fn emit_match(&mut self, m: &MatchStmt) {
+        self.push_indent(m.span.start);
+        self.push_seg("match ", m.span, SegmentKind::Rewritten);
+        self.emit_expr(&m.scrutinee);
+        self.push_synth(" {\n", m.span.start);
+        self.indent += 1;
+        for arm in &m.arms {
+            self.emit_case_arm(arm);
+        }
+        self.indent = self.indent.saturating_sub(1);
+        self.push_indent(m.span.end);
+        self.push_synth("}\n", m.span.end);
+    }
+
+    fn emit_case_arm(&mut self, arm: &CaseArm) {
+        self.push_indent(arm.span.start);
+        self.emit_pattern(&arm.pattern);
+        if let Some(guard) = &arm.guard {
+            self.push_seg(" if ", arm.span, SegmentKind::Rewritten);
+            self.emit_expr(guard);
+        }
+        self.push_synth(" => {\n", arm.span.start);
+        self.indent += 1;
+        for stmt in &arm.body {
+            self.emit_stmt(stmt);
+        }
+        self.indent = self.indent.saturating_sub(1);
+        self.push_indent(arm.span.end);
+        self.push_synth("}\n", arm.span.end);
+    }
+
+    fn emit_type(&mut self, ty: &TypeExpr) {
+        match ty {
+            TypeExpr::Unit { span } => {
+                self.push_seg("()", *span, SegmentKind::Copied);
+            }
+            TypeExpr::Path {
+                segments,
+                args,
+                span,
+            } => {
+                self.push_seg(&segments.join("::"), *span, SegmentKind::Rewritten);
+                if !args.is_empty() {
+                    self.push_synth("<", span.start);
+                    for (i, arg) in args.iter().enumerate() {
+                        if i > 0 {
+                            self.push_synth(", ", span.start);
+                        }
+                        self.emit_type(arg);
+                    }
+                    self.push_synth(">", span.end);
+                }
+            }
+            TypeExpr::Lifetime { name, span } => {
+                self.push_seg(&format!("'{name}"), *span, SegmentKind::Rewritten);
+            }
+            TypeExpr::Borrow {
+                lifetime,
+                is_mutable,
+                inner,
+                span,
+            } => {
+                let mut prefix = String::from("&");
+                if let Some(lt) = lifetime {
+                    prefix.push('\'');
+                    prefix.push_str(lt);
+                    prefix.push(' ');
+                }
+                if *is_mutable {
+                    prefix.push_str("mut ");
+                }
+                self.push_seg(&prefix, *span, SegmentKind::Rewritten);
+                self.emit_type(inner);
+            }
+            TypeExpr::Tuple { elems, span } => {
+                self.push_synth("(", span.start);
+                for (i, elem) in elems.iter().enumerate() {
+                    if i > 0 {
+                        self.push_synth(", ", span.start);
+                    }
+                    self.emit_type(elem);
+                }
+                if elems.len() == 1 {
+                    self.push_synth(",", span.end);
+                }
+                self.push_synth(")", span.end);
+            }
+            TypeExpr::Slice { elem, span } => {
+                self.push_synth("[", span.start);
+                self.emit_type(elem);
+                self.push_synth("]", span.end);
+            }
+        }
+    }
+
+    fn emit_pattern(&mut self, pat: &Pattern) {
+        match pat {
+            Pattern::Wildcard { span } => self.push_seg("_", *span, SegmentKind::Copied),
+            Pattern::Ident {
+                is_mutable,
+                name,
+                span,
+            } => {
+                if *is_mutable {
+                    self.push_seg("mut ", *span, SegmentKind::Rewritten);
+                    self.push_seg(name, *span, SegmentKind::Rewritten);
+                } else {
+                    self.push_seg(name, *span, SegmentKind::Copied);
+                }
+            }
+            Pattern::Literal { raw, span } => self.push_seg(raw, *span, SegmentKind::Copied),
+            Pattern::Tuple { elems, span } => {
+                self.push_synth("(", span.start);
+                for (i, elem) in elems.iter().enumerate() {
+                    if i > 0 {
+                        self.push_synth(", ", span.start);
+                    }
+                    self.emit_pattern(elem);
+                }
+                if elems.len() == 1 {
+                    self.push_synth(",", span.end);
+                }
+                self.push_synth(")", span.end);
+            }
+            Pattern::TupleVariant { path, elems, span } => {
+                self.push_seg(&path.join("::"), *span, SegmentKind::Rewritten);
+                self.push_synth("(", span.start);
+                for (i, elem) in elems.iter().enumerate() {
+                    if i > 0 {
+                        self.push_synth(", ", span.start);
+                    }
+                    self.emit_pattern(elem);
+                }
+                self.push_synth(")", span.end);
+            }
+        }
+    }
+
+    fn emit_expr_with_parens(&mut self, expr: &Expr, needs_parens: bool) {
+        let span = expr_span(expr);
+        if needs_parens {
+            self.push_synth("(", span.start);
+            self.emit_expr(expr);
+            self.push_synth(")", span.end);
+        } else {
+            self.emit_expr(expr);
+        }
+    }
+
+    fn emit_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Ident { name, span } => self.push_seg(name, *span, SegmentKind::Copied),
+            Expr::Literal { raw, span } => self.push_seg(raw, *span, SegmentKind::Copied),
+            Expr::Paren { inner, span } => {
+                self.push_synth("(", span.start);
+                self.emit_expr(inner);
+                self.push_synth(")", span.end);
+            }
+            Expr::Borrow {
+                is_mutable,
+                inner,
+                span,
+            } => {
+                let op = if *is_mutable { "&mut " } else { "&" };
+                self.push_seg(op, *span, SegmentKind::Rewritten);
+                let wrap = needs_unary_operand_parens(inner);
+                self.emit_expr_with_parens(inner, wrap);
+            }
+            Expr::Move { inner, span } => match inner.as_ref() {
+                Expr::Closure(closure) => {
+                    self.emit_closure_with_move(closure, true, *span);
+                }
+                _ => {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            DiagnosticOrigin::Lower,
+                            "Move expression is only valid when wrapping a closure",
+                            *span,
+                        )
+                        .with_code("VR2002"),
+                    );
+                }
+            },
+            Expr::Spawn { inner, span } => {
+                self.push_seg("std::thread::spawn(", *span, SegmentKind::Rewritten);
+                self.emit_expr(inner);
+                self.push_synth(")", span.end);
+            }
+            Expr::Channel { capacity, span } => match capacity {
+                None => {
+                    self.push_seg("std::sync::mpsc::channel()", *span, SegmentKind::Rewritten);
+                }
+                Some(cap) => {
+                    self.push_seg(
+                        "std::sync::mpsc::sync_channel(",
+                        *span,
+                        SegmentKind::Rewritten,
+                    );
+                    self.emit_expr(cap);
+                    self.push_synth(")", span.end);
+                }
+            },
+            Expr::Await { inner, span } => {
+                let wrap = needs_postfix_receiver_parens(inner);
+                self.emit_expr_with_parens(inner, wrap);
+                self.push_seg(".await", *span, SegmentKind::Rewritten);
+            }
+            Expr::Try { inner, span } => {
+                let wrap = needs_postfix_receiver_parens(inner);
+                self.emit_expr_with_parens(inner, wrap);
+                self.push_seg("?", *span, SegmentKind::Rewritten);
+            }
+            Expr::Field {
+                base,
+                field,
+                field_span,
+                span,
+            } => {
+                let wrap = needs_postfix_receiver_parens(base);
+                self.emit_expr_with_parens(base, wrap);
+                self.push_synth(".", span.start);
+                self.push_seg(field, *field_span, SegmentKind::Copied);
+            }
+            Expr::Call { callee, args, span } => {
+                let wrap = needs_postfix_receiver_parens(callee);
+                self.emit_expr_with_parens(callee, wrap);
+                self.push_synth("(", span.start);
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        self.push_synth(", ", span.start);
+                    }
+                    self.emit_expr(arg);
+                }
+                self.push_synth(")", span.end);
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                method_span,
+                args,
+                span,
+            } => {
+                let wrap = needs_postfix_receiver_parens(receiver);
+                self.emit_expr_with_parens(receiver, wrap);
+                self.push_synth(".", span.start);
+                self.push_seg(method, *method_span, SegmentKind::Copied);
+                self.push_synth("(", span.start);
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        self.push_synth(", ", span.start);
+                    }
+                    self.emit_expr(arg);
+                }
+                self.push_synth(")", span.end);
+            }
+            Expr::Binary {
+                left,
+                op,
+                right,
+                span,
+            } => {
+                let parent_prec = binary_precedence(*op);
+                let wrap_left = needs_binary_child_parens(left, parent_prec, false);
+                let wrap_right = needs_binary_child_parens(right, parent_prec, true);
+                self.emit_expr_with_parens(left, wrap_left);
+                let op_str = match op {
+                    BinaryOp::Add => " + ",
+                    BinaryOp::Sub => " - ",
+                    BinaryOp::Mul => " * ",
+                    BinaryOp::Div => " / ",
+                    BinaryOp::Rem => " % ",
+                    BinaryOp::Eq => " == ",
+                    BinaryOp::NotEq => " != ",
+                    BinaryOp::Lt => " < ",
+                    BinaryOp::Le => " <= ",
+                    BinaryOp::Gt => " > ",
+                    BinaryOp::Ge => " >= ",
+                    BinaryOp::And => " && ",
+                    BinaryOp::Or => " || ",
+                };
+                self.push_seg(op_str, *span, SegmentKind::Rewritten);
+                self.emit_expr_with_parens(right, wrap_right);
+            }
+            Expr::Unary { op, inner, span } => {
+                let op_str = match op {
+                    UnaryOp::Neg => "-",
+                    UnaryOp::Not => "!",
+                    UnaryOp::Deref => "*",
+                };
+                self.push_seg(op_str, *span, SegmentKind::Rewritten);
+                let wrap = needs_unary_operand_parens(inner);
+                self.emit_expr_with_parens(inner, wrap);
+            }
+            Expr::Tuple { elems, span } => {
+                self.push_synth("(", span.start);
+                for (i, elem) in elems.iter().enumerate() {
+                    if i > 0 {
+                        self.push_synth(", ", span.start);
+                    }
+                    self.emit_expr(elem);
+                }
+                if elems.len() == 1 {
+                    self.push_synth(",", span.end);
+                }
+                self.push_synth(")", span.end);
+            }
+            Expr::Closure(closure) => {
+                self.emit_closure_with_move(closure, closure.is_move, closure.span);
+            }
+            Expr::OpaqueMacro(mac) => self.emit_macro(mac),
+        }
+    }
+
+    fn emit_closure_with_move(&mut self, closure: &ClosureExpr, is_move: bool, span: Span) {
+        if is_move {
+            self.push_seg("move ", span, SegmentKind::Rewritten);
+        }
+        self.push_synth("|", closure.span.start);
+        for (i, param) in closure.params.iter().enumerate() {
+            if i > 0 {
+                self.push_synth(", ", param.span.start);
+            }
+            self.push_seg(&param.name, param.span, SegmentKind::Rewritten);
+            if let Some(ty) = &param.ty {
+                self.push_synth(": ", param.span.start);
+                self.emit_type(ty);
+            }
+        }
+        self.push_synth("| ", closure.span.start);
+        match &closure.kind {
+            ClosureKind::ExprFunction(body) => {
+                self.emit_expr(body);
+            }
+            ClosureKind::BlockFunction { return_type, body } => {
+                self.push_synth("-> ", closure.span.start);
+                self.emit_type(return_type);
+                self.push_synth(" {\n", closure.span.start);
+                self.indent += 1;
+                for stmt in body {
+                    self.emit_stmt(stmt);
+                }
+                self.indent = self.indent.saturating_sub(1);
+                self.push_indent(closure.span.end);
+                self.push_synth("}", closure.span.end);
+            }
+            ClosureKind::Sub(body) => {
+                self.push_synth("{\n", closure.span.start);
+                self.indent += 1;
+                for stmt in body {
+                    self.emit_stmt(stmt);
+                }
+                self.indent = self.indent.saturating_sub(1);
+                self.push_indent(closure.span.end);
+                self.push_synth("}", closure.span.end);
+            }
+        }
+    }
+}
+
+pub(crate) const fn binary_precedence(op: BinaryOp) -> u8 {
+    match op {
+        BinaryOp::Or => 1,
+        BinaryOp::And => 2,
+        BinaryOp::Eq
+        | BinaryOp::NotEq
+        | BinaryOp::Lt
+        | BinaryOp::Le
+        | BinaryOp::Gt
+        | BinaryOp::Ge => 3,
+        BinaryOp::Add | BinaryOp::Sub => 4,
+        BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => 5,
+    }
+}
+
+pub(crate) fn needs_binary_child_parens(child: &Expr, parent_prec: u8, is_right: bool) -> bool {
+    match child {
+        Expr::Binary { op, .. } => {
+            let child_prec = binary_precedence(*op);
+            child_prec < parent_prec || (is_right && child_prec == parent_prec)
+        }
+        Expr::Closure(_) => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn needs_unary_operand_parens(inner: &Expr) -> bool {
+    matches!(inner, Expr::Binary { .. } | Expr::Closure(_))
+}
+
+pub(crate) fn needs_postfix_receiver_parens(receiver: &Expr) -> bool {
+    matches!(
+        receiver,
+        Expr::Unary { .. }
+            | Expr::Binary { .. }
+            | Expr::Borrow { .. }
+            | Expr::Move { .. }
+            | Expr::Closure(_)
+    )
+}
+
+fn expr_span(expr: &Expr) -> Span {
+    match expr {
+        Expr::Ident { span, .. }
+        | Expr::Literal { span, .. }
+        | Expr::Paren { span, .. }
+        | Expr::Borrow { span, .. }
+        | Expr::Move { span, .. }
+        | Expr::Spawn { span, .. }
+        | Expr::Channel { span, .. }
+        | Expr::Await { span, .. }
+        | Expr::Try { span, .. }
+        | Expr::Field { span, .. }
+        | Expr::Call { span, .. }
+        | Expr::MethodCall { span, .. }
+        | Expr::Binary { span, .. }
+        | Expr::Unary { span, .. }
+        | Expr::Tuple { span, .. } => *span,
+        Expr::Closure(c) => c.span,
+        Expr::OpaqueMacro(m) => m.span,
+    }
+}
+
+fn item_span(item: &Item) -> Span {
+    match item {
+        Item::Use(u) => u.span,
+        Item::Function(f) => f.span,
+        Item::Sub(s) => s.span,
+        Item::Struct(st) => st.span,
+        Item::Enum(en) => en.span,
+        Item::Trait(tr) => tr.span,
+        Item::Impl(im) => im.span,
+        Item::OpaqueMacro(m) => m.span,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vr_syntax::ClosureParam;
+
+    fn sample_using_module() -> (String, AstModule) {
+        let vr = String::from(
+            "Sub append_entry(entry: String)\n    Dim Mutable buffer = Vec::new()\n    Using Borrow Mutable out = buffer\n        out.push(entry)\n    End Using\nEnd Sub\n",
+        );
+        let span = Span::new(0, vr.len());
+        let module = AstModule {
+            inner_attrs: vec![],
+            items: vec![Item::Sub(SubDecl {
+                attrs: vec![],
+                visibility: Visibility::Private,
+                is_async: false,
+                name: String::from("append_entry"),
+                name_span: Span::new(4, 16),
+                generics: None,
+                params: vec![Param::Typed {
+                    name: String::from("entry"),
+                    name_span: Span::new(17, 22),
+                    ty: TypeExpr::Path {
+                        segments: vec![String::from("String")],
+                        args: vec![],
+                        span,
+                    },
+                    span,
+                }],
+                where_clause: None,
+                body: vec![
+                    Stmt::Dim(DimStmt {
+                        is_mutable: true,
+                        pattern: Pattern::Ident {
+                            is_mutable: false,
+                            name: String::from("buffer"),
+                            span,
+                        },
+                        ty: None,
+                        value: Expr::Call {
+                            callee: Box::new(Expr::Ident {
+                                name: String::from("Vec::new"),
+                                span,
+                            }),
+                            args: vec![],
+                            span,
+                        },
+                        span,
+                    }),
+                    Stmt::Using(UsingStmt {
+                        is_mutable: true,
+                        binding: String::from("out"),
+                        target: Expr::Ident {
+                            name: String::from("buffer"),
+                            span,
+                        },
+                        body: vec![Stmt::Expr {
+                            expr: Expr::MethodCall {
+                                receiver: Box::new(Expr::Ident {
+                                    name: String::from("out"),
+                                    span,
+                                }),
+                                method: String::from("push"),
+                                method_span: Span::new(112, 116),
+                                args: vec![Expr::Ident {
+                                    name: String::from("entry"),
+                                    span,
+                                }],
+                                span,
+                            },
+                            span,
+                        }],
+                        span,
+                    }),
+                ],
+                span,
+            })],
+            span,
+        };
+        (vr, module)
+    }
+
+    #[test]
+    fn lowers_using_borrow_mutable_to_lexical_block_deterministically() -> Result<(), LowerError> {
+        let (vr, module) = sample_using_module();
+        let lowerer = Lowerer::new();
+        let out1 = lowerer.lower_module(&vr, &module)?;
+        let out2 = lowerer.lower_module(&vr, &module)?;
+        assert_eq!(out1, out2);
+
+        assert!(out1.rs_source.contains("let mut buffer = Vec::new();"));
+        assert!(
+            out1.rs_source
+                .contains("{\n        let out = &mut buffer;\n")
+        );
+        assert!(out1.rs_source.contains("out.push(entry);\n"));
+        assert_eq!(out1.span_map.header().rs_len, out1.rs_source.len());
+        assert_eq!(out1.span_map.header().source_len, vr.len());
+        Ok(())
+    }
+
+    #[test]
+    fn lowers_bodyless_trait_method_signature_with_semicolon() -> Result<(), LowerError> {
+        let vr = String::from(
+            "Public Trait Container\n    Type Item\n    Function pop(Borrow Mutable self) Returns Option Of Self.Item\nEnd Trait\n",
+        );
+        let s = Span::new(0, vr.len());
+        let module = AstModule {
+            inner_attrs: vec![],
+            items: vec![Item::Trait(TraitDecl {
+                attrs: vec![],
+                visibility: Visibility::Public,
+                name: String::from("Container"),
+                generics: None,
+                where_clause: None,
+                items: vec![
+                    TraitItem::AssocType {
+                        name: String::from("Item"),
+                        span: s,
+                    },
+                    TraitItem::FunctionSig(FunctionSig {
+                        attrs: vec![],
+                        is_async: false,
+                        name: String::from("pop"),
+                        name_span: s,
+                        generics: None,
+                        params: vec![Param::SelfParam {
+                            kind: SelfKind::BorrowMut,
+                            span: s,
+                        }],
+                        return_type: TypeExpr::Path {
+                            segments: vec![String::from("Option")],
+                            args: vec![TypeExpr::Path {
+                                segments: vec![String::from("Self"), String::from("Item")],
+                                args: vec![],
+                                span: s,
+                            }],
+                            span: s,
+                        },
+                        where_clause: None,
+                        span: s,
+                    }),
+                ],
+                span: s,
+            })],
+            span: s,
+        };
+
+        let out = Lowerer::new().lower_module(&vr, &module)?;
+        assert!(out.rs_source.contains("pub trait Container {"));
+        assert!(out.rs_source.contains("type Item;"));
+        assert!(
+            out.rs_source
+                .contains("fn pop(&mut self) -> Option<Self::Item>;")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lowers_precedence_parens_deref_and_one_tuples() -> Result<(), LowerError> {
+        let vr = String::from("Sub demo()\nEnd Sub\n");
+        let s = Span::new(0, vr.len());
+
+        // (a + b) * c
+        let add_then_mul = Expr::Binary {
+            left: Box::new(Expr::Binary {
+                left: Box::new(Expr::Ident {
+                    name: String::from("a"),
+                    span: s,
+                }),
+                op: BinaryOp::Add,
+                right: Box::new(Expr::Ident {
+                    name: String::from("b"),
+                    span: s,
+                }),
+                span: s,
+            }),
+            op: BinaryOp::Mul,
+            right: Box::new(Expr::Ident {
+                name: String::from("c"),
+                span: s,
+            }),
+            span: s,
+        };
+
+        // !(a == b)
+        let not_eq = Expr::Unary {
+            op: UnaryOp::Not,
+            inner: Box::new(Expr::Binary {
+                left: Box::new(Expr::Ident {
+                    name: String::from("a"),
+                    span: s,
+                }),
+                op: BinaryOp::Eq,
+                right: Box::new(Expr::Ident {
+                    name: String::from("b"),
+                    span: s,
+                }),
+                span: s,
+            }),
+            span: s,
+        };
+
+        // (-x).abs()
+        let neg_abs = Expr::MethodCall {
+            receiver: Box::new(Expr::Unary {
+                op: UnaryOp::Neg,
+                inner: Box::new(Expr::Ident {
+                    name: String::from("x"),
+                    span: s,
+                }),
+                span: s,
+            }),
+            method: String::from("abs"),
+            method_span: s,
+            args: vec![],
+            span: s,
+        };
+
+        // *x > 0
+        let deref_gt = Expr::Binary {
+            left: Box::new(Expr::Unary {
+                op: UnaryOp::Deref,
+                inner: Box::new(Expr::Ident {
+                    name: String::from("x"),
+                    span: s,
+                }),
+                span: s,
+            }),
+            op: BinaryOp::Gt,
+            right: Box::new(Expr::Literal {
+                raw: String::from("0"),
+                span: s,
+            }),
+            span: s,
+        };
+
+        // 1-tuple Dim (v,): (i32,) = (1,)
+        let one_tuple = Stmt::Dim(DimStmt {
+            is_mutable: false,
+            pattern: Pattern::Tuple {
+                elems: vec![Pattern::Ident {
+                    is_mutable: false,
+                    name: String::from("v"),
+                    span: s,
+                }],
+                span: s,
+            },
+            ty: Some(TypeExpr::Tuple {
+                elems: vec![TypeExpr::Path {
+                    segments: vec![String::from("i32")],
+                    args: vec![],
+                    span: s,
+                }],
+                span: s,
+            }),
+            value: Expr::Tuple {
+                elems: vec![Expr::Literal {
+                    raw: String::from("1"),
+                    span: s,
+                }],
+                span: s,
+            },
+            span: s,
+        });
+
+        let module = AstModule {
+            inner_attrs: vec![],
+            items: vec![Item::Sub(SubDecl {
+                attrs: vec![],
+                visibility: Visibility::Private,
+                is_async: false,
+                name: String::from("demo"),
+                name_span: s,
+                generics: None,
+                params: vec![],
+                where_clause: None,
+                body: vec![
+                    Stmt::Expr {
+                        expr: add_then_mul,
+                        span: s,
+                    },
+                    Stmt::Expr {
+                        expr: not_eq,
+                        span: s,
+                    },
+                    Stmt::Expr {
+                        expr: neg_abs,
+                        span: s,
+                    },
+                    Stmt::Expr {
+                        expr: deref_gt,
+                        span: s,
+                    },
+                    one_tuple,
+                ],
+                span: s,
+            })],
+            span: s,
+        };
+
+        let out = Lowerer::new().lower_module(&vr, &module)?;
+        assert!(out.rs_source.contains("(a + b) * c;"));
+        assert!(out.rs_source.contains("!(a == b);"));
+        assert!(out.rs_source.contains("(-x).abs();"));
+        assert!(out.rs_source.contains("*x > 0;"));
+        assert!(out.rs_source.contains("let (v,): (i32,) = (1,);"));
+        Ok(())
+    }
+
+    #[test]
+    fn move_expr_validates_closure_and_avoids_duplicate_move() -> Result<(), LowerError> {
+        let vr = String::from("Sub test()\nEnd Sub\n");
+        let s = Span::new(0, vr.len());
+
+        // Move wrapping an already-move closure must not emit `move move`.
+        let valid_mod = AstModule {
+            inner_attrs: vec![],
+            items: vec![Item::Sub(SubDecl {
+                attrs: vec![],
+                visibility: Visibility::Private,
+                is_async: false,
+                name: String::from("ok_move"),
+                name_span: s,
+                generics: None,
+                params: vec![],
+                where_clause: None,
+                body: vec![Stmt::Expr {
+                    expr: Expr::Move {
+                        inner: Box::new(Expr::Closure(ClosureExpr {
+                            is_move: true,
+                            params: vec![ClosureParam {
+                                name: String::from("x"),
+                                ty: None,
+                                span: s,
+                            }],
+                            kind: ClosureKind::ExprFunction(Box::new(Expr::Ident {
+                                name: String::from("x"),
+                                span: s,
+                            })),
+                            span: s,
+                        })),
+                        span: s,
+                    },
+                    span: s,
+                }],
+                span: s,
+            })],
+            span: s,
+        };
+
+        let out = Lowerer::new().lower_module(&vr, &valid_mod)?;
+        assert!(out.rs_source.contains("move |x| x;"));
+        assert!(!out.rs_source.contains("move move"));
+
+        // Move wrapping a non-closure expression returns VR2002 LowerError.
+        let invalid_mod = AstModule {
+            inner_attrs: vec![],
+            items: vec![Item::Sub(SubDecl {
+                attrs: vec![],
+                visibility: Visibility::Private,
+                is_async: false,
+                name: String::from("bad_move"),
+                name_span: s,
+                generics: None,
+                params: vec![],
+                where_clause: None,
+                body: vec![Stmt::Expr {
+                    expr: Expr::Move {
+                        inner: Box::new(Expr::Ident {
+                            name: String::from("x"),
+                            span: s,
+                        }),
+                        span: s,
+                    },
+                    span: s,
+                }],
+                span: s,
+            })],
+            span: s,
+        };
+
+        let err = Lowerer::new().lower_module(&vr, &invalid_mod);
+        assert!(matches!(
+            err,
+            Err(LowerError { ref diagnostics })
+                if diagnostics.len() == 1 && diagnostics[0].code.as_deref() == Some("VR2002")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn lowers_closures_and_concurrency_primitives() -> Result<(), LowerError> {
+        let vr = String::from("Sub run()\nEnd Sub\n");
+        let s = Span::new(0, vr.len());
+        let module = AstModule {
+            inner_attrs: vec![],
+            items: vec![Item::Sub(SubDecl {
+                attrs: vec![],
+                visibility: Visibility::Private,
+                is_async: false,
+                name: String::from("run"),
+                name_span: s,
+                generics: None,
+                params: vec![],
+                where_clause: None,
+                body: vec![
+                    Stmt::Dim(DimStmt {
+                        is_mutable: false,
+                        pattern: Pattern::Tuple {
+                            elems: vec![
+                                Pattern::Ident {
+                                    is_mutable: false,
+                                    name: String::from("tx"),
+                                    span: s,
+                                },
+                                Pattern::Ident {
+                                    is_mutable: false,
+                                    name: String::from("rx"),
+                                    span: s,
+                                },
+                            ],
+                            span: s,
+                        },
+                        ty: None,
+                        value: Expr::Channel {
+                            capacity: None,
+                            span: s,
+                        },
+                        span: s,
+                    }),
+                    Stmt::Expr {
+                        expr: Expr::Spawn {
+                            inner: Box::new(Expr::Closure(ClosureExpr {
+                                is_move: true,
+                                params: vec![],
+                                kind: ClosureKind::Sub(vec![Stmt::Expr {
+                                    expr: Expr::Closure(ClosureExpr {
+                                        is_move: false,
+                                        params: vec![ClosureParam {
+                                            name: String::from("x"),
+                                            ty: None,
+                                            span: s,
+                                        }],
+                                        kind: ClosureKind::ExprFunction(Box::new(Expr::Ident {
+                                            name: String::from("x"),
+                                            span: s,
+                                        })),
+                                        span: s,
+                                    }),
+                                    span: s,
+                                }]),
+                                span: s,
+                            })),
+                            span: s,
+                        },
+                        span: s,
+                    },
+                ],
+                span: s,
+            })],
+            span: s,
+        };
+
+        let out = Lowerer::new().lower_module(&vr, &module)?;
+        assert!(
+            out.rs_source
+                .contains("let (tx, rx) = std::sync::mpsc::channel();")
+        );
+        assert!(out.rs_source.contains("std::thread::spawn(move || {"));
+        assert!(out.rs_source.contains("|x| x;"));
+        Ok(())
+    }
+
+    #[test]
+    fn projects_exact_field_span_as_single_copied_segment() -> Result<(), LowerError> {
+        let vr = "Sub show()\n    acc.balance\nEnd Sub\n";
+        let field_start = vr.find("balance").unwrap_or(0);
+        let field_span = Span::new(field_start, field_start + "balance".len());
+        let acc_start = vr.find("acc").unwrap_or(0);
+        let acc_span = Span::new(acc_start, acc_start + 3);
+        let expr_span = Span::new(acc_start, field_span.end);
+        let full_span = Span::new(0, vr.len());
+
+        let module = AstModule {
+            inner_attrs: vec![],
+            items: vec![Item::Sub(SubDecl {
+                attrs: vec![],
+                visibility: Visibility::Private,
+                is_async: false,
+                name: String::from("show"),
+                name_span: Span::new(4, 8),
+                generics: None,
+                params: vec![],
+                where_clause: None,
+                body: vec![Stmt::Expr {
+                    expr: Expr::Field {
+                        base: Box::new(Expr::Ident {
+                            name: String::from("acc"),
+                            span: acc_span,
+                        }),
+                        field: String::from("balance"),
+                        field_span,
+                        span: expr_span,
+                    },
+                    span: expr_span,
+                }],
+                span: full_span,
+            })],
+            span: full_span,
+        };
+
+        let out = Lowerer::new().lower_module(vr, &module)?;
+        let rs_field_start = out.rs_source.find("balance").unwrap_or(0);
+        let rs_field_span = Span::new(rs_field_start, rs_field_start + "balance".len());
+        let mapped = out.span_map.rs_to_vr(rs_field_span);
+
+        assert_eq!(mapped.vr_span, field_span);
+        assert!(mapped.single_copied_segment);
+        assert_eq!(mapped.kind, SegmentKind::Copied);
+        assert_eq!(
+            vr.get(mapped.vr_span.start..mapped.vr_span.end),
+            Some("balance")
+        );
+        Ok(())
+    }
+}

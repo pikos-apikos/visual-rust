@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust fmt, clippy, and test
+    runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'self-hosted' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+  allium:
+    name: Allium specification check and analyse
+    runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'self-hosted' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Ensure Allium CLI is available
+        run: |
+          set -euo pipefail
+          if ! command -v allium >/dev/null 2>&1; then
+            tmp="$(mktemp -d)"
+            trap 'rm -rf "$tmp"' EXIT
+            ARCHIVE="allium-x86_64-unknown-linux-gnu.tar.gz"
+            URL="https://github.com/juxt/allium-tools/releases/download/v3.6.1/${ARCHIVE}"
+            EXPECTED_SHA="e00c99ae234b10207719257a70e7c2dcad73060864468cd293fb7ad40524e970"
+            curl -fsSL "$URL" -o "${tmp}/${ARCHIVE}"
+            echo "${EXPECTED_SHA}  ${tmp}/${ARCHIVE}" | sha256sum -c -
+            tar -xzf "${tmp}/${ARCHIVE}" -C "$tmp"
+            mkdir -p "$HOME/.local/bin"
+            install -m 0755 "${tmp}/allium" "$HOME/.local/bin/allium"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Check Allium specs
+        run: allium check specs
+
+      - name: Analyse Allium specs
+        run: allium analyse specs
