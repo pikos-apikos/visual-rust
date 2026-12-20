@@ -426,11 +426,24 @@ impl RsParser {
             }
         };
         let end = self.expect_tok(&close_tok, close_lbl)?;
+        let full_span = start.merge(end);
+        if let Some(last) = path.last()
+            && matches!(last.as_str(), "asm" | "global_asm" | "naked_asm")
+        {
+            self.unsupported(
+                format!(
+                    "inline assembly macro `{}` is not supported",
+                    path.join("::")
+                ),
+                full_span,
+            );
+            return None;
+        }
         Some(OpaqueMacro {
             path,
             delim,
             raw_tokens,
-            span: start.merge(end),
+            span: full_span,
         })
     }
 

@@ -1,0 +1,20 @@
+[package]
+name = "vr-conformance"
+description = "Adversarial differential conformance suite and fail-closed regression gate for Visual Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "vr-conformance"
+path = "src/main.rs"
+
+[dependencies]
+vr-lower = { path = "../vr-lower" }
+vr-spans = { path = "../vr-spans" }
+vr-syntax = { path = "../vr-syntax" }
+
+[lints]
+workspace = true

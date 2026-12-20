@@ -259,4 +259,24 @@ End Function
         let garbage = "))) {{{ ::: === fn ::: <<< >>> ;;;";
         assert!(Unlowerer::new().unlower(garbage).is_err());
     }
+
+    #[test]
+    fn rejects_inline_assembly_macros_at_full_invocation_span() {
+        let rs = "fn f() {\n    std::arch::asm!(\"nop\");\n}\n";
+        let res = Unlowerer::new().unlower(rs);
+        assert!(res.is_err());
+        if let Err(UnlowerError { diagnostics }) = res {
+            assert_eq!(diagnostics[0].code.as_deref(), Some("VR3001"));
+            assert!(diagnostics[0].message.contains("inline assembly"));
+            let sp = diagnostics[0].spans[0].span;
+            assert_eq!(rs.get(sp.start..sp.end), Some("std::arch::asm!(\"nop\")"));
+        }
+
+        let top = "core::arch::global_asm!(\".nop\");\n";
+        assert!(matches!(
+            Unlowerer::new().unlower_to_ast(top),
+            Err(UnlowerError { ref diagnostics })
+                if diagnostics[0].code.as_deref() == Some("VR3001")
+        ));
+    }
 }

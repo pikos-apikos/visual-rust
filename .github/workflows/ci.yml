@@ -27,6 +27,9 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
 
+      - name: Run adversarial differential conformance gate
+        run: cargo run -p vr-conformance -- run --markdown target/vr-conformance-report.md
+
   allium:
     name: Allium specification check and analyse
     runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'self-hosted' }}

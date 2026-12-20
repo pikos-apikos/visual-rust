@@ -126,9 +126,10 @@ End Sub
 |-------|---------|
 | `crates/vr-spans` | Byte-offset `Span`, UTF-8 `LineIndex`, `SourceFile`, `Diagnostic`, deterministic `SpanMap`, and `rustc --message-format=json` span translation. |
 | `crates/vr-syntax` | Case-sensitive PascalCase `Keyword` table, deterministic `Lexer`, and Milestone 0 AST definitions. |
-| `crates/vr-lower` | Deterministic `.vr -> .rs` `Lowerer`, M0 `.rs -> .vr` `Unlowerer` with structured `UnsupportedRust` diagnostics, and canonical `Formatter`. |
+| `crates/vr-lower` | Deterministic `.vr -> .rs` `Lowerer`, bidirectional `.rs -> .vr` `Unlowerer` with fail-closed `UnsupportedRust` (`VR3001`) diagnostics (including `unsafe`, raw pointers, inline assembly `asm!`/`global_asm!`/`naked_asm!`, `extern`, `mod`, const generics, `dyn`, `impl Trait`, HRTBs, `break`/`continue`), and canonical `Formatter`. |
 | `crates/vr-cli` | The `vr` CLI binary (`check`, `build`, `fmt`, `emit-rs`, `from-rs`, `--json`) with structured exit codes and `.vr` span-mapped `rustc` diagnostics. |
 | `crates/vr-bench` | Empirical `.rs` vs `.vr` LLM benchmark harness (`vr-bench`) with 10 curated paired tasks (5 categories x 2 tasks) and shared `rustc` test runner. |
+| `crates/vr-conformance` | Adversarial differential conformance suite (`vr-conformance`) verifying 30 paired `.vr`/`.rs` edge cases across 12 categories as a fail-closed CI regression gate (strictly separate from `vr-bench`). |
 
 ## CLI Quickstart
 
@@ -160,6 +161,26 @@ cargo run -p vr-cli -- from-rs path/to/file.rs [--json]
 cargo run -p vr-bench -- baseline
 cargo run -p vr-bench -- list --json
 cargo run -p vr-bench -- prompt --task ac_01_channel_worker --lang vr
+```
+
+## Adversarial Differential Conformance Suite
+
+`crates/vr-conformance` provides an automated, fail-closed differential regression gate across **30 curated paired `.vr`/`.rs` fixtures** spanning **12 language-surface categories**:
+
+- **11 Positive fixtures (`P01..P11`):** Sequential `Using Borrow Mutable`, nested reborrows and lifetime shortening, two-phase borrows, early `Return`/`?` control flow, RAII `Drop` order across `?` error propagation, safe std-only `async`/`await` + `Send` + cancellation drop order, shadowing and value/macro namespace hygiene, multibyte UTF-8 identifiers and literals, generic lifetime/`Where` bounds and nested `Of` types, and an omnibus formatter/round-trip stability fixture. Each compiles both native `.rs` and lowered `.vr` under `rustc --edition 2021 --crate-type bin -D warnings`, compares exit status + stdout + stderr byte-for-byte, and verifies lowering determinism, formatter idempotence (`R2`), round-trip stability (`R3`), and reverse unlowering.
+- **8 Negative compile-reject fixtures (`N01..N08`):** `E0502`, `E0499`, `E0597`, `E0596`, `E0277` (`?` and non-`Send` across `.await`), `E0308` with multibyte UTF-8 Unicode-scalar column precision, and `E0425` inside an opaque `println!` macro (verifying call-site mapping, macro/opaque note, `suggestion_retained == false`, and zero temp-path leakage). Zero false acceptance is permitted.
+- **11 Negative fail-closed unlower fixtures (`U01..U11`):** Verifies that `Unlowerer::unlower_to_ast` and `Unlowerer::unlower` both reject unsupported Rust constructs (`unsafe`, raw pointers, inline assembly `asm!`/`global_asm!`/`naked_asm!`, `extern`, `mod`, const generics, `dyn`, `impl Trait`, `break`, `continue`, and HRTBs `for<'a>`) with `VR3001` at the exact `.rs` token span.
+
+> **Scope Disclaimer:** The conformance suite produces adversarial differential regression evidence over 30 curated fixtures. It is **not** a formal verification proof, is strictly separate from the `vr-bench` empirical LLM benchmark, and makes no claims regarding unimplemented contract syntax (`Requires`/`Ensures`/`Invariant`).
+
+```bash
+# Run conformance unit and 30-fixture end-to-end tests
+cargo test -p vr-conformance
+
+# Run the CLI gate directly (exits 0 iff all 30/30 fixtures pass)
+cargo run -p vr-conformance -- run
+cargo run -p vr-conformance -- run --json
+cargo run -p vr-conformance -- run --markdown target/vr-conformance-report.md
 ```
 
 ## Empirical AI-Agent Readability Hypothesis
