@@ -129,7 +129,9 @@ End Sub
 | `crates/vr-lower` | Deterministic `.vr -> .rs` `Lowerer`, bidirectional `.rs -> .vr` `Unlowerer` with fail-closed `UnsupportedRust` (`VR3001`) diagnostics (including `unsafe`, raw pointers, inline assembly `asm!`/`global_asm!`/`naked_asm!`, `extern`, `mod`, const generics, `dyn`, `impl Trait`, HRTBs, `break`/`continue`), and canonical `Formatter`. |
 | `crates/vr-cli` | The `vr` CLI binary (`check`, `build`, `fmt`, `emit-rs`, `from-rs`, `--json`) with structured exit codes and `.vr` span-mapped `rustc` diagnostics. |
 | `crates/vr-bench` | Empirical `.rs` vs `.vr` LLM benchmark harness (`vr-bench`) with 10 curated paired tasks (5 categories x 2 tasks) and shared `rustc` test runner. |
-| `crates/vr-conformance` | Adversarial differential conformance suite (`vr-conformance`) verifying 30 paired `.vr`/`.rs` edge cases across 12 categories as a fail-closed CI regression gate (strictly separate from `vr-bench`). |
+| `crates/vr-conformance` | Adversarial differential conformance suite (`vr-conformance`) verifying 41 paired `.vr`/`.rs` edge cases across 13 categories as a fail-closed CI regression gate (strictly separate from `vr-bench`). |
+| `pilots/ts-rust-scanner` | Authoritative Visual Rust (`.vr`) TypeScript scanner pilot (`9` `.vr` modules under `src/*.vr` compiled directly via `build.rs -> $OUT_DIR/generated/*.rs` with zero opaque Rust attributes/macros, plus standalone `reference/*.rs` baseline and differential tests). |
+| `pilots/ts-rust-scanner-bench` | Reproducible upstream audit (`pingdotgg/ts-rust`) and isolated `-C opt-level=3` differential correctness + ABBA performance benchmark runner (`vr-pilot-ts`, strictly separate from `vr-bench`). |
 
 ## CLI Quickstart
 
@@ -165,25 +167,47 @@ cargo run -p vr-bench -- prompt --task ac_01_channel_worker --lang vr
 
 ## Adversarial Differential Conformance Suite
 
-`crates/vr-conformance` provides an automated, fail-closed differential regression gate across **30 curated paired `.vr`/`.rs` fixtures** spanning **12 language-surface categories**:
+`crates/vr-conformance` provides an automated, fail-closed differential regression gate across **41 curated paired `.vr`/`.rs` fixtures** spanning **13 language-surface categories**:
 
 - **11 Positive fixtures (`P01..P11`):** Sequential `Using Borrow Mutable`, nested reborrows and lifetime shortening, two-phase borrows, early `Return`/`?` control flow, RAII `Drop` order across `?` error propagation, safe std-only `async`/`await` + `Send` + cancellation drop order, shadowing and value/macro namespace hygiene, multibyte UTF-8 identifiers and literals, generic lifetime/`Where` bounds and nested `Of` types, and an omnibus formatter/round-trip stability fixture. Each compiles both native `.rs` and lowered `.vr` under `rustc --edition 2021 --crate-type bin -D warnings`, compares exit status + stdout + stderr byte-for-byte, and verifies lowering determinism, formatter idempotence (`R2`), round-trip stability (`R3`), and reverse unlowering.
 - **8 Negative compile-reject fixtures (`N01..N08`):** `E0502`, `E0499`, `E0597`, `E0596`, `E0277` (`?` and non-`Send` across `.await`), `E0308` with multibyte UTF-8 Unicode-scalar column precision, and `E0425` inside an opaque `println!` macro (verifying call-site mapping, macro/opaque note, `suggestion_retained == false`, and zero temp-path leakage). Zero false acceptance is permitted.
-- **11 Negative fail-closed unlower fixtures (`U01..U11`):** Verifies that `Unlowerer::unlower_to_ast` and `Unlowerer::unlower` both reject unsupported Rust constructs (`unsafe`, raw pointers, inline assembly `asm!`/`global_asm!`/`naked_asm!`, `extern`, `mod`, const generics, `dyn`, `impl Trait`, `break`, `continue`, and HRTBs `for<'a>`) with `VR3001` at the exact `.rs` token span.
+- **22 Negative fail-closed unlower fixtures (`U01..U22`):** Verifies that `Unlowerer::unlower_to_ast` and `Unlowerer::unlower` both reject unsupported Rust constructs (`unsafe`, raw pointers, inline assembly `asm!`/`global_asm!`/`naked_asm!`, `extern`, `mod`, const generics, `dyn`, `impl Trait`, `break`, `continue`, HRTBs `for<'a>`, plus 11 externalized `ts-rust` pilot regressions `U12..U22` under `C13_real_world_ts_rust_fail_closed`) with `VR3001` at the exact `.rs` token span.
 
-> **Scope Disclaimer:** The conformance suite produces adversarial differential regression evidence over 30 curated fixtures. It is **not** a formal verification proof, is strictly separate from the `vr-bench` empirical LLM benchmark, and makes no claims regarding unimplemented contract syntax (`Requires`/`Ensures`/`Invariant`).
+> **Scope Disclaimer:** The conformance suite produces adversarial differential regression evidence over 41 curated fixtures. It is **not** a formal verification proof, is strictly separate from the `vr-bench` empirical LLM benchmark, and makes no claims regarding unimplemented contract syntax (`Requires`/`Ensures`/`Invariant`).
 
 All fixtures live as standalone files under `crates/vr-conformance/fixtures/` (`source.vr`, `reference.rs`, `expected.json`) and are auto-discovered at runtime. Category `C08_utf8_multibyte_spans` (`P09`, `N07`) intentionally stores real multibyte UTF-8 bytes in its standalone `source.vr` and `reference.rs` files on disk, while all Rust source code, docs, `expected.json` manifests, and non-C08 fixtures remain pure ASCII. See [crates/vr-conformance/fixtures/README.md](crates/vr-conformance/fixtures/README.md) for the `expected.json` schema and instructions to add new fixtures without modifying runner code.
 
 ```bash
-# Run conformance unit and 30-fixture end-to-end tests
+# Run conformance unit and 41-fixture end-to-end tests
 cargo test -p vr-conformance
 
-# Run the CLI gate directly (exits 0 iff all 30/30 fixtures pass)
+# Run the CLI gate directly (exits 0 iff all 41/41 fixtures pass)
 cargo run -p vr-conformance -- run
 cargo run -p vr-conformance -- run --fixtures-dir path/to/custom/fixtures
 cargo run -p vr-conformance -- run --json
 cargo run -p vr-conformance -- run --markdown target/vr-conformance-report.md
+```
+
+## Real-World Pilot (`pingdotgg/ts-rust` Scanner Subsystem)
+
+`pilots/ts-rust-scanner` and `pilots/ts-rust-scanner-bench` evaluate Visual Rust against a real-world Rust TypeScript scanner (`pingdotgg/ts-rust`, pinned commit `91f3d021c4f1f102cebee704ac285e85ae0c8ff5`) without vendoring or modifying upstream files:
+
+- **Authoritative `.vr` Scanner Modules (`pilots/ts-rust-scanner/src/*.vr`):** 9 version-controlled Visual Rust modules compiled directly via `build.rs -> $OUT_DIR/generated/*.rs -> rustc` with zero opaque Rust attributes/macros and zero embedded source strings, backed by [specs/ts-rust-scanner.allium](specs/ts-rust-scanner.allium).
+- **Fail-Closed Upstream Audit:** Audits all 10 upstream scanner/utility files (`0/10` unmodified files converted, `0` lossy conversions, `3206` raw `VR3001` diagnostics) and locks minimized regressions `U12..U22` in `crates/vr-conformance/fixtures/`.
+- **Differential Correctness & ABBA Benchmark:** Isolated `-C opt-level=3` builds comparing authoritative `.vr` modules against standalone `pilots/ts-rust-scanner/reference/*.rs` across 23 correctness cases (`23/23` byte-identical) and 15 corpus cases (`1 KiB`..`1 MiB`).
+- **Report & Receipt:** See [docs/pilots/ts-rust-scanner-pilot.md](docs/pilots/ts-rust-scanner-pilot.md) and [docs/pilots/ts-rust-scanner-pilot-receipt.json](docs/pilots/ts-rust-scanner-pilot-receipt.json) (strictly separate from LLM/agent productivity; zero LLM claims).
+
+```bash
+# Test authoritative .vr scanner crate against native Rust reference
+cargo test -p ts-rust-scanner --all-features
+
+# Run isolated .vr vs reference differential benchmark
+cargo run -p ts-rust-scanner-bench -- kernel
+
+# Run full upstream audit + benchmark against a local checkout pinned to 91f3d021c4f1f102cebee704ac285e85ae0c8ff5
+cargo run -p ts-rust-scanner-bench -- all --upstream <upstream-checkout> \
+  --receipt docs/pilots/ts-rust-scanner-pilot-receipt.json \
+  --markdown docs/pilots/ts-rust-scanner-pilot.md
 ```
 
 ## Empirical AI-Agent Readability Hypothesis

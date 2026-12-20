@@ -1,0 +1,88 @@
+/// Regular expression literal scanning and slash disambiguation helpers.
+
+Use super::char_codes::is_regex_flag
+Use super::unicode_properties::is_line_break_char
+
+Public Function scan_regex_literal(chars: Borrow [char], start: usize) Returns (usize, bool)
+    Dim total: usize = chars.len()
+    Dim Mutable pos: usize = start + 1
+    Dim Mutable in_class: bool = false
+    Dim Mutable closed: bool = false
+    Dim Mutable failed: bool = false
+
+    While pos < total && !closed && !failed
+        Dim c: char = chars[pos]
+        If c == '\\' && pos + 1 < total && !is_line_break_char(chars[pos + 1]) Then
+            pos += 2
+        Else If c == '[' Then
+            in_class = true
+            pos += 1
+        Else If c == ']' Then
+            in_class = false
+            pos += 1
+        Else If c == '/' && !in_class Then
+            pos += 1
+            closed = true
+        Else If is_line_break_char(c) Then
+            failed = true
+        Else
+            pos += 1
+        End If
+    End While
+
+    If closed Then
+        While pos < total && is_regex_flag(chars[pos])
+            pos += 1
+        End While
+    End If
+
+    Return (pos, closed)
+End Function
+
+Public Function ident_allows_regex(chars: Borrow [char], start: usize, stop: usize) Returns bool
+    Dim len: usize = stop - start
+    If len == 6 Then
+        If chars[start] == 'r' &&
+            chars[start + 1] == 'e' &&
+            chars[start + 2] == 't' &&
+            chars[start + 3] == 'u' &&
+            chars[start + 4] == 'r' &&
+            chars[start + 5] == 'n' Then
+            Return true
+        End If
+        If chars[start] == 't' &&
+            chars[start + 1] == 'y' &&
+            chars[start + 2] == 'p' &&
+            chars[start + 3] == 'e' &&
+            chars[start + 4] == 'o' &&
+            chars[start + 5] == 'f' Then
+            Return true
+        End If
+    End If
+    If len == 5 Then
+        If chars[start] == 't' &&
+            chars[start + 1] == 'h' &&
+            chars[start + 2] == 'r' &&
+            chars[start + 3] == 'o' &&
+            chars[start + 4] == 'w' Then
+            Return true
+        End If
+    End If
+    If len == 4 Then
+        If chars[start] == 'c' &&
+            chars[start + 1] == 'a' &&
+            chars[start + 2] == 's' &&
+            chars[start + 3] == 'e' Then
+            Return true
+        End If
+    End If
+    If len == 2 Then
+        If chars[start] == 'i' && chars[start + 1] == 'n' Then
+            Return true
+        End If
+        If chars[start] == 'o' && chars[start + 1] == 'f' Then
+            Return true
+        End If
+    End If
+    Return false
+End Function

@@ -1,0 +1,155 @@
+/// Core scanner token, comment, fault, and result types.
+
+Public Enum LanguageVariant
+    Standard
+    Jsx
+End Enum
+
+Impl LanguageVariant
+    Public Function code(Borrow self) Returns u32
+        Match self
+            Case LanguageVariant::Standard
+                Return 0
+            Case LanguageVariant::Jsx
+                Return 1
+        End Match
+    End Function
+
+    Public Function is_jsx(Borrow self) Returns bool
+        Match self
+            Case LanguageVariant::Standard
+                Return false
+            Case LanguageVariant::Jsx
+                Return true
+        End Match
+    End Function
+End Impl
+
+Public Enum TokenKind
+    Eof
+    Identifier
+    Numeric
+    StringLit
+    Regex
+    Template
+    JsxTag
+    JsxText
+    Punctuator
+    Invalid
+End Enum
+
+Impl TokenKind
+    Public Function code(Borrow self) Returns u32
+        Match self
+            Case TokenKind::Eof
+                Return 0
+            Case TokenKind::Identifier
+                Return 1
+            Case TokenKind::Numeric
+                Return 2
+            Case TokenKind::StringLit
+                Return 3
+            Case TokenKind::Regex
+                Return 4
+            Case TokenKind::Template
+                Return 5
+            Case TokenKind::JsxTag
+                Return 6
+            Case TokenKind::JsxText
+                Return 7
+            Case TokenKind::Punctuator
+                Return 8
+            Case TokenKind::Invalid
+                Return 99
+        End Match
+    End Function
+End Impl
+
+Public Struct TokenRecord
+    Public kind: TokenKind
+    Public start: usize
+    Public stop: usize
+    Public has_error: bool
+    Public unterminated: bool
+End Struct
+
+Public Enum ScanFaultKind
+    UnterminatedComment
+    UnterminatedString
+    UnterminatedTemplate
+    UnterminatedRegex
+    UnexpectedChar
+End Enum
+
+Impl ScanFaultKind
+    Public Function code(Borrow self) Returns u32
+        Match self
+            Case ScanFaultKind::UnterminatedComment
+                Return 1
+            Case ScanFaultKind::UnterminatedString
+                Return 2
+            Case ScanFaultKind::UnterminatedTemplate
+                Return 3
+            Case ScanFaultKind::UnterminatedRegex
+                Return 4
+            Case ScanFaultKind::UnexpectedChar
+                Return 5
+        End Match
+    End Function
+End Impl
+
+Public Struct ScanFault
+    Public kind: ScanFaultKind
+    Public start: usize
+    Public stop: usize
+End Struct
+
+Public Enum CommentKind
+    SingleLine
+    MultiLine
+End Enum
+
+Impl CommentKind
+    Public Function code(Borrow self) Returns u32
+        Match self
+            Case CommentKind::SingleLine
+                Return 90
+            Case CommentKind::MultiLine
+                Return 91
+        End Match
+    End Function
+End Impl
+
+Public Enum CommentAttachment
+    Leading
+    Trailing
+End Enum
+
+Impl CommentAttachment
+    Public Function code(Borrow self) Returns u32
+        Match self
+            Case CommentAttachment::Leading
+                Return 1
+            Case CommentAttachment::Trailing
+                Return 2
+        End Match
+    End Function
+End Impl
+
+Public Struct CommentRange
+    Public kind: CommentKind
+    Public attachment: CommentAttachment
+    Public start: usize
+    Public stop: usize
+    Public unterminated: bool
+End Struct
+
+Public Struct ScanResult
+    Public tokens: Vec Of TokenRecord
+    Public comments: Vec Of CommentRange
+    Public faults: Vec Of ScanFault
+    Public token_count: usize
+    Public comment_count: usize
+    Public fault_count: usize
+    Public checksum: u64
+End Struct

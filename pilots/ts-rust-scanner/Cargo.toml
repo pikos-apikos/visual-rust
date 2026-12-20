@@ -1,0 +1,37 @@
+[package]
+name = "ts-rust-scanner"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Authoritative Visual Rust (.vr) TypeScript scanner pilot compiled directly via build.rs into OUT_DIR"
+
+[features]
+default = []
+reference-baseline = []
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "allow"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+needless_return = "allow"
+redundant_field_names = "allow"
+collapsible_else_if = "allow"
+collapsible_if = "allow"
+manual_range_contains = "allow"
+match_like_matches_macro = "allow"
+single_match = "allow"
+len_zero = "allow"
+comparison_chain = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+
+[build-dependencies]
+vr-lower = { path = "../../crates/vr-lower" }
+vr-spans = { path = "../../crates/vr-spans" }
+vr-syntax = { path = "../../crates/vr-syntax" }

@@ -1,0 +1,45 @@
+/// Unicode identifier, whitespace, line-break, and escape predicates.
+
+Use super::char_codes::is_ascii_ident_part
+Use super::char_codes::is_ascii_ident_start
+Use super::char_codes::is_ascii_ws
+Use super::char_codes::is_line_break
+
+Public Function is_ident_start(ch: char) Returns bool
+    If is_ascii_ident_start(ch) Then
+        Return true
+    End If
+    Return ch.is_alphabetic()
+End Function
+
+Public Function is_ident_part(ch: char) Returns bool
+    If is_ascii_ident_part(ch) Then
+        Return true
+    End If
+    Return ch.is_alphanumeric()
+End Function
+
+Public Function is_whitespace_char(ch: char) Returns bool
+    If is_ascii_ws(ch) Then
+        Return true
+    End If
+    Return ch.is_whitespace()
+End Function
+
+Public Function is_line_break_char(ch: char) Returns bool
+    Return is_line_break(ch)
+End Function
+
+Public Function is_valid_escape_lead(ch: char) Returns bool
+    Return ch == 'n' ||
+        ch == 'r' ||
+        ch == 't' ||
+        ch == '\\' ||
+        ch == '"' ||
+        ch == '\'' ||
+        ch == '`' ||
+        ch == 'u' ||
+        ch == 'x' ||
+        ch == '0' ||
+        ch == '/'
+End Function

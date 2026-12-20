@@ -1,0 +1,40 @@
+/// Position/line-offset index and ASCII case-folding utilities.
+
+Public Function compute_line_starts(chars: Borrow [char]) Returns Vec Of usize
+    Dim Mutable starts: Vec Of usize = Vec::new()
+    starts.push(0)
+    Dim Mutable pos: usize = 0
+    Dim total: usize = chars.len()
+    While pos < total
+        If chars[pos] == '\n' Then
+            starts.push(pos + 1)
+        End If
+        pos += 1
+    End While
+    Return starts
+End Function
+
+Public Function line_col_at(starts: Borrow [usize], pos: usize) Returns (usize, usize)
+    Dim Mutable line_idx: usize = 0
+    Dim total: usize = starts.len()
+    While line_idx + 1 < total && starts[line_idx + 1] <= pos
+        line_idx += 1
+    End While
+    Dim line_start: usize = starts[line_idx]
+    Return (line_idx + 1, pos - line_start + 1)
+End Function
+
+Public Function ascii_to_lower(ch: char) Returns char
+    If ch >= 'A' && ch <= 'Z' Then
+        Return ch.to_ascii_lowercase()
+    End If
+    Return ch
+End Function
+
+Public Function fold_ascii_case(input: Borrow str) Returns String
+    Dim Mutable out: String = String::with_capacity(input.len())
+    For ch In input.chars()
+        out.push(ascii_to_lower(ch))
+    End For
+    Return out
+End Function

@@ -1,0 +1,199 @@
+# Visual Rust Real-World Pilot: Authoritative `.vr` TypeScript Scanner & `pingdotgg/ts-rust` Audit
+
+> **Scope & Honesty Statement:** This pilot separates three distinct artifacts: (1) unmodified upstream `pingdotgg/ts-rust` baseline tests and a 10-file fail-closed `.rs -> .vr` conversion audit (`0/10` unmodified upstream files converted, `0` lossy conversions -- status **PARTIAL/BLOCKED** on unmodified upstream Rust); (2) 9 **authoritative, version-controlled Visual Rust (`.vr`) modules** under `pilots/ts-rust-scanner/src/*.vr` compiled directly via `build.rs -> $OUT_DIR/generated/*.rs -> rustc` with **zero opaque Rust attributes/macros** and **zero embedded source strings**, accompanied by a formal Allium v3 specification in `specs/ts-rust-scanner.allium`; and (3) isolated `-C opt-level=3` differential correctness and ABBA performance benchmarks against standalone native Rust reference modules in `pilots/ts-rust-scanner/reference/*.rs`. Compiler conformance, runtime performance, and AI-agent productivity are kept strictly separate: **LLM/agent productivity was not evaluated (zero LLM claims)**, this is **not** formal verification, and contract syntax (`Requires`/`Ensures`/`Invariant`) is not implemented.
+
+## 1. Upstream Module Lineage & Status
+
+Formal behavioral specification: [`specs/ts-rust-scanner.allium`](../../specs/ts-rust-scanner.allium) (verified with `allium check specs` and `allium analyse specs`: 0 diagnostics, 0 findings).
+
+| Upstream `pingdotgg/ts-rust` File | Authoritative `.vr` Module | Status | Notes |
+| --- | --- | --- | --- |
+| `crates/ts_goport/src/frontend/scanner/mod.rs` | `pilots/ts-rust-scanner/src/lib.rs` | `WIRING_ONLY` | Pure `include!(OUT_DIR/generated/*.rs)` module wiring; no business logic in `.rs`. |
+| `crates/ts_goport/src/frontend/scanner/comment_ranges.rs` | `pilots/ts-rust-scanner/src/comment_ranges.vr` | `PARTIAL_SUBSET` | Leading/trailing `//` and `/* */` extraction + unterminated block comment fault. |
+| `crates/ts_goport/src/frontend/scanner/regexp.rs` | `pilots/ts-rust-scanner/src/regexp.vr` | `PARTIAL_SUBSET` | Regex literal scanning (char classes, escapes, flags, newline/unterminated fault) + keyword slash rules. |
+| `crates/ts_goport/src/frontend/scanner/scanner_p1.rs` | `pilots/ts-rust-scanner/src/scanner_p1.vr` | `PARTIAL_SUBSET` | Core lexical scan: whitespace/trivia, identifiers, numbers, strings, templates, regex-vs-division, JSX tags, fault recovery, EOF. |
+| `crates/ts_goport/src/frontend/scanner/scanner_p2.rs` | `pilots/ts-rust-scanner/src/scanner_p2.vr` | `PARTIAL_SUBSET` | Context-sensitive slash, template continuation, and JSX text rescan helpers per `LanguageVariant`. |
+| `crates/ts_goport/src/frontend/scanner/scanner_ls.rs` | `pilots/ts-rust-scanner/src/scanner_ls.vr` | `PARTIAL_SUBSET` | Public driver API (`scan_source`, `scan_source_fast`, `extract_comment_ranges`, rescan helpers) using `Using Borrow`. |
+| `crates/ts_goport/src/frontend/scanner/unicode_properties.rs` | `pilots/ts-rust-scanner/src/unicode_properties.vr` | `REDUCED_SUBSET` | Delegates Unicode ident/whitespace predicates to Rust `std::char` rather than upstream static lookup tables. |
+| `crates/ts_goport/src/scanner_util.rs` | `pilots/ts-rust-scanner/src/scanner_util.vr` | `REDUCED_SUBSET` | Position/line-offset indexing and ASCII case-folding subset. |
+| `crates/ts_goport/src/scanner_util/js_case_tables.rs` | _(none)_ | `NOT_CONVERTED` | Static lookup tables (`static`/`const` arrays) remain outside M2 subset (locked in `U15`/`U16`). |
+| `crates/ts_goport/src/scanner_util/scanner_test.rs` | `pilots/ts-rust-scanner/tests/differential.rs` | `NOT_CONVERTED` | Upstream test harness replaced by differential tests comparing `generated::` vs `reference::`. |
+| _(support modules)_ | `char_codes.vr`, `token_kinds.vr` | `SUPPORT_MODULES` | Authoritative `.vr` character predicates, checksum helper, and token/comment/fault AST data types. |
+
+## 2. Unmodified Upstream Baseline & 10-File Fail-Closed Audit
+
+- **Upstream Repository:** `https://github.com/pingdotgg/ts-rust`
+- **Pinned Commit:** `91f3d021c4f1f102cebee704ac285e85ae0c8ff5`
+- **Observed HEAD Match:** `true` (`91f3d021c4f1f102cebee704ac285e85ae0c8ff5`)
+- **Build Note:** `make` is absent on this host; default `ts_goport` jemalloc feature requires `make`, so unmodified upstream baseline tests run with `--no-default-features`.
+
+### Unmodified Upstream Baseline Tests
+
+| Suite | Command | Exit | Elapsed (ms) | Result Summary |
+| --- | --- | --- | --- | --- |
+| `go_baselines_scanner_parser` | `(in <upstream-checkout>) cargo test -p ts_goport --no-default-features --test go_baselines units_emit::scanner_parser` | 0 | 63 | `test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 1776 filtered out; finished in 0.01s` |
+| `ts_goport_lib` | `(in <upstream-checkout>) cargo test -p ts_goport --no-default-features --lib` | 101 | 143 | `test result: FAILED. 121 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s` |
+
+### 10-File Fail-Closed Conversion Audit (`Unlowerer::unlower`)
+
+- **Files Audited:** 10 (436859 bytes, 11586 lines)
+- **Files Converted:** 0/10 (`0` lossy conversions -- strict fail-closed behavior)
+- **Total Raw `VR3001` Diagnostics:** 3206 _(includes parser-recovery cascades after initial unsupported constructs; exact file-level fail-closed status is 0/10 converted)_
+
+| Relative Path | Bytes | Lines | Converted | Raw VR3001 | Top Blocker Classes |
+| --- | --- | --- | --- | --- | --- |
+| `crates/ts_goport/src/frontend/scanner/comment_ranges.rs` | 5856 | 162 | false | 83 | `other_unsupported_rust_or_cascade` (77), `implicit_tail_expression` (3), `crate_path_keyword_collision` (2) |
+| `crates/ts_goport/src/frontend/scanner/mod.rs` | 412 | 15 | false | 11 | `other_unsupported_rust_or_cascade` (6), `grouped_glob_use_tree` (5) |
+| `crates/ts_goport/src/frontend/scanner/regexp.rs` | 76568 | 1807 | false | 675 | `other_unsupported_rust_or_cascade` (634), `ident_keyword_collision` (13), `as_numeric_cast` (9) |
+| `crates/ts_goport/src/frontend/scanner/scanner_ls.rs` | 1480 | 36 | false | 11 | `other_unsupported_rust_or_cascade` (7), `crate_path_keyword_collision` (2), `anonymous_lifetime` (1) |
+| `crates/ts_goport/src/frontend/scanner/scanner_p1.rs` | 88139 | 1979 | false | 740 | `other_unsupported_rust_or_cascade` (688), `implicit_tail_expression` (29), `ident_keyword_collision` (11) |
+| `crates/ts_goport/src/frontend/scanner/scanner_p2.rs` | 76188 | 1764 | false | 799 | `other_unsupported_rust_or_cascade` (765), `as_numeric_cast` (15), `implicit_tail_expression` (7) |
+| `crates/ts_goport/src/frontend/scanner/unicode_properties.rs` | 10697 | 578 | false | 9 | `other_unsupported_rust_or_cascade` (7), `crate_path_keyword_collision` (1), `expr_bodied_match_arm` (1) |
+| `crates/ts_goport/src/scanner_util.rs` | 156643 | 4677 | false | 844 | `other_unsupported_rust_or_cascade` (754), `implicit_tail_expression` (29), `as_numeric_cast` (19) |
+| `crates/ts_goport/src/scanner_util/js_case_tables.rs` | 16110 | 444 | false | 8 | `other_unsupported_rust_or_cascade` (4), `pub_restricted_visibility` (4) |
+| `crates/ts_goport/src/scanner_util/scanner_test.rs` | 4766 | 124 | false | 26 | `other_unsupported_rust_or_cascade` (23), `crate_path_keyword_collision` (1), `grouped_glob_use_tree` (1) |
+
+### Externalized Fail-Closed Regression Links (`U12..U22`)
+
+All 11 primary upstream blockers are locked as standalone externalized fixtures in `crates/vr-conformance/fixtures/U12_*/..U22_*/` under category `C13_real_world_ts_rust_fail_closed` (auto-discovered with zero changes to `crates/vr-conformance/src/`):
+
+| Fixture | Directory | Blocker Class | Expected Token |
+| --- | --- | --- | --- |
+| `U12` | `U12_crate_path_keyword_collision` | `crate_path_keyword_collision` | `crate` |
+| `U13` | `U13_grouped_glob_use_tree` | `grouped_glob_use_tree` | `{` |
+| `U14` | `U14_ident_end_keyword_collision` | `ident_end_keyword_collision` | `end` |
+| `U15` | `U15_static_table_item` | `static_table_item` | `static` |
+| `U16` | `U16_const_table_item` | `const_table_item` | `const` |
+| `U17` | `U17_byte_literal` | `byte_literal` | `b'x'` |
+| `U18` | `U18_as_numeric_cast` | `as_numeric_cast` | `as` |
+| `U19` | `U19_anonymous_lifetime` | `anonymous_lifetime` | `'_` |
+| `U20` | `U20_implicit_tail_expression` | `implicit_tail_expression` | `x` |
+| `U21` | `U21_expr_bodied_match_arm` | `expr_bodied_match_arm` | `x` |
+| `U22` | `U22_pub_super_visibility` | `pub_super_visibility` | `super` |
+
+## 3. Authoritative Visual Rust (`.vr`) Scanner Modules & Differential Benchmark
+
+- **Toolchain:** `rustc 1.100.1 (20ddd0171 2026-11-25)`
+- **Isolated Compile Command:** `rustc -C opt-level=3 --edition 2021 --crate-type bin -o <out> <src>`
+- **Authoritative Module Invariants (9 `.vr` files, 0 opaque attrs/macros):** `all_deterministic=true`, `all_r2_idempotent=true`, `all_r3_stable=true`
+- **Total Source Bytes:** authoritative `.vr` = 35281 B, lowered `.rs` = 29099 B, native reference `.rs` = 28763 B
+
+### Per-Module Authoritative `.vr` Verification
+
+| Module | `.vr` Bytes | Lowered `.rs` Bytes | Reference `.rs` Bytes | Det. | R2 | R3 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `char_codes` | 2097 | 1618 | 1581 | true | true | true |
+| `comment_ranges` | 4345 | 3590 | 3411 | true | true | true |
+| `regexp` | 2628 | 2192 | 1449 | true | true | true |
+| `scanner_ls` | 1989 | 1710 | 1372 | true | true | true |
+| `scanner_p1` | 14699 | 11651 | 13125 | true | true | true |
+| `scanner_p2` | 3585 | 2819 | 3329 | true | true | true |
+| `scanner_util` | 1215 | 1069 | 925 | true | true | true |
+| `token_kinds` | 3591 | 3594 | 2869 | true | true | true |
+| `unicode_properties` | 1132 | 856 | 702 | true | true | true |
+
+### Isolated Compile Time & Binary Size (`-C opt-level=3`)
+
+| Binary Variant | Cold Compile (ms) | Warmed Median (ms) | Warmed Min..Max (ms) | Binary Size (bytes) |
+| --- | --- | --- | --- | --- |
+| Native Reference (`reference/*.rs`) | 200 | 194 | 190..202 | 4528320 |
+| Authoritative `.vr` (`src/*.vr` -> lowered `.rs`) | 186 | 193 | 189..215 | 4529264 |
+
+### Differential Correctness (Authoritative `.vr` vs Native Reference `.rs`)
+
+- **Result:** 23/23 cases byte-identical (`all_correctness_passed=true`)
+
+| Case | Kind | Variant | Bytes | Tokens | Comments | Faults | Checksum | Byte-Identical |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `comments` | `snippet` | `std` | 85 | 11 | 4 | 0 | `42556d570bbe2593` | true |
+| `unicode_idents` | `snippet` | `std` | 41 | 11 | 0 | 0 | `ede5266b884393ef` | true |
+| `escaped_strings` | `snippet` | `std` | 64 | 11 | 0 | 0 | `fe9df2e25a62a011` | true |
+| `template_literals` | `snippet` | `std` | 55 | 6 | 0 | 0 | `dd98ef255c0a4589` | true |
+| `regex_vs_division` | `snippet` | `std` | 79 | 18 | 0 | 0 | `be6c99d3b8303601` | true |
+| `jsx_basics` | `snippet` | `jsx` | 78 | 27 | 0 | 0 | `488c130dda402b88` | true |
+| `malformed_tokens` | `snippet` | `std` | 63 | 11 | 1 | 4 | `fccc58f734db08aa` | true |
+| `eof_handling` | `snippet` | `std` | 40 | 1 | 1 | 0 | `f6a51369473e092e` | true |
+| `js_1KiB` | `corpus` | `std` | 1024 | 257 | 7 | 0 | `0a3ddc55293583cb` | true |
+| `js_100KiB` | `corpus` | `std` | 102400 | 25757 | 629 | 0 | `15780132a3955aaf` | true |
+| `js_1MiB` | `corpus` | `std` | 1048576 | 263753 | 6433 | 0 | `1b9e0b08e2361c17` | true |
+| `ts_1KiB` | `corpus` | `std` | 1024 | 277 | 6 | 0 | `9758ea3c69b7d8a9` | true |
+| `ts_100KiB` | `corpus` | `std` | 102400 | 28502 | 528 | 0 | `89697fc71253ae0f` | true |
+| `ts_1MiB` | `corpus` | `std` | 1048576 | 291871 | 5406 | 1 | `1cfda06b51ae64f9` | true |
+| `jsx_1KiB` | `corpus` | `jsx` | 1024 | 339 | 0 | 0 | `88c7b6dadb191d44` | true |
+| `jsx_100KiB` | `corpus` | `jsx` | 102400 | 34126 | 0 | 0 | `a7bd969c26de70c3` | true |
+| `jsx_1MiB` | `corpus` | `jsx` | 1048576 | 349527 | 0 | 0 | `6b886bfc1f351ff6` | true |
+| `unicode_1KiB` | `corpus` | `std` | 1024 | 135 | 14 | 1 | `43bc7814e7b2d52c` | true |
+| `unicode_100KiB` | `corpus` | `std` | 102400 | 13473 | 1348 | 0 | `7f6d3a48294eef0e` | true |
+| `unicode_1MiB` | `corpus` | `std` | 1048576 | 137971 | 13798 | 0 | `3d4737df094131c2` | true |
+| `pathological_1KiB` | `corpus` | `std` | 1024 | 215 | 8 | 8 | `ee876756f61e5452` | true |
+| `pathological_100KiB` | `corpus` | `std` | 102400 | 21939 | 732 | 731 | `b56383c375653bdd` | true |
+| `pathological_1MiB` | `corpus` | `std` | 1048576 | 224696 | 7490 | 7490 | `0361b229ea7c82c4` | true |
+
+### Statistical Performance Benchmark (ABBA Interleaved, `-C opt-level=3`)
+
+Cold runs: 5 fresh process invocations per binary (`warmup=0, iters=1`). Warmed runs: 15 timed iterations per binary in strict ABBA order (`warmup=5`).
+
+#### Warmed Runs (15 Timed Iterations)
+
+| Case | Bytes | Tokens | RS Median (ns) | VR Median (ns) | VR/RS | RS p95 (ns) | VR p95 (ns) | VR MiB/s | VR ns/tok | VR RSS (KiB) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `js_1KiB` | 1024 | 257 | 1052 | 982 | 0.933x | 2885 | 2885 | 994.46 | 3.82 | 2460 |
+| `js_100KiB` | 102400 | 25757 | 97945 | 95580 | 0.976x | 126388 | 112612 | 1021.72 | 3.71 | 3084 |
+| `js_1MiB` | 1048576 | 263753 | 1033537 | 1008570 | 0.976x | 1894138 | 1052363 | 991.50 | 3.82 | 7580 |
+| `ts_1KiB` | 1024 | 277 | 1753 | 1042 | 0.594x | 3927 | 1984 | 937.20 | 3.76 | 2460 |
+| `ts_100KiB` | 102400 | 28502 | 104577 | 101512 | 0.971x | 121619 | 208872 | 962.02 | 3.56 | 3084 |
+| `ts_1MiB` | 1048576 | 291871 | 1092909 | 1078892 | 0.987x | 1154385 | 1229576 | 926.88 | 3.70 | 7592 |
+| `jsx_1KiB` | 1024 | 339 | 1273 | 1212 | 0.952x | 2446 | 2374 | 805.74 | 3.58 | 2456 |
+| `jsx_100KiB` | 102400 | 34126 | 126440 | 126919 | 1.004x | 143380 | 141386 | 769.44 | 3.72 | 3084 |
+| `jsx_1MiB` | 1048576 | 349527 | 1343972 | 1245907 | 0.927x | 1403303 | 1305580 | 802.63 | 3.56 | 7576 |
+| `unicode_1KiB` | 1024 | 135 | 1273 | 2014 | 1.582x | 2204 | 3246 | 484.89 | 14.92 | 2468 |
+| `unicode_100KiB` | 102400 | 13473 | 123442 | 121379 | 0.983x | 146266 | 222379 | 804.56 | 9.01 | 2996 |
+| `unicode_1MiB` | 1048576 | 137971 | 1290131 | 1277637 | 0.990x | 1318985 | 1319086 | 782.69 | 9.26 | 6716 |
+| `pathological_1KiB` | 1024 | 215 | 882 | 852 | 0.966x | 2334 | 2375 | 1146.20 | 3.96 | 2460 |
+| `pathological_100KiB` | 102400 | 21939 | 83628 | 83777 | 1.002x | 94949 | 96823 | 1165.67 | 3.82 | 3080 |
+| `pathological_1MiB` | 1048576 | 224696 | 882343 | 880048 | 0.997x | 973124 | 943618 | 1136.30 | 3.92 | 7580 |
+
+#### Cold Runs (5 Fresh Process Invocations)
+
+| Case | Bytes | RS Cold Median (ns) | VR Cold Median (ns) | VR/RS | RS Cold p95 (ns) | VR Cold p95 (ns) | VR RSS (KiB) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `js_1KiB` | 1024 | 3366 | 3466 | 1.030x | 16451 | 3697 | 2460 |
+| `js_100KiB` | 102400 | 98385 | 96091 | 0.977x | 111390 | 105910 | 3084 |
+| `js_1MiB` | 1048576 | 1022064 | 1007338 | 0.986x | 1079514 | 1090165 | 7580 |
+| `ts_1KiB` | 1024 | 2856 | 2775 | 0.972x | 2866 | 2996 | 2460 |
+| `ts_100KiB` | 102400 | 104998 | 103686 | 0.988x | 130856 | 105839 | 3084 |
+| `ts_1MiB` | 1048576 | 1089622 | 1100202 | 1.010x | 1191204 | 1219386 | 7580 |
+| `jsx_1KiB` | 1024 | 2926 | 3076 | 1.051x | 6692 | 4760 | 2460 |
+| `jsx_100KiB` | 102400 | 127140 | 152167 | 1.197x | 149292 | 240112 | 3084 |
+| `jsx_1MiB` | 1048576 | 1340306 | 1251628 | 0.934x | 1388877 | 1885973 | 7580 |
+| `unicode_1KiB` | 1024 | 2565 | 2515 | 0.981x | 2716 | 4308 | 2460 |
+| `unicode_100KiB` | 102400 | 124344 | 122361 | 0.984x | 139453 | 183085 | 2996 |
+| `unicode_1MiB` | 1048576 | 1293016 | 1295361 | 1.002x | 1520625 | 1299137 | 6716 |
+| `pathological_1KiB` | 1024 | 2836 | 2835 | 1.000x | 4658 | 3146 | 2460 |
+| `pathological_100KiB` | 102400 | 83386 | 84418 | 1.012x | 90870 | 121689 | 3084 |
+| `pathological_1MiB` | 1048576 | 886972 | 872714 | 0.984x | 931875 | 882493 | 7580 |
+
+## 4. Reproduction Commands & Non-Claims
+
+```bash
+# Build and run differential tests on the authoritative .vr scanner crate
+cargo test -p ts-rust-scanner --all-features
+
+# Run the 41-fixture adversarial conformance gate (including U12..U22)
+cargo run -p vr-conformance -- run
+
+# Run the isolated .vr vs reference benchmark
+cargo run -p ts-rust-scanner-bench -- kernel
+
+# Run full upstream audit + benchmark against a local checkout pinned to 91f3d021c4f1f102cebee704ac285e85ae0c8ff5
+cargo run -p ts-rust-scanner-bench -- all --upstream <upstream-checkout> \
+--receipt docs/pilots/ts-rust-scanner-pilot-receipt.json \
+--markdown docs/pilots/ts-rust-scanner-pilot.md
+
+# Verify Allium v3 specifications (visual-rust.allium + ts-rust-scanner.allium)
+allium check specs && allium analyse specs
+```
+
+- **LLM / Agent Productivity:** Not evaluated in this pilot (zero LLM claims; see `crates/vr-bench` for the separate empirical LLM benchmark protocol).
+- **Formal Verification:** Differential testing and Allium modeling provide regression and specification-consistency evidence, not a formal verification proof.
+- **Contract Syntax:** `Requires`/`Ensures`/`Invariant` contract syntax is not implemented and is not claimed.

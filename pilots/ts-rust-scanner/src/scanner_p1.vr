@@ -1,0 +1,399 @@
+/// Core lexical scanner pass: whitespace/comments, identifiers, numbers, strings,
+/// templates, regex-vs-division disambiguation, JSX/TSX tag tokens, and fault recovery.
+
+Use super::char_codes::is_ascii_digit
+Use super::char_codes::is_hex_digit
+Use super::char_codes::is_single_punctuator
+Use super::char_codes::mix_hash
+Use super::comment_ranges::scan_multi_line_comment
+Use super::comment_ranges::scan_single_line_comment
+Use super::regexp::ident_allows_regex
+Use super::regexp::scan_regex_literal
+Use super::token_kinds::CommentAttachment
+Use super::token_kinds::CommentKind
+Use super::token_kinds::CommentRange
+Use super::token_kinds::LanguageVariant
+Use super::token_kinds::ScanFault
+Use super::token_kinds::ScanFaultKind
+Use super::token_kinds::ScanResult
+Use super::token_kinds::TokenKind
+Use super::token_kinds::TokenRecord
+Use super::unicode_properties::is_ident_part
+Use super::unicode_properties::is_ident_start
+Use super::unicode_properties::is_line_break_char
+Use super::unicode_properties::is_whitespace_char
+
+Public Function scan_tokens(
+    chars: Borrow [char],
+    variant: LanguageVariant,
+    record_all: bool
+) Returns ScanResult
+    Dim total: usize = chars.len()
+    Dim is_jsx: bool = variant.is_jsx()
+    Dim Mutable pos: usize = 0
+    Dim Mutable allow_regex: bool = true
+    Dim Mutable seen_code_on_line: bool = false
+    Dim Mutable token_count: usize = 0
+    Dim Mutable comment_count: usize = 0
+    Dim Mutable fault_count: usize = 0
+    Dim Mutable checksum: u64 = 14695981039346656037
+    Dim Mutable tokens: Vec Of TokenRecord = Vec::new()
+    Dim Mutable comments: Vec Of CommentRange = Vec::new()
+    Dim Mutable faults: Vec Of ScanFault = Vec::new()
+
+    While pos < total
+        Dim ch: char = chars[pos]
+        If is_line_break_char(ch) Then
+            seen_code_on_line = false
+            pos += 1
+        Else If is_whitespace_char(ch) Then
+            pos += 1
+        Else If ch == '/' && pos + 1 < total && chars[pos + 1] == '/' Then
+            Dim stop: usize = scan_single_line_comment(chars, pos)
+            comment_count += 1
+            checksum = mix_hash(checksum, 90, pos, stop)
+            If record_all Then
+                If seen_code_on_line Then
+                    comments.push(CommentRange {
+                        kind: CommentKind::SingleLine,
+                        attachment: CommentAttachment::Trailing,
+                        start: pos,
+                        stop: stop,
+                        unterminated: false
+                    })
+                Else
+                    comments.push(CommentRange {
+                        kind: CommentKind::SingleLine,
+                        attachment: CommentAttachment::Leading,
+                        start: pos,
+                        stop: stop,
+                        unterminated: false
+                    })
+                End If
+            End If
+            pos = stop
+        Else If ch == '/' && pos + 1 < total && chars[pos + 1] == '*' Then
+            Dim (stop, closed) = scan_multi_line_comment(chars, pos)
+            comment_count += 1
+            checksum = mix_hash(checksum, 91, pos, stop)
+            If record_all Then
+                If seen_code_on_line Then
+                    comments.push(CommentRange {
+                        kind: CommentKind::MultiLine,
+                        attachment: CommentAttachment::Trailing,
+                        start: pos,
+                        stop: stop,
+                        unterminated: !closed
+                    })
+                Else
+                    comments.push(CommentRange {
+                        kind: CommentKind::MultiLine,
+                        attachment: CommentAttachment::Leading,
+                        start: pos,
+                        stop: stop,
+                        unterminated: !closed
+                    })
+                End If
+            End If
+            If !closed Then
+                fault_count += 1
+                checksum = mix_hash(checksum, 99, pos, stop)
+                If record_all Then
+                    faults.push(ScanFault {
+                        kind: ScanFaultKind::UnterminatedComment,
+                        start: pos,
+                        stop: stop
+                    })
+                End If
+            End If
+            pos = stop
+        Else If ch == '/' && allow_regex Then
+            Dim start: usize = pos
+            Dim (stop, closed) = scan_regex_literal(chars, start)
+            seen_code_on_line = true
+            If closed Then
+                token_count += 1
+                checksum = mix_hash(checksum, 4, start, stop)
+                If record_all Then
+                    tokens.push(TokenRecord {
+                        kind: TokenKind::Regex,
+                        start: start,
+                        stop: stop,
+                        has_error: false,
+                        unterminated: false
+                    })
+                End If
+                allow_regex = false
+            Else
+                token_count += 1
+                fault_count += 1
+                checksum = mix_hash(checksum, 99, start, stop)
+                If record_all Then
+                    tokens.push(TokenRecord {
+                        kind: TokenKind::Invalid,
+                        start: start,
+                        stop: stop,
+                        has_error: true,
+                        unterminated: true
+                    })
+                    faults.push(ScanFault {
+                        kind: ScanFaultKind::UnterminatedRegex,
+                        start: start,
+                        stop: stop
+                    })
+                End If
+                allow_regex = true
+            End If
+            pos = stop
+        Else If ch == '"' || ch == '\'' Then
+            Dim quote: char = ch
+            Dim start: usize = pos
+            seen_code_on_line = true
+            pos += 1
+            Dim Mutable closed: bool = false
+            Dim Mutable failed: bool = false
+            While pos < total && !closed && !failed
+                Dim c: char = chars[pos]
+                If c == '\\' && pos + 1 < total Then
+                    pos += 2
+                Else If c == quote Then
+                    pos += 1
+                    closed = true
+                Else If is_line_break_char(c) Then
+                    failed = true
+                Else
+                    pos += 1
+                End If
+            End While
+            If closed Then
+                token_count += 1
+                checksum = mix_hash(checksum, 3, start, pos)
+                If record_all Then
+                    tokens.push(TokenRecord {
+                        kind: TokenKind::StringLit,
+                        start: start,
+                        stop: pos,
+                        has_error: false,
+                        unterminated: false
+                    })
+                End If
+                allow_regex = false
+            Else
+                token_count += 1
+                fault_count += 1
+                checksum = mix_hash(checksum, 99, start, pos)
+                If record_all Then
+                    tokens.push(TokenRecord {
+                        kind: TokenKind::Invalid,
+                        start: start,
+                        stop: pos,
+                        has_error: true,
+                        unterminated: true
+                    })
+                    faults.push(ScanFault {
+                        kind: ScanFaultKind::UnterminatedString,
+                        start: start,
+                        stop: pos
+                    })
+                End If
+                allow_regex = true
+            End If
+        Else If ch == '`' Then
+            Dim start: usize = pos
+            seen_code_on_line = true
+            pos += 1
+            Dim Mutable closed: bool = false
+            While pos < total && !closed
+                Dim c: char = chars[pos]
+                If c == '\\' && pos + 1 < total Then
+                    pos += 2
+                Else If c == '`' Then
+                    pos += 1
+                    closed = true
+                Else
+                    pos += 1
+                End If
+            End While
+            If closed Then
+                token_count += 1
+                checksum = mix_hash(checksum, 5, start, pos)
+                If record_all Then
+                    tokens.push(TokenRecord {
+                        kind: TokenKind::Template,
+                        start: start,
+                        stop: pos,
+                        has_error: false,
+                        unterminated: false
+                    })
+                End If
+                allow_regex = false
+            Else
+                token_count += 1
+                fault_count += 1
+                checksum = mix_hash(checksum, 99, start, pos)
+                If record_all Then
+                    tokens.push(TokenRecord {
+                        kind: TokenKind::Invalid,
+                        start: start,
+                        stop: pos,
+                        has_error: true,
+                        unterminated: true
+                    })
+                    faults.push(ScanFault {
+                        kind: ScanFaultKind::UnterminatedTemplate,
+                        start: start,
+                        stop: pos
+                    })
+                End If
+                allow_regex = true
+            End If
+        Else If is_ascii_digit(ch) Then
+            Dim start: usize = pos
+            seen_code_on_line = true
+            pos += 1
+            If ch == '0' && pos < total && (chars[pos] == 'x' || chars[pos] == 'X') Then
+                pos += 1
+                While pos < total && (is_hex_digit(chars[pos]) || chars[pos] == '_')
+                    pos += 1
+                End While
+            Else
+                While pos < total && (is_ascii_digit(chars[pos]) || chars[pos] == '_')
+                    pos += 1
+                End While
+                If pos + 1 < total && chars[pos] == '.' && is_ascii_digit(chars[pos + 1]) Then
+                    pos += 1
+                    While pos < total && (is_ascii_digit(chars[pos]) || chars[pos] == '_')
+                        pos += 1
+                    End While
+                End If
+            End If
+            token_count += 1
+            checksum = mix_hash(checksum, 2, start, pos)
+            If record_all Then
+                tokens.push(TokenRecord {
+                    kind: TokenKind::Numeric,
+                    start: start,
+                    stop: pos,
+                    has_error: false,
+                    unterminated: false
+                })
+            End If
+            allow_regex = false
+        Else If is_ident_start(ch) Then
+            Dim start: usize = pos
+            seen_code_on_line = true
+            pos += 1
+            While pos < total && is_ident_part(chars[pos])
+                pos += 1
+            End While
+            token_count += 1
+            checksum = mix_hash(checksum, 1, start, pos)
+            If record_all Then
+                tokens.push(TokenRecord {
+                    kind: TokenKind::Identifier,
+                    start: start,
+                    stop: pos,
+                    has_error: false,
+                    unterminated: false
+                })
+            End If
+            allow_regex = ident_allows_regex(chars, start, pos)
+        Else If is_jsx &&
+            pos + 1 < total &&
+            ((ch == '<' && chars[pos + 1] == '/') || (ch == '/' && chars[pos + 1] == '>')) Then
+            Dim start: usize = pos
+            seen_code_on_line = true
+            pos += 2
+            token_count += 1
+            checksum = mix_hash(checksum, 6, start, pos)
+            If record_all Then
+                tokens.push(TokenRecord {
+                    kind: TokenKind::JsxTag,
+                    start: start,
+                    stop: pos,
+                    has_error: false,
+                    unterminated: false
+                })
+            End If
+            allow_regex = true
+        Else If (ch == '=' || ch == '!' || ch == '<' || ch == '>') &&
+            pos + 1 < total &&
+            (chars[pos + 1] == '=' || (ch == '=' && chars[pos + 1] == '>')) Then
+            Dim start: usize = pos
+            seen_code_on_line = true
+            pos += 2
+            token_count += 1
+            checksum = mix_hash(checksum, 8, start, pos)
+            If record_all Then
+                tokens.push(TokenRecord {
+                    kind: TokenKind::Punctuator,
+                    start: start,
+                    stop: pos,
+                    has_error: false,
+                    unterminated: false
+                })
+            End If
+            allow_regex = true
+        Else If is_single_punctuator(ch) Then
+            Dim start: usize = pos
+            seen_code_on_line = true
+            pos += 1
+            token_count += 1
+            checksum = mix_hash(checksum, 8, start, pos)
+            If record_all Then
+                tokens.push(TokenRecord {
+                    kind: TokenKind::Punctuator,
+                    start: start,
+                    stop: pos,
+                    has_error: false,
+                    unterminated: false
+                })
+            End If
+            allow_regex = ch != ')' && ch != ']'
+        Else
+            Dim start: usize = pos
+            seen_code_on_line = true
+            pos += 1
+            token_count += 1
+            fault_count += 1
+            checksum = mix_hash(checksum, 99, start, pos)
+            If record_all Then
+                tokens.push(TokenRecord {
+                    kind: TokenKind::Invalid,
+                    start: start,
+                    stop: pos,
+                    has_error: true,
+                    unterminated: false
+                })
+                faults.push(ScanFault {
+                    kind: ScanFaultKind::UnexpectedChar,
+                    start: start,
+                    stop: pos
+                })
+            End If
+            allow_regex = true
+        End If
+    End While
+
+    token_count += 1
+    checksum = mix_hash(checksum, 0, total, total)
+    If record_all Then
+        tokens.push(TokenRecord {
+            kind: TokenKind::Eof,
+            start: total,
+            stop: total,
+            has_error: false,
+            unterminated: false
+        })
+    End If
+
+    Return ScanResult {
+        tokens: tokens,
+        comments: comments,
+        faults: faults,
+        token_count: token_count,
+        comment_count: comment_count,
+        fault_count: fault_count,
+        checksum: checksum
+    }
+End Function

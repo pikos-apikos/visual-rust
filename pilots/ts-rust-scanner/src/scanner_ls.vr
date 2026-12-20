@@ -1,0 +1,66 @@
+/// Public scanner driver entrypoints.
+
+Use super::comment_ranges::extract_comments
+Use super::scanner_p1::scan_tokens
+Use super::scanner_p2::rescan_jsx_text
+Use super::scanner_p2::rescan_slash_token
+Use super::scanner_p2::rescan_template_continuation
+Use super::token_kinds::CommentRange
+Use super::token_kinds::LanguageVariant
+Use super::token_kinds::ScanFault
+Use super::token_kinds::ScanResult
+Use super::token_kinds::TokenRecord
+
+Public Function scan_source(source: Borrow str, variant: LanguageVariant) Returns ScanResult
+    Dim chars: Vec Of char = source.chars().collect()
+    Using Borrow slice = chars
+        Return scan_tokens(slice, variant, true)
+    End Using
+End Function
+
+Public Function scan_source_fast(
+    chars: Borrow [char],
+    variant: LanguageVariant
+) Returns ScanResult
+    Return scan_tokens(chars, variant, false)
+End Function
+
+Public Function extract_comment_ranges(
+    source: Borrow str
+) Returns (Vec Of CommentRange, Vec Of ScanFault)
+    Dim chars: Vec Of char = source.chars().collect()
+    Using Borrow slice = chars
+        Return extract_comments(slice)
+    End Using
+End Function
+
+Public Function rescan_slash(
+    source: Borrow str,
+    start: usize
+) Returns (TokenRecord, Option Of ScanFault)
+    Dim chars: Vec Of char = source.chars().collect()
+    Using Borrow slice = chars
+        Return rescan_slash_token(slice, start)
+    End Using
+End Function
+
+Public Function rescan_template(
+    source: Borrow str,
+    start: usize
+) Returns (TokenRecord, Option Of ScanFault)
+    Dim chars: Vec Of char = source.chars().collect()
+    Using Borrow slice = chars
+        Return rescan_template_continuation(slice, start)
+    End Using
+End Function
+
+Public Function rescan_jsx(
+    source: Borrow str,
+    start: usize,
+    variant: LanguageVariant
+) Returns Option Of TokenRecord
+    Dim chars: Vec Of char = source.chars().collect()
+    Using Borrow slice = chars
+        Return rescan_jsx_text(slice, start, variant)
+    End Using
+End Function

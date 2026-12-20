@@ -1,0 +1,124 @@
+/// Leading and trailing comment range extraction for // and /* */ comments.
+
+Use super::token_kinds::CommentAttachment
+Use super::token_kinds::CommentKind
+Use super::token_kinds::CommentRange
+Use super::token_kinds::ScanFault
+Use super::token_kinds::ScanFaultKind
+Use super::unicode_properties::is_line_break_char
+Use super::unicode_properties::is_whitespace_char
+
+Public Function scan_single_line_comment(chars: Borrow [char], start: usize) Returns usize
+    Dim total: usize = chars.len()
+    Dim Mutable pos: usize = start + 2
+    While pos < total && !is_line_break_char(chars[pos])
+        pos += 1
+    End While
+    Return pos
+End Function
+
+Public Function scan_multi_line_comment(chars: Borrow [char], start: usize) Returns (usize, bool)
+    Dim total: usize = chars.len()
+    Dim Mutable pos: usize = start + 2
+    Dim Mutable closed: bool = false
+    While pos < total && !closed
+        If chars[pos] == '*' && pos + 1 < total && chars[pos + 1] == '/' Then
+            pos += 2
+            closed = true
+        Else
+            pos += 1
+        End If
+    End While
+    Return (pos, closed)
+End Function
+
+Public Function extract_comments(
+    chars: Borrow [char]
+) Returns (Vec Of CommentRange, Vec Of ScanFault)
+    Dim total: usize = chars.len()
+    Dim Mutable pos: usize = 0
+    Dim Mutable seen_code_on_line: bool = false
+    Dim Mutable comments: Vec Of CommentRange = Vec::new()
+    Dim Mutable faults: Vec Of ScanFault = Vec::new()
+
+    While pos < total
+        Dim ch: char = chars[pos]
+        If is_line_break_char(ch) Then
+            seen_code_on_line = false
+            pos += 1
+        Else If is_whitespace_char(ch) Then
+            pos += 1
+        Else If ch == '/' && pos + 1 < total && chars[pos + 1] == '/' Then
+            Dim stop: usize = scan_single_line_comment(chars, pos)
+            Dim attachment = CommentAttachment::Leading
+            If seen_code_on_line Then
+                comments.push(CommentRange {
+                    kind: CommentKind::SingleLine,
+                    attachment: CommentAttachment::Trailing,
+                    start: pos,
+                    stop: stop,
+                    unterminated: false
+                })
+            Else
+                comments.push(CommentRange {
+                    kind: CommentKind::SingleLine,
+                    attachment: attachment,
+                    start: pos,
+                    stop: stop,
+                    unterminated: false
+                })
+            End If
+            pos = stop
+        Else If ch == '/' && pos + 1 < total && chars[pos + 1] == '*' Then
+            Dim (stop, closed) = scan_multi_line_comment(chars, pos)
+            If seen_code_on_line Then
+                comments.push(CommentRange {
+                    kind: CommentKind::MultiLine,
+                    attachment: CommentAttachment::Trailing,
+                    start: pos,
+                    stop: stop,
+                    unterminated: !closed
+                })
+            Else
+                comments.push(CommentRange {
+                    kind: CommentKind::MultiLine,
+                    attachment: CommentAttachment::Leading,
+                    start: pos,
+                    stop: stop,
+                    unterminated: !closed
+                })
+            End If
+            If !closed Then
+                faults.push(ScanFault {
+                    kind: ScanFaultKind::UnterminatedComment,
+                    start: pos,
+                    stop: stop
+                })
+            End If
+            pos = stop
+        Else If ch == '"' || ch == '\'' || ch == '`' Then
+            seen_code_on_line = true
+            Dim quote: char = ch
+            pos += 1
+            Dim Mutable closed: bool = false
+            While pos < total && !closed
+                Dim c: char = chars[pos]
+                If c == '\\' && pos + 1 < total Then
+                    pos += 2
+                Else If c == quote Then
+                    pos += 1
+                    closed = true
+                Else If quote != '`' && is_line_break_char(c) Then
+                    closed = true
+                Else
+                    pos += 1
+                End If
+            End While
+        Else
+            seen_code_on_line = true
+            pos += 1
+        End If
+    End While
+
+    Return (comments, faults)
+End Function

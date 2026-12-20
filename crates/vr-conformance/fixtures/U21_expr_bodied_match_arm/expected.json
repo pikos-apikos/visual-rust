@@ -1,0 +1,10 @@
+{
+  "id": "U21",
+  "category": "C13_real_world_ts_rust_fail_closed",
+  "description": "Fail-closed VR3001 on expression-bodied match arm (ts-rust pilot)",
+  "kind": "negative_unlower",
+  "expected_verdict": "fail_closed_unlower",
+  "expected_code": "VR3001",
+  "expected_token": "x",
+  "error_class": "expr_bodied_match_arm"
+}

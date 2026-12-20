@@ -1,0 +1,10 @@
+{
+  "id": "U22",
+  "category": "C13_real_world_ts_rust_fail_closed",
+  "description": "Fail-closed VR3001 on pub(super) visibility (ts-rust pilot)",
+  "kind": "negative_unlower",
+  "expected_verdict": "fail_closed_unlower",
+  "expected_code": "VR3001",
+  "expected_token": "super",
+  "error_class": "pub_super_visibility"
+}

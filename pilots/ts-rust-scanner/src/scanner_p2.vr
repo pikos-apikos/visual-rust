@@ -1,0 +1,139 @@
+/// Context-sensitive rescanning helpers for regex slashes, template continuations,
+/// and JSX text segments per LanguageVariant.
+
+Use super::regexp::scan_regex_literal
+Use super::token_kinds::LanguageVariant
+Use super::token_kinds::ScanFault
+Use super::token_kinds::ScanFaultKind
+Use super::token_kinds::TokenKind
+Use super::token_kinds::TokenRecord
+
+Public Function rescan_slash_token(
+    chars: Borrow [char],
+    start: usize
+) Returns (TokenRecord, Option Of ScanFault)
+    Dim total: usize = chars.len()
+    If start >= total || chars[start] != '/' Then
+        Dim rec = TokenRecord {
+            kind: TokenKind::Invalid,
+            start: start,
+            stop: start,
+            has_error: true,
+            unterminated: false
+        }
+        Return (rec, None)
+    End If
+
+    Dim (stop, closed) = scan_regex_literal(chars, start)
+    If closed Then
+        Dim rec = TokenRecord {
+            kind: TokenKind::Regex,
+            start: start,
+            stop: stop,
+            has_error: false,
+            unterminated: false
+        }
+        Return (rec, None)
+    End If
+
+    Dim rec = TokenRecord {
+        kind: TokenKind::Invalid,
+        start: start,
+        stop: stop,
+        has_error: true,
+        unterminated: true
+    }
+    Dim fault = ScanFault {
+        kind: ScanFaultKind::UnterminatedRegex,
+        start: start,
+        stop: stop
+    }
+    Return (rec, Some(fault))
+End Function
+
+Public Function rescan_template_continuation(
+    chars: Borrow [char],
+    start: usize
+) Returns (TokenRecord, Option Of ScanFault)
+    Dim total: usize = chars.len()
+    If start >= total || chars[start] != '}' Then
+        Dim rec = TokenRecord {
+            kind: TokenKind::Invalid,
+            start: start,
+            stop: start,
+            has_error: true,
+            unterminated: false
+        }
+        Return (rec, None)
+    End If
+
+    Dim Mutable pos: usize = start + 1
+    Dim Mutable closed: bool = false
+    While pos < total && !closed
+        Dim c: char = chars[pos]
+        If c == '\\' && pos + 1 < total Then
+            pos += 2
+        Else If c == '`' Then
+            pos += 1
+            closed = true
+        Else If c == '$' && pos + 1 < total && chars[pos + 1] == '{' Then
+            pos += 2
+            closed = true
+        Else
+            pos += 1
+        End If
+    End While
+
+    If closed Then
+        Dim rec = TokenRecord {
+            kind: TokenKind::Template,
+            start: start,
+            stop: pos,
+            has_error: false,
+            unterminated: false
+        }
+        Return (rec, None)
+    End If
+
+    Dim rec = TokenRecord {
+        kind: TokenKind::Invalid,
+        start: start,
+        stop: pos,
+        has_error: true,
+        unterminated: true
+    }
+    Dim fault = ScanFault {
+        kind: ScanFaultKind::UnterminatedTemplate,
+        start: start,
+        stop: pos
+    }
+    Return (rec, Some(fault))
+End Function
+
+Public Function rescan_jsx_text(
+    chars: Borrow [char],
+    start: usize,
+    variant: LanguageVariant
+) Returns Option Of TokenRecord
+    If !variant.is_jsx() Then
+        Return None
+    End If
+    Dim total: usize = chars.len()
+    If start >= total Then
+        Return None
+    End If
+    Dim Mutable pos: usize = start
+    While pos < total && chars[pos] != '<' && chars[pos] != '{'
+        pos += 1
+    End While
+    If pos == start Then
+        Return None
+    End If
+    Return Some(TokenRecord {
+        kind: TokenKind::JsxText,
+        start: start,
+        stop: pos,
+        has_error: false,
+        unterminated: false
+    })
+End Function

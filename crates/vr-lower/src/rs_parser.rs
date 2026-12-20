@@ -202,6 +202,14 @@ impl RsParser {
         true
     }
 
+    fn check_lifetime(&mut self, name: &str, span: Span) -> bool {
+        if name == "_" {
+            self.unsupported("anonymous lifetime `'_` is not supported", span);
+            return false;
+        }
+        true
+    }
+
     fn expect_ident_raw(&mut self, ctx: &str) -> Option<(String, Span)> {
         match self.peek().clone() {
             RsTokenKind::Ident(s) => {
@@ -562,6 +570,9 @@ impl RsParser {
             match self.peek().clone() {
                 RsTokenKind::Lifetime(lt) => {
                     let sp = self.bump().span;
+                    if !self.check_lifetime(&lt, sp) {
+                        return None;
+                    }
                     params.push(GenericParam::Lifetime { name: lt, span: sp });
                 }
                 RsTokenKind::Ident(name) => {
@@ -617,9 +628,15 @@ impl RsParser {
             }
             if let RsTokenKind::Lifetime(longer) = self.peek().clone() {
                 let lspan = self.bump().span;
+                if !self.check_lifetime(&longer, lspan) {
+                    return None;
+                }
                 self.expect_tok(&RsTokenKind::Colon, ":")?;
                 if let RsTokenKind::Lifetime(shorter) = self.peek().clone() {
                     let sspan = self.bump().span;
+                    if !self.check_lifetime(&shorter, sspan) {
+                        return None;
+                    }
                     end = sspan;
                     predicates.push(WherePredicate::LifetimeOutlives {
                         longer,
@@ -634,6 +651,9 @@ impl RsParser {
                 self.expect_tok(&RsTokenKind::Colon, ":")?;
                 if let RsTokenKind::Lifetime(lt) = self.peek().clone() {
                     let lspan = self.bump().span;
+                    if !self.check_lifetime(&lt, lspan) {
+                        return None;
+                    }
                     end = lspan;
                     predicates.push(WherePredicate::TypeOutlives {
                         target,
@@ -648,6 +668,9 @@ impl RsParser {
                     while self.eat(&RsTokenKind::Plus).is_some() {
                         if let RsTokenKind::Lifetime(lt) = self.peek().clone() {
                             let lspan = self.bump().span;
+                            if !self.check_lifetime(&lt, lspan) {
+                                return None;
+                            }
                             end = lspan;
                             predicates.push(WherePredicate::TypeOutlives {
                                 target: target.clone(),
@@ -1518,11 +1541,17 @@ impl RsParser {
         }
         if let RsTokenKind::Lifetime(lt) = self.peek().clone() {
             let sp = self.bump().span;
+            if !self.check_lifetime(&lt, sp) {
+                return None;
+            }
             return Some(TypeExpr::Lifetime { name: lt, span: sp });
         }
         if self.eat(&RsTokenKind::Amp).is_some() {
             let lifetime = if let RsTokenKind::Lifetime(lt) = self.peek().clone() {
-                self.bump();
+                let lspan = self.bump().span;
+                if !self.check_lifetime(&lt, lspan) {
+                    return None;
+                }
                 Some(lt)
             } else {
                 None
@@ -1895,6 +1924,11 @@ impl RsParser {
     fn parse_binary(&mut self, min_prec: u8, allow_struct_lit: bool) -> Option<Expr> {
         let start = self.peek_span();
         let mut lhs = self.parse_unary(allow_struct_lit)?;
+        if self.at_kw("as") {
+            let sp = self.bump().span;
+            self.unsupported("`as` casts are not supported", sp);
+            return None;
+        }
         while let Some((op, prec)) = peek_rs_binary_op(self.peek()) {
             if prec < min_prec {
                 break;

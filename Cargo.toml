@@ -7,6 +7,8 @@ members = [
     "crates/vr-cli",
     "crates/vr-bench",
     "crates/vr-conformance",
+    "pilots/ts-rust-scanner",
+    "pilots/ts-rust-scanner-bench",
 ]
 
 [workspace.package]

@@ -1,0 +1,255 @@
+-- allium: 3
+-- TypeScript Scanner Pilot Specification (Authoritative Visual Rust Modules)
+
+entity TsScannerDriver {
+    name: String
+}
+
+value TsScannerSpan {
+    start_pos: Integer
+    stop_pos: Integer
+    is_valid: start_pos >= 0 and stop_pos >= start_pos
+}
+
+entity TsScannerRun {
+    driver: TsScannerDriver
+    source_digest: String
+    source_len: Integer
+    language_variant: standard | jsx
+    status: scanning | completed
+
+    cursor_pos: Integer
+    eof_emitted: Boolean
+    stream_digest: String when status = completed
+
+    tokens: TsScannerToken with run = this
+    comments: TsScannerCommentRange with run = this
+    faults: TsScannerFault with run = this
+    rescans: TsScannerRescan with run = this
+
+    transitions status {
+        scanning -> completed
+        terminal: completed
+    }
+}
+
+entity TsScannerToken {
+    run: TsScannerRun
+    seq_index: Integer
+    kind: identifier | numeric | string_lit | template | regex | jsx_tag | jsx_text | punctuator | invalid | eof
+    span: TsScannerSpan
+    has_error: Boolean
+    unterminated: Boolean
+}
+
+entity TsScannerCommentRange {
+    run: TsScannerRun
+    kind: single_line | multi_line
+    attachment: leading | trailing
+    span: TsScannerSpan
+    unterminated: Boolean
+}
+
+entity TsScannerFault {
+    run: TsScannerRun
+    kind: unterminated_comment | unterminated_string | unterminated_template | unterminated_regex | unexpected_char
+    span: TsScannerSpan
+    recoverable: Boolean
+}
+
+entity TsScannerRescan {
+    run: TsScannerRun
+    mode: slash_regex | template_continuation | jsx_text
+    span: TsScannerSpan
+    allowed_in_variant: Boolean
+}
+
+contract TsScannerDeterminism {
+    scan_stream_digest: (source_digest: String, variant: String) -> String
+
+    @invariant DeterministicStream
+        -- Identical input bytes and language variant produce identical token, comment, and fault streams.
+
+    @invariant MonotonicTokenSpans
+        -- Emitted token spans stay within [0, source_len] and advance cursor_pos monotonically.
+
+    @invariant ZeroOpaquePassthrough
+        -- Authoritative .vr scanner modules lower directly to Rust with zero OpaqueAttr or OpaqueMacro nodes.
+}
+
+rule CreateTsScannerRun {
+    when: TsScannerStarted(driver, source_digest, source_len, language_variant)
+    requires: source_len >= 0
+    ensures: TsScannerRun.created(
+        driver: driver,
+        source_digest: source_digest,
+        source_len: source_len,
+        language_variant: language_variant,
+        status: scanning,
+        cursor_pos: 0,
+        eof_emitted: false
+    )
+}
+
+rule AppendTsScannerToken {
+    when: TsScannerEmitsToken(run, seq_index, kind, span, has_error, unterminated)
+    requires: run.status = scanning
+    requires: seq_index >= 0
+    requires: span.is_valid
+    requires: span.start_pos >= run.cursor_pos
+    requires: span.stop_pos <= run.source_len
+    requires: kind != eof
+    ensures: TsScannerToken.created(
+        run: run,
+        seq_index: seq_index,
+        kind: kind,
+        span: span,
+        has_error: has_error,
+        unterminated: unterminated
+    )
+    ensures: run.cursor_pos = span.stop_pos
+}
+
+rule RecordTsScannerComment {
+    when: TsScannerRecordsComment(run, kind, attachment, span, unterminated)
+    requires: run.status = scanning
+    requires: span.is_valid
+    requires: span.stop_pos <= run.source_len
+    requires: not (kind = single_line and unterminated = true)
+    ensures: TsScannerCommentRange.created(
+        run: run,
+        kind: kind,
+        attachment: attachment,
+        span: span,
+        unterminated: unterminated
+    )
+}
+
+rule RecordTsScannerFault {
+    when: TsScannerRecordsFault(run, kind, span)
+    requires: run.status = scanning
+    requires: span.is_valid
+    requires: span.stop_pos <= run.source_len
+    ensures: TsScannerFault.created(
+        run: run,
+        kind: kind,
+        span: span,
+        recoverable: true
+    )
+}
+
+rule RecordTsScannerRescan {
+    when: TsScannerPerformsRescan(run, mode, span)
+    requires: run.status = scanning
+    requires: span.is_valid
+    requires: span.stop_pos <= run.source_len
+    requires: (mode = jsx_text implies run.language_variant = jsx)
+    ensures: TsScannerRescan.created(
+        run: run,
+        mode: mode,
+        span: span,
+        allowed_in_variant: true
+    )
+}
+
+rule CompleteTsScannerRun {
+    when: TsScannerCompletes(run, eof_seq_index, stream_digest)
+    requires: run.status = scanning
+    requires: eof_seq_index >= 0
+    requires: run.cursor_pos <= run.source_len
+    ensures: TsScannerToken.created(
+        run: run,
+        seq_index: eof_seq_index,
+        kind: eof,
+        span: TsScannerSpan { start_pos: run.source_len, stop_pos: run.source_len },
+        has_error: false,
+        unterminated: false
+    )
+    ensures: run.cursor_pos = run.source_len
+    ensures: run.eof_emitted = true
+    ensures: run.stream_digest = stream_digest
+    ensures: run.status = completed
+}
+
+invariant TsScannerTokenSpanValid {
+    for t in TsScannerTokens:
+        t.span.is_valid and t.span.stop_pos <= t.run.source_len and t.seq_index >= 0
+}
+
+invariant TsScannerCommentSpanValid {
+    for c in TsScannerCommentRanges:
+        c.span.is_valid and c.span.stop_pos <= c.run.source_len and not (c.kind = single_line and c.unterminated = true)
+}
+
+invariant TsScannerFaultsRecoverable {
+    for f in TsScannerFaults:
+        f.span.is_valid and f.span.stop_pos <= f.run.source_len and f.recoverable = true
+}
+
+invariant TsScannerRescanContextMatrix {
+    for r in TsScannerRescans:
+        r.allowed_in_variant = true and (r.mode = jsx_text implies r.run.language_variant = jsx)
+}
+
+invariant TsScannerCompletedHasEof {
+    for r in TsScannerRuns:
+        r.status = completed implies (r.eof_emitted = true and r.cursor_pos = r.source_len)
+}
+
+invariant TsScannerDeterministicDigest {
+    for a in TsScannerRuns:
+        for b in TsScannerRuns:
+            (a.status = completed and b.status = completed and a.source_digest = b.source_digest and a.language_variant = b.language_variant)
+                implies a.stream_digest = b.stream_digest
+}
+
+surface TsScannerBoundary {
+    facing driver: TsScannerDriver
+
+    context run: TsScannerRun where driver = driver
+
+    exposes:
+        run.driver.name
+        run.source_digest
+        run.source_len
+        run.language_variant
+        run.status
+        run.cursor_pos
+        run.eof_emitted
+        run.stream_digest when run.status = completed
+        for t in run.tokens:
+            t.seq_index
+            t.kind
+            t.span
+            t.has_error
+            t.unterminated
+        for c in run.comments:
+            c.kind
+            c.attachment
+            c.span
+            c.unterminated
+        for f in run.faults:
+            f.kind
+            f.span
+            f.recoverable
+        for r in run.rescans:
+            r.mode
+            r.span
+            r.allowed_in_variant
+
+    provides:
+        TsScannerStarted(driver, source_digest, source_len, language_variant)
+        TsScannerEmitsToken(run, seq_index, kind, span, has_error, unterminated)
+            when run.status = scanning
+        TsScannerRecordsComment(run, kind, attachment, span, unterminated)
+            when run.status = scanning
+        TsScannerRecordsFault(run, kind, span)
+            when run.status = scanning
+        TsScannerPerformsRescan(run, mode, span)
+            when run.status = scanning
+        TsScannerCompletes(run, eof_seq_index, stream_digest)
+            when run.status = scanning
+
+    contracts:
+        fulfils TsScannerDeterminism
+}

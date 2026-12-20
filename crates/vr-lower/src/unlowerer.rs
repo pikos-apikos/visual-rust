@@ -279,4 +279,35 @@ End Function
                 if diagnostics[0].code.as_deref() == Some("VR3001")
         ));
     }
+
+    #[test]
+    fn rejects_anonymous_lifetime_in_borrow_and_type_positions() {
+        let rs = "pub fn anon(x: &'_ i32) -> &i32 { return x; }\n";
+        let ast_res = Unlowerer::new().unlower_to_ast(rs);
+        let str_res = Unlowerer::new().unlower(rs);
+        assert!(ast_res.is_err());
+        assert!(str_res.is_err());
+        if let Err(UnlowerError { diagnostics }) = str_res {
+            assert_eq!(diagnostics[0].code.as_deref(), Some("VR3001"));
+            assert!(diagnostics[0].message.contains("anonymous lifetime"));
+            let sp = diagnostics[0].spans[0].span;
+            assert_eq!(rs.get(sp.start..sp.end), Some("'_"));
+        }
+    }
+
+    #[test]
+    fn rejects_as_casts_in_expressions_while_preserving_use_alias() {
+        let rs = "pub fn widen(b: u8) -> i32 { return b as i32; }\n";
+        let res = Unlowerer::new().unlower(rs);
+        assert!(res.is_err());
+        if let Err(UnlowerError { diagnostics }) = res {
+            assert_eq!(diagnostics[0].code.as_deref(), Some("VR3001"));
+            assert!(diagnostics[0].message.contains("`as` casts"));
+            let sp = diagnostics[0].spans[0].span;
+            assert_eq!(rs.get(sp.start..sp.end), Some("as"));
+        }
+
+        let valid_use = "use std::collections::HashMap as Map;\n";
+        assert!(Unlowerer::new().unlower(valid_use).is_ok());
+    }
 }

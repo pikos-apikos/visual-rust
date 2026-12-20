@@ -1,0 +1,22 @@
+[package]
+name = "ts-rust-scanner-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Reproducible audit, differential conformance, and ABBA benchmark runner for the Visual Rust TypeScript scanner pilot"
+
+[lints]
+workspace = true
+
+[dependencies]
+ts-rust-scanner = { path = "../ts-rust-scanner", features = ["reference-baseline"] }
+vr-conformance = { path = "../../crates/vr-conformance" }
+vr-lower = { path = "../../crates/vr-lower" }
+vr-spans = { path = "../../crates/vr-spans" }
+vr-syntax = { path = "../../crates/vr-syntax" }
+
+[[bin]]
+name = "vr-pilot-ts"
+path = "src/main.rs"

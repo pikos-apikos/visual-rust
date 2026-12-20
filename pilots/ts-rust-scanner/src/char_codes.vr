@@ -1,0 +1,76 @@
+/// Character code predicates and deterministic FNV-add checksum helpers.
+
+Public Function is_ascii_ws(ch: char) Returns bool
+    Return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'
+End Function
+
+Public Function is_line_break(ch: char) Returns bool
+    Return ch == '\n' || ch == '\r'
+End Function
+
+Public Function is_ascii_digit(ch: char) Returns bool
+    Return ch >= '0' && ch <= '9'
+End Function
+
+Public Function is_hex_digit(ch: char) Returns bool
+    Return (ch >= '0' && ch <= '9') ||
+        (ch >= 'a' && ch <= 'f') ||
+        (ch >= 'A' && ch <= 'F')
+End Function
+
+Public Function is_ascii_ident_start(ch: char) Returns bool
+    Return ch == '_' ||
+        ch == '$' ||
+        (ch >= 'a' && ch <= 'z') ||
+        (ch >= 'A' && ch <= 'Z')
+End Function
+
+Public Function is_ascii_ident_part(ch: char) Returns bool
+    Return is_ascii_ident_start(ch) || is_ascii_digit(ch)
+End Function
+
+Public Function is_regex_flag(ch: char) Returns bool
+    Return ch == 'g' ||
+        ch == 'i' ||
+        ch == 'm' ||
+        ch == 's' ||
+        ch == 'u' ||
+        ch == 'y' ||
+        ch == 'd' ||
+        ch == 'v'
+End Function
+
+Public Function is_single_punctuator(ch: char) Returns bool
+    Return ch == '(' ||
+        ch == ')' ||
+        ch == '{' ||
+        ch == '}' ||
+        ch == '[' ||
+        ch == ']' ||
+        ch == ';' ||
+        ch == ',' ||
+        ch == '.' ||
+        ch == ':' ||
+        ch == '?' ||
+        ch == '+' ||
+        ch == '-' ||
+        ch == '*' ||
+        ch == '/' ||
+        ch == '%' ||
+        ch == '=' ||
+        ch == '<' ||
+        ch == '>' ||
+        ch == '!' ||
+        ch == '&' ||
+        ch == '|' ||
+        ch == '^' ||
+        ch == '~'
+End Function
+
+Public Function mix_hash(state: u64, kind: u32, start: usize, stop: usize) Returns u64
+    Dim Mutable h: u64 = state
+    h = h.wrapping_mul(1099511628211).wrapping_add(u64::from(kind))
+    h = h.wrapping_mul(1099511628211).wrapping_add(u64::try_from(start).unwrap_or(0))
+    h = h.wrapping_mul(1099511628211).wrapping_add(u64::try_from(stop).unwrap_or(0))
+    Return h
+End Function
