@@ -1,0 +1,8 @@
+{
+  "id": "P07",
+  "category": "C06_async_await_drop_send",
+  "description": "Async cancellation drop order: unpolled dropped future vs polled completion",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}

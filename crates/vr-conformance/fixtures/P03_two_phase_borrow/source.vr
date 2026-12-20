@@ -1,0 +1,9 @@
+Sub main()
+    Dim Mutable items: Vec Of usize = Vec::new()
+    items.push(items.len())
+    Using Borrow Mutable out = items
+        out.push(out.len())
+        out.push(out.len())
+    End Using
+    println!("{:?}", items)
+End Sub

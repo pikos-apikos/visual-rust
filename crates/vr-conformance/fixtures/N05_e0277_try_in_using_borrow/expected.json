@@ -1,0 +1,16 @@
+{
+  "id": "N05",
+  "category": "C04_early_return_try_control_flow",
+  "description": "E0277: ? conversion failure inside Using Borrow Mutable",
+  "kind": "negative_compile",
+  "expected_verdict": "compile_reject_match",
+  "expected_code": "E0277",
+  "allow_codeless_error": null,
+  "error_class": "try_operator_incompatible_return",
+  "expected_line": 4,
+  "expected_col": 18,
+  "expected_anchor": "?",
+  "expect_macro_note": false,
+  "expect_opaque_segment": false,
+  "expect_suggestion_suppressed": false
+}

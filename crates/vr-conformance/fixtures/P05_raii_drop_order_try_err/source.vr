@@ -1,0 +1,26 @@
+Struct Guard
+    label: Borrow Lifetime static str
+End Struct
+
+Impl Drop For Guard
+    Sub drop(Borrow Mutable self)
+        println!("drop:{}", self.label)
+    End Sub
+End Impl
+
+Function fail_step() Returns Result Of (), String
+    Return Err(String::from("boom"))
+End Function
+
+Function main() Returns Result Of (), String
+    Dim outer = Guard { label: "outer" }
+    Dim Mutable log: Vec Of i32 = Vec::new()
+    Using Borrow Mutable out = log
+        Dim inner = Guard { label: "inner" }
+        out.push(1)
+        Dim _ = inner.label
+        fail_step()?
+    End Using
+    Dim _ = outer.label
+    Return Ok(())
+End Function

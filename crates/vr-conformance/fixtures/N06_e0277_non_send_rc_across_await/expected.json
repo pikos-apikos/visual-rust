@@ -1,0 +1,17 @@
+{
+  "id": "N06",
+  "category": "C06_async_await_drop_send",
+  "description": "E0277: non-Send Rc<i32> held across .await checked by require_send",
+  "kind": "negative_compile",
+  "expected_verdict": "compile_reject_match",
+  "expected_code": "E0277",
+  "allow_codeless_error": "future cannot be sent between threads safely",
+  "codeless_error_tag": "future_not_send",
+  "error_class": "non_send_across_await",
+  "expected_line": 20,
+  "expected_col": null,
+  "expected_anchor": "not_send()",
+  "expect_macro_note": false,
+  "expect_opaque_segment": false,
+  "expect_suggestion_suppressed": false
+}

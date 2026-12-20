@@ -1,0 +1,30 @@
+Function longest Of Lifetime a, T(
+    first: Borrow Lifetime a T,
+    second: Borrow Lifetime a T
+) Returns Borrow Lifetime a T
+    Where T Implements PartialOrd, T Outlives Lifetime a
+    If first >= second Then
+        Return first
+    Else
+        Return second
+    End If
+End Function
+
+Function unwrap_nested(v: Option Of (Result Of i32, String)) Returns i32
+    Match v
+        Case Some(Ok(n))
+            Return n
+        Case Some(Err(_))
+            Return -1
+        Case None
+            Return 0
+    End Match
+End Function
+
+Sub main()
+    Dim top = longest(Borrow 14, Borrow 99)
+    Dim a = unwrap_nested(Some(Ok(*top)))
+    Dim b = unwrap_nested(Some(Err(String::from("e"))))
+    Dim c = unwrap_nested(None)
+    println!("{} {} {}", a, b, c)
+End Sub

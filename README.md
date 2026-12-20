@@ -173,12 +173,15 @@ cargo run -p vr-bench -- prompt --task ac_01_channel_worker --lang vr
 
 > **Scope Disclaimer:** The conformance suite produces adversarial differential regression evidence over 30 curated fixtures. It is **not** a formal verification proof, is strictly separate from the `vr-bench` empirical LLM benchmark, and makes no claims regarding unimplemented contract syntax (`Requires`/`Ensures`/`Invariant`).
 
+All fixtures live as standalone files under `crates/vr-conformance/fixtures/` (`source.vr`, `reference.rs`, `expected.json`) and are auto-discovered at runtime. Category `C08_utf8_multibyte_spans` (`P09`, `N07`) intentionally stores real multibyte UTF-8 bytes in its standalone `source.vr` and `reference.rs` files on disk, while all Rust source code, docs, `expected.json` manifests, and non-C08 fixtures remain pure ASCII. See [crates/vr-conformance/fixtures/README.md](crates/vr-conformance/fixtures/README.md) for the `expected.json` schema and instructions to add new fixtures without modifying runner code.
+
 ```bash
 # Run conformance unit and 30-fixture end-to-end tests
 cargo test -p vr-conformance
 
 # Run the CLI gate directly (exits 0 iff all 30/30 fixtures pass)
 cargo run -p vr-conformance -- run
+cargo run -p vr-conformance -- run --fixtures-dir path/to/custom/fixtures
 cargo run -p vr-conformance -- run --json
 cargo run -p vr-conformance -- run --markdown target/vr-conformance-report.md
 ```

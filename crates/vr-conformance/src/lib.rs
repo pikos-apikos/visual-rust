@@ -8,9 +8,9 @@ pub mod sha256;
 
 use std::fs;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use crate::fixtures::FIXTURES;
+use crate::fixtures::{default_fixtures_dir, load_fixtures_from_dir};
 use crate::oracle::evaluate_fixture;
 use crate::report::ConformanceReport;
 use crate::runner::rustc_version;
@@ -19,21 +19,31 @@ pub const EXIT_OK: i32 = 0;
 pub const EXIT_FAILURE: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 
-/// Runs all 30 adversarial differential conformance fixtures against local `rustc`.
+/// Runs all auto-discovered conformance fixtures from the default fixtures directory.
 ///
 /// # Errors
-/// Returns an error if `rustc --version` cannot be invoked.
+/// Returns an error if fixture discovery fails or `rustc --version` cannot be invoked.
 pub fn run_all_fixtures() -> Result<ConformanceReport, String> {
+    run_fixtures_in_dir(&default_fixtures_dir())
+}
+
+/// Runs all auto-discovered conformance fixtures from `fixtures_dir`.
+///
+/// # Errors
+/// Returns an error if fixture discovery fails or `rustc --version` cannot be invoked.
+pub fn run_fixtures_in_dir(fixtures_dir: &Path) -> Result<ConformanceReport, String> {
+    let loaded = load_fixtures_from_dir(fixtures_dir)?;
     let ver = rustc_version()?;
-    let receipts = FIXTURES
+    let receipts = loaded
         .iter()
         .map(|fixture| evaluate_fixture(fixture, &ver))
         .collect();
-    Ok(ConformanceReport::from_receipts(ver, receipts))
+    Ok(ConformanceReport::from_receipts(ver, &loaded, receipts))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RunArgs {
+    fixtures_dir: Option<PathBuf>,
     json: bool,
     markdown_path: Option<PathBuf>,
 }
@@ -48,11 +58,19 @@ fn parse_args(args: &[String]) -> Result<Option<RunArgs>, String> {
         other => return Err(format!("unknown subcommand `{other}` (expected `run`)")),
     }
 
+    let mut fixtures_dir: Option<PathBuf> = None;
     let mut json = false;
     let mut markdown_path: Option<PathBuf> = None;
     let mut idx = 1usize;
     while idx < args.len() {
         match args[idx].as_str() {
+            "--fixtures-dir" => {
+                let Some(path) = args.get(idx + 1) else {
+                    return Err(String::from("--fixtures-dir requires a directory path"));
+                };
+                fixtures_dir = Some(PathBuf::from(path));
+                idx += 2;
+            }
             "--json" => {
                 json = true;
                 idx += 1;
@@ -70,6 +88,7 @@ fn parse_args(args: &[String]) -> Result<Option<RunArgs>, String> {
     }
 
     Ok(Some(RunArgs {
+        fixtures_dir,
         json,
         markdown_path,
     }))
@@ -78,12 +97,13 @@ fn parse_args(args: &[String]) -> Result<Option<RunArgs>, String> {
 fn print_usage<W: std::io::Write>(mut out: W) {
     let _ = writeln!(
         out,
-        "Usage: vr-conformance run [--json] [--markdown <path>]\n\n\
+        "Usage: vr-conformance run [--fixtures-dir <dir>] [--json] [--markdown <path>]\n\n\
          Adversarial differential conformance gate for Visual Rust (.vr <-> .rs).\n\n\
          Options:\n  \
-           --json              Emit deterministic JSON report to stdout\n  \
-           --markdown <path>   Write pure-ASCII Markdown report to <path>\n  \
-           -h, --help          Show this help message"
+           --fixtures-dir <dir>  Load fixtures from <dir> instead of default fixtures/\n  \
+           --json                Emit deterministic JSON report to stdout\n  \
+           --markdown <path>     Write pure-ASCII Markdown report to <path>\n  \
+           -h, --help            Show this help message"
     );
 }
 
@@ -103,7 +123,8 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
     };
 
-    let report = match run_all_fixtures() {
+    let target_dir = parsed.fixtures_dir.unwrap_or_else(default_fixtures_dir);
+    let report = match run_fixtures_in_dir(&target_dir) {
         Ok(rep) => rep,
         Err(err) => {
             let _ = writeln!(std::io::stderr(), "error: {err}");
@@ -171,29 +192,38 @@ pub fn run_cli(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::Path;
 
     use vr_spans::{
         DiagnosticLevel, RustcDiagnostic, RustcSpan, SPAN_MAP_SCHEMA_VERSION, SegmentKind, SpanMap,
         SpanMapHeader, SpanSegment, map_rustc_diagnostic_for_file,
     };
 
-    use crate::fixtures::{FIXTURES, FixtureKind};
-    use crate::{EXIT_OK, EXIT_USAGE, run_all_fixtures, run_cli};
+    use crate::fixtures::{FixtureKind, default_fixtures_dir, load_fixtures_from_dir};
+    use crate::runner::TempWorkspace;
+    use crate::{EXIT_OK, EXIT_USAGE, run_all_fixtures, run_cli, run_fixtures_in_dir};
 
     #[test]
     fn fixture_taxonomy_counts_and_categories_match_contract() {
-        assert_eq!(FIXTURES.len(), 30);
+        let loaded_res = load_fixtures_from_dir(&default_fixtures_dir());
+        assert!(loaded_res.is_ok(), "discovery failed: {loaded_res:?}");
+        let Ok(loaded) = loaded_res else {
+            return;
+        };
 
-        let mut ids = HashSet::new();
-        let mut categories = HashSet::new();
+        assert!(loaded.len() >= 30);
+
+        let mut ids = BTreeSet::new();
+        let mut categories = BTreeSet::new();
         let mut pos = 0usize;
         let mut neg_compile = 0usize;
         let mut neg_unlower = 0usize;
 
-        for f in FIXTURES {
-            assert!(ids.insert(f.id), "duplicate fixture id {}", f.id);
-            categories.insert(f.category);
+        for f in &loaded {
+            assert!(ids.insert(f.id.as_str()), "duplicate fixture id {}", f.id);
+            categories.insert(f.category.as_str());
             match f.kind {
                 FixtureKind::Positive { .. } => pos += 1,
                 FixtureKind::NegativeCompile { .. } => neg_compile += 1,
@@ -201,45 +231,128 @@ mod tests {
             }
         }
 
-        assert_eq!(pos, 11);
-        assert_eq!(neg_compile, 8);
-        assert_eq!(neg_unlower, 11);
-        assert_eq!(categories.len(), 12);
+        assert!(pos >= 11);
+        assert!(neg_compile >= 8);
+        assert!(neg_unlower >= 11);
+        assert!(neg_compile + neg_unlower >= 15);
+        assert!(categories.len() >= 12);
     }
 
     #[test]
-    fn utf8_fixtures_materialize_multibyte_characters_at_runtime() {
-        let mut found_p09 = false;
-        let mut found_n07 = false;
-        for f in FIXTURES {
-            if f.id == "P09"
-                && let FixtureKind::Positive {
-                    vr_source,
-                    rs_source,
-                    ..
-                } = f.kind
-            {
-                assert!(!vr_source.is_ascii());
-                assert!(!rs_source.is_ascii());
-                assert!(vr_source.contains('\u{6F22}'));
-                assert!(vr_source.contains('\u{1F600}'));
-                found_p09 = true;
-            }
-            if f.id == "N07"
-                && let FixtureKind::NegativeCompile {
-                    vr_source,
-                    rs_source,
-                    ..
-                } = f.kind
-            {
-                assert!(!vr_source.is_ascii());
-                assert!(!rs_source.is_ascii());
-                assert!(vr_source.contains('\u{00E9}'));
-                found_n07 = true;
+    fn disk_c08_fixtures_contain_real_utf8_and_non_c08_and_src_are_ascii() {
+        let dir = default_fixtures_dir();
+        let loaded_res = load_fixtures_from_dir(&dir);
+        assert!(loaded_res.is_ok(), "discovery failed: {loaded_res:?}");
+        let Ok(loaded) = loaded_res else {
+            return;
+        };
+
+        let mut c08_count = 0usize;
+        for f in &loaded {
+            let fdir = dir.join(&f.dir_name);
+            let exp_bytes = fs::read(fdir.join("expected.json")).unwrap_or_default();
+            assert!(
+                exp_bytes.is_ascii(),
+                "expected.json in {} must be pure ASCII",
+                f.dir_name
+            );
+
+            let is_c08 = f.category == "C08_utf8_multibyte_spans";
+            if is_c08 {
+                c08_count += 1;
+                let vr_bytes = fs::read(fdir.join("source.vr")).unwrap_or_default();
+                let rs_bytes = fs::read(fdir.join("reference.rs")).unwrap_or_default();
+                assert!(
+                    !vr_bytes.is_ascii(),
+                    "C08 fixture {} source.vr must contain real multibyte UTF-8 on disk",
+                    f.dir_name
+                );
+                assert!(
+                    !rs_bytes.is_ascii(),
+                    "C08 fixture {} reference.rs must contain real multibyte UTF-8 on disk",
+                    f.dir_name
+                );
+            } else {
+                let rs_bytes = fs::read(fdir.join("reference.rs")).unwrap_or_default();
+                assert!(
+                    rs_bytes.is_ascii(),
+                    "non-C08 fixture {} reference.rs must be pure ASCII",
+                    f.dir_name
+                );
+                let vr_path = fdir.join("source.vr");
+                if vr_path.exists() {
+                    let vr_bytes = fs::read(&vr_path).unwrap_or_default();
+                    assert!(
+                        vr_bytes.is_ascii(),
+                        "non-C08 fixture {} source.vr must be pure ASCII",
+                        f.dir_name
+                    );
+                }
             }
         }
-        assert!(found_p09);
-        assert!(found_n07);
+        assert!(c08_count >= 2);
+
+        // Verify all Rust source files in vr-conformance/src are pure ASCII.
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        if let Ok(entries) = fs::read_dir(&src_dir) {
+            for entry in entries.flatten() {
+                if entry.path().extension().and_then(|e| e.to_str()) == Some("rs") {
+                    let bytes = fs::read(entry.path()).unwrap_or_default();
+                    assert!(
+                        bytes.is_ascii(),
+                        "source file {} must be pure ASCII",
+                        entry.path().display()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn auto_discovers_synthetic_fixture_in_custom_fixtures_dir_without_code_changes() {
+        let ws_res = TempWorkspace::new("vr_conf_autodiscover");
+        assert!(ws_res.is_ok());
+        let Ok(ws) = ws_res else {
+            return;
+        };
+
+        let synth = ws.path().join("P99_synthetic_addition");
+        assert!(fs::create_dir_all(&synth).is_ok());
+        assert!(
+            fs::write(
+                synth.join("source.vr"),
+                "Sub main()\n    Dim total: i32 = 20 + 22\n    println!(\"{}\", total)\nEnd Sub\n",
+            )
+            .is_ok()
+        );
+        assert!(
+            fs::write(
+                synth.join("reference.rs"),
+                "fn main() {\n    let total: i32 = 20 + 22;\n    println!(\"{}\", total);\n}\n",
+            )
+            .is_ok()
+        );
+        assert!(
+            fs::write(
+                synth.join("expected.json"),
+                "{\n  \"id\": \"P99\",\n  \"category\": \"C99_synthetic_autodiscovery\",\n  \"description\": \"Synthetic auto-discovered fixture\",\n  \"kind\": \"positive\",\n  \"expected_verdict\": \"compile_run_match\",\n  \"expected_exit_code\": 0\n}\n",
+            )
+            .is_ok()
+        );
+
+        let report_res = run_fixtures_in_dir(ws.path());
+        assert!(
+            report_res.is_ok(),
+            "custom fixtures-dir run failed: {report_res:?}"
+        );
+        let Ok(report) = report_res else {
+            return;
+        };
+        assert!(report.all_passed);
+        assert_eq!(report.fixture_count, 1);
+        assert_eq!(report.receipts[0].fixture_id, "P99");
+        assert_eq!(report.receipts[0].category, "C99_synthetic_autodiscovery");
+        assert!(report.receipts[0].passed());
     }
 
     #[test]
@@ -254,7 +367,6 @@ mod tests {
             rs_len: rs.len(),
         };
 
-        // 1. Single identical Copied segment -> suggestion retained.
         let map_copied = SpanMap::new(
             header.clone(),
             vec![SpanSegment {
@@ -295,7 +407,6 @@ mod tests {
             "single identical Copied segment must retain suggestion"
         );
 
-        // 2. Opaque segment -> suggestion dropped and opaque note added.
         let map_opaque = SpanMap::new(
             header.clone(),
             vec![SpanSegment {
@@ -316,7 +427,6 @@ mod tests {
         assert!(mapped_opaque.spans[0].suggestion.is_none());
         assert!(!mapped_opaque.notes.is_empty());
 
-        // 3. Rewritten segment -> suggestion dropped.
         let map_rewritten = SpanMap::new(
             header,
             vec![SpanSegment {
@@ -345,7 +455,139 @@ mod tests {
     }
 
     #[test]
-    fn full_30_fixture_adversarial_conformance_gate_passes() {
+    fn fail_closed_loader_rejects_malformed_manifests_and_invalid_layouts() {
+        // 1. Missing expected.json
+        if let Ok(ws) = TempWorkspace::new("vr_conf_neg_missing_json") {
+            let d = ws.path().join("P01_missing");
+            assert!(fs::create_dir_all(&d).is_ok());
+            assert!(fs::write(d.join("reference.rs"), "fn main() {}\n").is_ok());
+            assert!(load_fixtures_from_dir(ws.path()).is_err());
+        }
+
+        // 2. Missing reference.rs
+        if let Ok(ws) = TempWorkspace::new("vr_conf_neg_missing_rs") {
+            let d = ws.path().join("P01_missing_rs");
+            assert!(fs::create_dir_all(&d).is_ok());
+            assert!(fs::write(d.join("source.vr"), "Sub main()\nEnd Sub\n").is_ok());
+            assert!(
+                fs::write(
+                    d.join("expected.json"),
+                    "{\"id\":\"P01\",\"category\":\"C01\",\"description\":\"d\",\"kind\":\"positive\",\"expected_verdict\":\"compile_run_match\",\"expected_exit_code\":0}\n",
+                )
+                .is_ok()
+            );
+            assert!(load_fixtures_from_dir(ws.path()).is_err());
+        }
+
+        // 3. Missing source.vr on positive fixture
+        if let Ok(ws) = TempWorkspace::new("vr_conf_neg_missing_vr") {
+            let d = ws.path().join("P01_missing_vr");
+            assert!(fs::create_dir_all(&d).is_ok());
+            assert!(fs::write(d.join("reference.rs"), "fn main() {}\n").is_ok());
+            assert!(
+                fs::write(
+                    d.join("expected.json"),
+                    "{\"id\":\"P01\",\"category\":\"C01\",\"description\":\"d\",\"kind\":\"positive\",\"expected_verdict\":\"compile_run_match\",\"expected_exit_code\":0}\n",
+                )
+                .is_ok()
+            );
+            assert!(load_fixtures_from_dir(ws.path()).is_err());
+        }
+
+        // 4. Malformed JSON and over-deep JSON nesting
+        if let Ok(ws) = TempWorkspace::new("vr_conf_neg_bad_json") {
+            let d = ws.path().join("U01_bad");
+            assert!(fs::create_dir_all(&d).is_ok());
+            assert!(fs::write(d.join("reference.rs"), "unsafe fn f() {}\n").is_ok());
+            assert!(fs::write(d.join("expected.json"), "{ not valid json").is_ok());
+            assert!(load_fixtures_from_dir(ws.path()).is_err());
+
+            let deep = format!("{}{}", "[".repeat(80), "]".repeat(80));
+            assert!(fs::write(d.join("expected.json"), deep).is_ok());
+            assert!(load_fixtures_from_dir(ws.path()).is_err());
+        }
+
+        // 5. Duplicate fixture IDs
+        if let Ok(ws) = TempWorkspace::new("vr_conf_neg_dup_id") {
+            for name in ["U01_a", "U01_b"] {
+                let d = ws.path().join(name);
+                assert!(fs::create_dir_all(&d).is_ok());
+                assert!(fs::write(d.join("reference.rs"), "unsafe fn f() {}\n").is_ok());
+                assert!(
+                    fs::write(
+                        d.join("expected.json"),
+                        "{\"id\":\"U01\",\"category\":\"C11\",\"description\":\"d\",\"kind\":\"negative_unlower\",\"expected_verdict\":\"fail_closed_unlower\",\"expected_code\":\"VR3001\",\"expected_token\":\"unsafe\",\"error_class\":\"unsupported_unsafe\"}\n",
+                    )
+                    .is_ok()
+                );
+            }
+            assert!(load_fixtures_from_dir(ws.path()).is_err());
+        }
+
+        // 6. Unexpected source.vr on negative_unlower
+        if let Ok(ws) = TempWorkspace::new("vr_conf_neg_unexpected_vr") {
+            let d = ws.path().join("U01_extra_vr");
+            assert!(fs::create_dir_all(&d).is_ok());
+            assert!(fs::write(d.join("reference.rs"), "unsafe fn f() {}\n").is_ok());
+            assert!(fs::write(d.join("source.vr"), "Sub main()\nEnd Sub\n").is_ok());
+            assert!(
+                fs::write(
+                    d.join("expected.json"),
+                    "{\"id\":\"U01\",\"category\":\"C11\",\"description\":\"d\",\"kind\":\"negative_unlower\",\"expected_verdict\":\"fail_closed_unlower\",\"expected_code\":\"VR3001\",\"expected_token\":\"unsafe\",\"error_class\":\"unsupported_unsafe\"}\n",
+                )
+                .is_ok()
+            );
+            assert!(load_fixtures_from_dir(ws.path()).is_err());
+        }
+
+        // 7. Non-ASCII expected.json
+        if let Ok(ws) = TempWorkspace::new("vr_conf_neg_non_ascii_json") {
+            let d = ws.path().join("U01_non_ascii");
+            assert!(fs::create_dir_all(&d).is_ok());
+            assert!(fs::write(d.join("reference.rs"), "unsafe fn f() {}\n").is_ok());
+            assert!(
+                fs::write(
+                    d.join("expected.json"),
+                    "{\"id\":\"U01\",\"category\":\"C11\",\"description\":\"caf\u{00E9}\",\"kind\":\"negative_unlower\",\"expected_verdict\":\"fail_closed_unlower\",\"expected_code\":\"VR3001\",\"expected_token\":\"unsafe\",\"error_class\":\"unsupported_unsafe\"}\n",
+                )
+                .is_ok()
+            );
+            assert!(load_fixtures_from_dir(ws.path()).is_err());
+        }
+
+        // 8. Invalid/mismatched expected_verdict and empty required string
+        if let Ok(ws) = TempWorkspace::new("vr_conf_neg_bad_verdict") {
+            let d = ws.path().join("U01_bad_verdict");
+            assert!(fs::create_dir_all(&d).is_ok());
+            assert!(fs::write(d.join("reference.rs"), "unsafe fn f() {}\n").is_ok());
+            assert!(
+                fs::write(
+                    d.join("expected.json"),
+                    "{\"id\":\"U01\",\"category\":\"C11\",\"description\":\"d\",\"kind\":\"negative_unlower\",\"expected_verdict\":\"bogus_verdict\",\"expected_code\":\"VR3001\",\"expected_token\":\"unsafe\",\"error_class\":\"unsupported_unsafe\"}\n",
+                )
+                .is_ok()
+            );
+            assert!(load_fixtures_from_dir(ws.path()).is_err());
+
+            assert!(
+                fs::write(
+                    d.join("expected.json"),
+                    "{\"id\":\"\",\"category\":\"C11\",\"description\":\"d\",\"kind\":\"negative_unlower\",\"expected_verdict\":\"fail_closed_unlower\",\"expected_code\":\"VR3001\",\"expected_token\":\"unsafe\",\"error_class\":\"unsupported_unsafe\"}\n",
+                )
+                .is_ok()
+            );
+            assert!(load_fixtures_from_dir(ws.path()).is_err());
+        }
+    }
+
+    #[test]
+    fn full_default_corpus_adversarial_conformance_gate_passes() {
+        let loaded_res = load_fixtures_from_dir(&default_fixtures_dir());
+        assert!(loaded_res.is_ok(), "discovery failed: {loaded_res:?}");
+        let Ok(loaded) = loaded_res else {
+            return;
+        };
+
         let report_res = run_all_fixtures();
         assert!(
             report_res.is_ok(),
@@ -370,8 +612,9 @@ mod tests {
         }
 
         assert!(report.all_passed);
-        assert_eq!(report.fixture_count, 30);
-        assert_eq!(report.passed_count(), 30);
+        assert!(report.fixture_count >= 30);
+        assert_eq!(report.fixture_count, loaded.len());
+        assert_eq!(report.passed_count(), loaded.len());
 
         let json1 = report.to_json();
         let json2 = report.to_json();

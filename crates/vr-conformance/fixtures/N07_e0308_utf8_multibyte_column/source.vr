@@ -1,0 +1,4 @@
+Public Sub bad_utf8()
+    Dim 漢字: i32 = "café"
+    Dim _ = 漢字
+End Sub

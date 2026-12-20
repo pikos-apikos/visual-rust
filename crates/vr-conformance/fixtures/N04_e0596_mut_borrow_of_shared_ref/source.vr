@@ -1,0 +1,5 @@
+Public Sub bad_reborrow(x: Borrow i32)
+    Using Borrow Mutable m = *x
+        *m += 1
+    End Using
+End Sub

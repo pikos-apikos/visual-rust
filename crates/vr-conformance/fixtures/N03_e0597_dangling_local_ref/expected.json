@@ -1,0 +1,16 @@
+{
+  "id": "N03",
+  "category": "C01_borrow_scope_aliasing",
+  "description": "E0597: dangling reference to local stored into outer lifetime parameter",
+  "kind": "negative_compile",
+  "expected_verdict": "compile_reject_match",
+  "expected_code": "E0597",
+  "allow_codeless_error": null,
+  "error_class": "dangling_local_reference",
+  "expected_line": 3,
+  "expected_col": null,
+  "expected_anchor": "local",
+  "expect_macro_note": false,
+  "expect_opaque_segment": false,
+  "expect_suggestion_suppressed": false
+}

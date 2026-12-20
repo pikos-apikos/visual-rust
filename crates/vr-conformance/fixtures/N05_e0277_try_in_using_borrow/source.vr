@@ -1,0 +1,8 @@
+Public Function bad_try(x: Result Of i32, i32) Returns i32
+    Dim Mutable buf: Vec Of i32 = Vec::new()
+    Using Borrow Mutable out = buf
+        Dim v = x?
+        out.push(v)
+    End Using
+    Return 0
+End Function

@@ -1,0 +1,8 @@
+{
+  "id": "P05",
+  "category": "C05_raii_drop_order",
+  "description": "RAII Drop order across nested Using scopes and ? Err propagation from main",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 1
+}

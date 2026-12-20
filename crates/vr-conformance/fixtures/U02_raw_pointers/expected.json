@@ -1,0 +1,10 @@
+{
+  "id": "U02",
+  "category": "C11_unsupported_rust_fail_closed",
+  "description": "Fail-closed VR3001 on *const / *mut raw pointers",
+  "kind": "negative_unlower",
+  "expected_verdict": "fail_closed_unlower",
+  "expected_code": "VR3001",
+  "expected_token": "*",
+  "error_class": "unsupported_raw_pointer"
+}

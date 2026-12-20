@@ -1,0 +1,7 @@
+Public Sub bad_double_mut()
+    Dim Mutable v: Vec Of i32 = Vec::new()
+    Dim m1 = Borrow Mutable v
+    Dim m2 = Borrow Mutable v
+    m1.push(1)
+    m2.push(2)
+End Sub

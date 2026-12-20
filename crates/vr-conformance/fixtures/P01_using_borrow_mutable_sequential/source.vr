@@ -1,0 +1,12 @@
+Sub main()
+    Dim Mutable values: Vec Of i64 = Vec::new()
+    Using Borrow Mutable w1 = values
+        w1.push(10)
+    End Using
+    Using Borrow Mutable w2 = values
+        w2.push(25)
+    End Using
+    Using Borrow view = values
+        println!("len={} sum={}", view.len(), view[0] + view[1])
+    End Using
+End Sub

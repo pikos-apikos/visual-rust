@@ -1,0 +1,8 @@
+{
+  "id": "P02",
+  "category": "C02_reborrow_nll",
+  "description": "Nested Using Borrow Mutable reborrow (*outer) and lifetime shortening",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}

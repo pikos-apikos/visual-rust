@@ -1,0 +1,22 @@
+#[derive(Debug)]
+Enum Kind
+    Alpha
+    Beta(i32)
+End Enum
+
+Sub main()
+    Dim x: i32 = 2
+    Dim x: i32 = x + 3
+    Dim vec: Vec Of i32 = vec![x, x * 2]
+    Dim kind = Kind::Beta(vec[1])
+    Dim Mutable payload: i32 = 0
+    Match kind
+        Case Kind::Alpha
+            payload += 1
+        Case Kind::Beta(n)
+            payload += n
+    End Match
+    Dim format: String = format!("{}:{}", payload, vec[0])
+    println!("{} {:?}", format, Kind::Alpha)
+    std::mem::drop(format)
+End Sub

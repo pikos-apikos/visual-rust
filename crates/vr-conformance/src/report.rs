@@ -1,6 +1,7 @@
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use crate::fixtures::{FIXTURES, FixtureKind};
+use crate::fixtures::{Fixture, FixtureKind};
 use crate::oracle::{FixtureReceipt, MappedSpanEvidence, SpanEvidence};
 
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
@@ -20,11 +21,15 @@ pub struct ConformanceReport {
 
 impl ConformanceReport {
     #[must_use]
-    pub fn from_receipts(rustc_version: String, receipts: Vec<FixtureReceipt>) -> Self {
+    pub fn from_receipts(
+        rustc_version: String,
+        fixtures: &[Fixture],
+        receipts: Vec<FixtureReceipt>,
+    ) -> Self {
         let mut positive_count = 0usize;
         let mut negative_compile_count = 0usize;
         let mut negative_unlower_count = 0usize;
-        for f in FIXTURES {
+        for f in fixtures {
             match f.kind {
                 FixtureKind::Positive { .. } => positive_count += 1,
                 FixtureKind::NegativeCompile { .. } => negative_compile_count += 1,
@@ -92,12 +97,17 @@ impl ConformanceReport {
     pub fn to_markdown(&self) -> String {
         let mut out = String::with_capacity(4096);
         out.push_str("# Visual Rust Adversarial Differential Conformance Report\n\n");
-        out.push_str(
+        let categories: BTreeSet<&str> =
+            self.receipts.iter().map(|r| r.category.as_str()).collect();
+        let _ = writeln!(
+            out,
             "> **Scope Disclaimer:** This report provides adversarial differential regression \
-             evidence over 30 curated paired `.vr`/`.rs` fixtures across 12 language-surface \
+             evidence over {} curated paired `.vr`/`.rs` fixtures across {} language-surface \
              categories. It is **not** a formal verification proof, **not** an LLM benchmark \
              (see `vr-bench` for empirical model benchmarks), and makes no claims regarding \
-             unimplemented contract syntax (`Requires`/`Ensures`/`Invariant`).\n\n",
+             unimplemented contract syntax (`Requires`/`Ensures`/`Invariant`).\n",
+            self.fixture_count,
+            categories.len(),
         );
 
         let status_label = if self.all_passed { "PASS" } else { "FAIL" };

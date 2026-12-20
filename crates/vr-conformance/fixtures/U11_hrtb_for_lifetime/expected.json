@@ -1,0 +1,10 @@
+{
+  "id": "U11",
+  "category": "C10_generics_lifetimes_hrtb",
+  "description": "Fail-closed VR3001 on HRTB where for<'a> F: Fn(&'a str) -> &'a str",
+  "kind": "negative_unlower",
+  "expected_verdict": "fail_closed_unlower",
+  "expected_code": "VR3001",
+  "expected_token": "for",
+  "error_class": "unsupported_hrtb"
+}

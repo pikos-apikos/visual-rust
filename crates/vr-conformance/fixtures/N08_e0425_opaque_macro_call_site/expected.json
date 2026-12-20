@@ -1,0 +1,16 @@
+{
+  "id": "N08",
+  "category": "C09_macro_expansion_diagnostics",
+  "description": "E0425 inside opaque println! maps to call site with macro note and no suggestion",
+  "kind": "negative_compile",
+  "expected_verdict": "compile_reject_match",
+  "expected_code": "E0425",
+  "allow_codeless_error": null,
+  "error_class": "macro_expansion_unresolved_ident",
+  "expected_line": 3,
+  "expected_col": 5,
+  "expected_anchor": "println!(\"{}\", vlaue)",
+  "expect_macro_note": true,
+  "expect_opaque_segment": true,
+  "expect_suggestion_suppressed": true
+}

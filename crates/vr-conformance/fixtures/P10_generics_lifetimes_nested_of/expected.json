@@ -1,0 +1,8 @@
+{
+  "id": "P10",
+  "category": "C10_generics_lifetimes_hrtb",
+  "description": "Generic lifetime+Where bounds and parenthesized nested Option Of (Result Of i32, String)",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}

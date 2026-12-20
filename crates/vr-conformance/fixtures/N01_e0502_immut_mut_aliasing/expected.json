@@ -1,0 +1,16 @@
+{
+  "id": "N01",
+  "category": "C01_borrow_scope_aliasing",
+  "description": "E0502: immutable borrow live while mutable borrow occurs",
+  "kind": "negative_compile",
+  "expected_verdict": "compile_reject_match",
+  "expected_code": "E0502",
+  "allow_codeless_error": null,
+  "error_class": "borrow_aliasing_immut_mut",
+  "expected_line": 4,
+  "expected_col": 5,
+  "expected_anchor": "v",
+  "expect_macro_note": false,
+  "expect_opaque_segment": false,
+  "expect_suggestion_suppressed": false
+}

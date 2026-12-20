@@ -1,0 +1,16 @@
+{
+  "id": "N02",
+  "category": "C01_borrow_scope_aliasing",
+  "description": "E0499: two simultaneous Borrow Mutable borrows",
+  "kind": "negative_compile",
+  "expected_verdict": "compile_reject_match",
+  "expected_code": "E0499",
+  "allow_codeless_error": null,
+  "error_class": "borrow_double_mutable",
+  "expected_line": 4,
+  "expected_col": null,
+  "expected_anchor": "v",
+  "expect_macro_note": false,
+  "expect_opaque_segment": false,
+  "expect_suggestion_suppressed": false
+}

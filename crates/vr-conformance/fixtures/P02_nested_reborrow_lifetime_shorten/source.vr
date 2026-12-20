@@ -1,0 +1,19 @@
+Function shorten Of Lifetime a, Lifetime b(
+    x: Borrow Lifetime a i32
+) Returns Borrow Lifetime b i32
+    Where Lifetime a Outlives Lifetime b
+    Return x
+End Function
+
+Sub main()
+    Dim Mutable value: i32 = 10
+    Using Borrow Mutable outer = value
+        *outer += 5
+        Using Borrow Mutable inner = *outer
+            *inner += 7
+        End Using
+        *outer += 3
+    End Using
+    Dim r = shorten(Borrow value)
+    println!("val={}", *r)
+End Sub

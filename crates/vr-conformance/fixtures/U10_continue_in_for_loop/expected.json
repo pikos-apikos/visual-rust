@@ -1,0 +1,10 @@
+{
+  "id": "U10",
+  "category": "C04_early_return_try_control_flow",
+  "description": "Fail-closed VR3001 on continue inside for loop",
+  "kind": "negative_unlower",
+  "expected_verdict": "fail_closed_unlower",
+  "expected_code": "VR3001",
+  "expected_token": "continue",
+  "error_class": "unsupported_continue"
+}

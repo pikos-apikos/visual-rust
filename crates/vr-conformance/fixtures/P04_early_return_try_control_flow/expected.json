@@ -1,0 +1,8 @@
+{
+  "id": "P04",
+  "category": "C04_early_return_try_control_flow",
+  "description": "Nested For/Match/Using Borrow Mutable with early Return and ? propagation",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}

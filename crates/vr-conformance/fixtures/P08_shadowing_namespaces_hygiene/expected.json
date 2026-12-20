@@ -1,0 +1,8 @@
+{
+  "id": "P08",
+  "category": "C07_shadowing_namespaces_hygiene",
+  "description": "Shadowing, value/macro namespace separation (vec/format vs vec!/format!), explicit drop",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}

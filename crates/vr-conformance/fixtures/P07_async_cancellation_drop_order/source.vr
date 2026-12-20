@@ -1,0 +1,43 @@
+Use std::future::Future
+Use std::task::Context
+Use std::task::Poll
+Use std::task::Waker
+
+Struct DropTag
+    name: Borrow Lifetime static str
+End Struct
+
+Impl Drop For DropTag
+    Sub drop(Borrow Mutable self)
+        println!("tag:{}", self.name)
+    End Sub
+End Impl
+
+Function block_on Of F(fut: F) Returns F.Output
+    Where F Implements Future
+    Dim waker = Waker::noop()
+    Dim Mutable cx = Context::from_waker(waker)
+    Dim Mutable pinned = std::pin::pin!(fut)
+    Dim Mutable polls: usize = 0
+    While polls < 1000
+        Match pinned.as_mut().poll(Borrow Mutable cx)
+            Case Poll::Ready(val)
+                Return val
+            Case Poll::Pending
+                polls += 1
+        End Match
+    End While
+    panic!("future did not complete")
+End Function
+
+Async Function tracked(tag: DropTag) Returns i32
+    println!("polled:{}", tag.name)
+    Return 42
+End Function
+
+Sub main()
+    Dim unpolled = tracked(DropTag { name: "cancelled" })
+    std::mem::drop(unpolled)
+    Dim done = block_on(tracked(DropTag { name: "completed" }))
+    println!("done={}", done)
+End Sub

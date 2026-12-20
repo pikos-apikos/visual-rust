@@ -1,0 +1,21 @@
+Use std::future::Future
+Use std::rc::Rc
+
+Function require_send Of F(fut: F) Returns F
+    Where F Implements Future + Send
+    Return fut
+End Function
+
+Async Function noop() Returns i32
+    Return 1
+End Function
+
+Async Function not_send() Returns i32
+    Dim rc = Rc::new(7)
+    Dim v = noop().await
+    Return *rc + v
+End Function
+
+Public Sub check_send()
+    Dim _ = require_send(not_send())
+End Sub

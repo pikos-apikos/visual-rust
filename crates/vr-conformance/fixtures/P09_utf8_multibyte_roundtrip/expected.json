@@ -1,0 +1,8 @@
+{
+  "id": "P09",
+  "category": "C08_utf8_multibyte_spans",
+  "description": "Materialized UTF-8 identifiers and multibyte string literals preserved across round-trip",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}

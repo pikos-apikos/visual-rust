@@ -1,0 +1,16 @@
+{
+  "id": "N07",
+  "category": "C08_utf8_multibyte_spans",
+  "description": "E0308: multibyte UTF-8 line verifying exact 1-based Unicode-scalar column mapping",
+  "kind": "negative_compile",
+  "expected_verdict": "compile_reject_match",
+  "expected_code": "E0308",
+  "allow_codeless_error": null,
+  "error_class": "utf8_multibyte_type_mismatch",
+  "expected_line": 2,
+  "expected_col": 19,
+  "expected_anchor": "\"caf\u00e9\"",
+  "expect_macro_note": false,
+  "expect_opaque_segment": false,
+  "expect_suggestion_suppressed": false
+}

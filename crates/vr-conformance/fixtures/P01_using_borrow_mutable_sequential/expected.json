@@ -1,0 +1,8 @@
+{
+  "id": "P01",
+  "category": "C01_borrow_scope_aliasing",
+  "description": "Sequential Using Borrow Mutable scopes followed by Using Borrow read",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}

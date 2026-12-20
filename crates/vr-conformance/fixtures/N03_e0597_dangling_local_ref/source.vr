@@ -1,0 +1,4 @@
+Public Sub dangling Of Lifetime a(slot: Borrow Mutable Option Of (Borrow Lifetime a i32))
+    Dim local: i32 = 42
+    *slot = Some(Borrow local)
+End Sub

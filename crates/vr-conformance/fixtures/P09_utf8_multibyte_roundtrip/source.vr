@@ -1,0 +1,4 @@
+Sub main()
+    Dim 漢字: Borrow Lifetime static str = "café 漢字 😀"
+    println!("chars={} bytes={}", 漢字.chars().count(), 漢字.len())
+End Sub

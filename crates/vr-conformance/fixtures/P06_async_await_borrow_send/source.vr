@@ -1,0 +1,42 @@
+Use std::future::Future
+Use std::task::Context
+Use std::task::Poll
+Use std::task::Waker
+
+Function block_on Of F(fut: F) Returns F.Output
+    Where F Implements Future
+    Dim waker = Waker::noop()
+    Dim Mutable cx = Context::from_waker(waker)
+    Dim Mutable pinned = std::pin::pin!(fut)
+    Dim Mutable polls: usize = 0
+    While polls < 1000
+        Match pinned.as_mut().poll(Borrow Mutable cx)
+            Case Poll::Ready(val)
+                Return val
+            Case Poll::Pending
+                polls += 1
+        End Match
+    End While
+    panic!("future did not complete")
+End Function
+
+Function require_send Of F(fut: F) Returns F
+    Where F Implements Future + Send
+    Return fut
+End Function
+
+Async Function step(x: i32) Returns i32
+    Return x + 1
+End Function
+
+Async Function compute(base: Borrow i32) Returns i32
+    Dim a = step(*base).await
+    Dim b = step(*base + a).await
+    Return b
+End Function
+
+Sub main()
+    Dim seed: i32 = 10
+    Dim res = block_on(require_send(compute(Borrow seed)))
+    println!("async={}", res)
+End Sub

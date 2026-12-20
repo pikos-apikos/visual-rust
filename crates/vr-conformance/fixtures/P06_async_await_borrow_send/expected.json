@@ -1,0 +1,8 @@
+{
+  "id": "P06",
+  "category": "C06_async_await_drop_send",
+  "description": "Safe std-only block_on with Async Function borrowing across .await and Send bound",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}

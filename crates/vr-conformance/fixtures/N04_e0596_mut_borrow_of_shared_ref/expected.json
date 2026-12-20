@@ -1,0 +1,16 @@
+{
+  "id": "N04",
+  "category": "C02_reborrow_nll",
+  "description": "E0596: Using Borrow Mutable through shared Borrow i32",
+  "kind": "negative_compile",
+  "expected_verdict": "compile_reject_match",
+  "expected_code": "E0596",
+  "allow_codeless_error": null,
+  "error_class": "mutable_borrow_of_shared_ref",
+  "expected_line": 2,
+  "expected_col": null,
+  "expected_anchor": "x",
+  "expect_macro_note": false,
+  "expect_opaque_segment": false,
+  "expect_suggestion_suppressed": false
+}

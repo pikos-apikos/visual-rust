@@ -1,0 +1,8 @@
+{
+  "id": "P11",
+  "category": "C12_formatter_roundtrip_stability",
+  "description": "Omnibus runnable fixture: docs, attrs, Struct/Enum/Trait/Impl, struct-lit If, ranges, closures, Using Borrow, async trait",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}

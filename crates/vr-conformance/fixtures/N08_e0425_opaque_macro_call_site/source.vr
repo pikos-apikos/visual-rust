@@ -1,0 +1,5 @@
+Public Sub bad_macro()
+    Dim value: i32 = 1
+    println!("{}", vlaue)
+    Dim _ = value
+End Sub

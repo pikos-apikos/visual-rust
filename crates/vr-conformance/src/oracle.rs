@@ -77,38 +77,66 @@ impl FixtureReceipt {
 /// Evaluates a single fixture against the differential conformance oracle.
 #[must_use]
 pub fn evaluate_fixture(fixture: &Fixture, rustc_ver: &str) -> FixtureReceipt {
-    match fixture.kind {
+    match &fixture.kind {
         FixtureKind::Positive {
             vr_source,
             rs_source,
+            expected_verdict,
             expected_exit_code,
-        } => evaluate_positive(fixture, vr_source, rs_source, expected_exit_code, rustc_ver),
+        } => evaluate_positive(
+            fixture,
+            vr_source,
+            rs_source,
+            expected_verdict,
+            *expected_exit_code,
+            rustc_ver,
+        ),
         FixtureKind::NegativeCompile {
             vr_source,
             rs_source,
+            expected_verdict,
             expected_code,
+            allow_codeless_error,
+            codeless_error_tag,
             error_class,
             expected_line,
             expected_col,
             expected_anchor,
-            expect_macro_opaque,
+            expect_macro_note,
+            expect_opaque_segment,
+            expect_suggestion_suppressed,
         } => evaluate_negative_compile(
             fixture,
             vr_source,
             rs_source,
+            expected_verdict,
             expected_code,
+            allow_codeless_error.as_deref(),
+            codeless_error_tag.as_deref(),
             error_class,
-            expected_line,
-            expected_col,
+            *expected_line,
+            *expected_col,
             expected_anchor,
-            expect_macro_opaque,
+            *expect_macro_note,
+            *expect_opaque_segment,
+            *expect_suggestion_suppressed,
             rustc_ver,
         ),
         FixtureKind::NegativeUnlower {
             rs_source,
+            expected_verdict,
+            expected_code,
             expected_token,
             error_class,
-        } => evaluate_negative_unlower(fixture, rs_source, expected_token, error_class, rustc_ver),
+        } => evaluate_negative_unlower(
+            fixture,
+            rs_source,
+            expected_verdict,
+            expected_code,
+            expected_token,
+            error_class,
+            rustc_ver,
+        ),
     }
 }
 
@@ -144,6 +172,7 @@ fn evaluate_positive(
     fixture: &Fixture,
     vr_source: &str,
     rs_source: &str,
+    expected_verdict: &str,
     expected_exit_code: i32,
     rustc_ver: &str,
 ) -> FixtureReceipt {
@@ -177,7 +206,7 @@ fn evaluate_positive(
         Err(detail) => {
             return FixtureReceipt {
                 fixture_id: fixture.id.to_string(),
-                category: fixture.category.as_str().to_string(),
+                category: fixture.category.clone(),
                 expected_verdict: VERDICT_POSITIVE_PASS.to_string(),
                 actual_verdict: String::from("vr_pipeline_error"),
                 rs_sha256: rs_hash,
@@ -236,7 +265,7 @@ fn evaluate_positive(
         Err(detail) => {
             return FixtureReceipt {
                 fixture_id: fixture.id.to_string(),
-                category: fixture.category.as_str().to_string(),
+                category: fixture.category.clone(),
                 expected_verdict: VERDICT_POSITIVE_PASS.to_string(),
                 actual_verdict: String::from("workspace_error"),
                 rs_sha256: rs_hash,
@@ -412,9 +441,9 @@ fn evaluate_positive(
     };
 
     FixtureReceipt {
-        fixture_id: fixture.id.to_string(),
-        category: fixture.category.as_str().to_string(),
-        expected_verdict: VERDICT_POSITIVE_PASS.to_string(),
+        fixture_id: fixture.id.clone(),
+        category: fixture.category.clone(),
+        expected_verdict: expected_verdict.to_string(),
         actual_verdict: if all_invariants {
             VERDICT_POSITIVE_PASS.to_string()
         } else {
@@ -441,7 +470,7 @@ fn positive_failure(
 ) -> FixtureReceipt {
     FixtureReceipt {
         fixture_id: fixture.id.to_string(),
-        category: fixture.category.as_str().to_string(),
+        category: fixture.category.clone(),
         expected_verdict: VERDICT_POSITIVE_PASS.to_string(),
         actual_verdict: verdict.to_string(),
         rs_sha256: rs_hash,
@@ -459,12 +488,17 @@ fn evaluate_negative_compile(
     fixture: &Fixture,
     vr_source: &str,
     rs_source: &str,
+    expected_verdict: &str,
     expected_code: &str,
+    allow_codeless_error: Option<&str>,
+    codeless_error_tag: Option<&str>,
     error_class: &str,
     expected_line: usize,
     expected_col: Option<usize>,
     expected_anchor: &str,
-    expect_macro_opaque: bool,
+    expect_macro_note: bool,
+    expect_opaque_segment: bool,
+    expect_suggestion_suppressed: bool,
     rustc_ver: &str,
 ) -> FixtureReceipt {
     let rs_hash = sha256_hex(rs_source.as_bytes());
@@ -497,7 +531,7 @@ fn evaluate_negative_compile(
         Err(detail) => {
             return FixtureReceipt {
                 fixture_id: fixture.id.to_string(),
-                category: fixture.category.as_str().to_string(),
+                category: fixture.category.clone(),
                 expected_verdict: VERDICT_NEGATIVE_COMPILE_PASS.to_string(),
                 actual_verdict: String::from("vr_pipeline_error"),
                 rs_sha256: rs_hash,
@@ -516,7 +550,7 @@ fn evaluate_negative_compile(
         Err(detail) => {
             return FixtureReceipt {
                 fixture_id: fixture.id.to_string(),
-                category: fixture.category.as_str().to_string(),
+                category: fixture.category.clone(),
                 expected_verdict: VERDICT_NEGATIVE_COMPILE_PASS.to_string(),
                 actual_verdict: String::from("workspace_error"),
                 rs_sha256: rs_hash,
@@ -580,15 +614,15 @@ fn evaluate_negative_compile(
 
     let rs_has_code = rs_diags
         .iter()
-        .any(|d| diag_matches_expected(d, expected_code, error_class));
+        .any(|d| diag_matches_expected(d, expected_code, allow_codeless_error));
 
-    let vr_codes = collect_diag_codes(&vr_diags);
+    let vr_codes = collect_diag_codes(&vr_diags, allow_codeless_error, codeless_error_tag);
     evidence.observed_codes = vr_codes;
     evidence.exit_code = vr_compile.exit_code;
 
     let matched_raw = vr_diags
         .iter()
-        .find(|d| diag_matches_expected(d, expected_code, error_class));
+        .find(|d| diag_matches_expected(d, expected_code, allow_codeless_error));
 
     let Some(raw_diag) = matched_raw else {
         let detail = format!(
@@ -667,7 +701,7 @@ fn evaluate_negative_compile(
             let line_ok = start_pos.line == expected_line;
             let col_ok = expected_col.is_none_or(|c| start_pos.col == c);
             let slice = vr_source.get(s.start..s.end).unwrap_or("");
-            let anchor_ok = if expect_macro_opaque {
+            let anchor_ok = if expect_opaque_segment {
                 slice.contains(expected_anchor) || slice == expected_anchor
             } else {
                 slice.contains(expected_anchor)
@@ -681,11 +715,9 @@ fn evaluate_negative_compile(
     evidence.mapped_span_in_bounds = span_in_bounds;
     evidence.span_matches_expected = span_matches;
 
-    let macro_policy_ok = if expect_macro_opaque {
-        macro_note && opaque_hit && !suggestion_retained
-    } else {
-        true
-    };
+    let macro_policy_ok = (!expect_macro_note || macro_note)
+        && (!expect_opaque_segment || opaque_hit)
+        && (!expect_suggestion_suppressed || !suggestion_retained);
 
     let passed = rs_has_code && span_in_bounds && span_matches && !temp_leak && macro_policy_ok;
 
@@ -719,9 +751,9 @@ fn evaluate_negative_compile(
     };
 
     FixtureReceipt {
-        fixture_id: fixture.id.to_string(),
-        category: fixture.category.as_str().to_string(),
-        expected_verdict: VERDICT_NEGATIVE_COMPILE_PASS.to_string(),
+        fixture_id: fixture.id.clone(),
+        category: fixture.category.clone(),
+        expected_verdict: expected_verdict.to_string(),
         actual_verdict: if passed {
             VERDICT_NEGATIVE_COMPILE_PASS.to_string()
         } else {
@@ -748,7 +780,7 @@ fn negative_compile_failure(
 ) -> FixtureReceipt {
     FixtureReceipt {
         fixture_id: fixture.id.to_string(),
-        category: fixture.category.as_str().to_string(),
+        category: fixture.category.clone(),
         expected_verdict: VERDICT_NEGATIVE_COMPILE_PASS.to_string(),
         actual_verdict: verdict.to_string(),
         rs_sha256: rs_hash,
@@ -764,6 +796,8 @@ fn negative_compile_failure(
 fn evaluate_negative_unlower(
     fixture: &Fixture,
     rs_source: &str,
+    expected_verdict: &str,
+    expected_code: &str,
     expected_token: &str,
     error_class: &str,
     rustc_ver: &str,
@@ -771,7 +805,7 @@ fn evaluate_negative_unlower(
     let rs_hash = sha256_hex(rs_source.as_bytes());
 
     let mut evidence = SpanEvidence {
-        expected_code: Some(String::from("VR3001")),
+        expected_code: Some(expected_code.to_string()),
         observed_codes: Vec::new(),
         error_class: error_class.to_string(),
         mapped_span: None,
@@ -801,7 +835,7 @@ fn evaluate_negative_unlower(
         (Ok(_), _) | (_, Ok(_)) => {
             return FixtureReceipt {
                 fixture_id: fixture.id.to_string(),
-                category: fixture.category.as_str().to_string(),
+                category: fixture.category.clone(),
                 expected_verdict: VERDICT_NEGATIVE_UNLOWER_PASS.to_string(),
                 actual_verdict: String::from("false_accept_unlower"),
                 rs_sha256: rs_hash,
@@ -856,7 +890,7 @@ fn evaluate_negative_unlower(
     evidence.mapped_span_in_bounds = span_in_bounds;
     evidence.span_matches_expected = token_match;
 
-    let codes_match = ast_code == "VR3001" && str_code == "VR3001";
+    let codes_match = ast_code == expected_code && str_code == expected_code;
     let passed = codes_match && span_in_bounds && token_match;
 
     let failure_detail = if passed {
@@ -871,9 +905,9 @@ fn evaluate_negative_unlower(
     };
 
     FixtureReceipt {
-        fixture_id: fixture.id.to_string(),
-        category: fixture.category.as_str().to_string(),
-        expected_verdict: VERDICT_NEGATIVE_UNLOWER_PASS.to_string(),
+        fixture_id: fixture.id.clone(),
+        category: fixture.category.clone(),
+        expected_verdict: expected_verdict.to_string(),
         actual_verdict: if passed {
             VERDICT_NEGATIVE_UNLOWER_PASS.to_string()
         } else {
@@ -891,40 +925,42 @@ fn evaluate_negative_unlower(
 
 fn collect_rustc_error_codes(stderr: &str) -> Vec<String> {
     let diags = parse_rustc_json_diagnostics(stderr);
-    collect_diag_codes(&diags)
+    collect_diag_codes(&diags, None, None)
 }
 
-fn diag_matches_expected(diag: &RustcDiagnostic, expected_code: &str, error_class: &str) -> bool {
+fn diag_matches_expected(
+    diag: &RustcDiagnostic,
+    expected_code: &str,
+    allow_codeless_error: Option<&str>,
+) -> bool {
     if diag.code.as_deref() == Some(expected_code) {
         return true;
     }
-    // Newer rustc emits a specialized codeless error for non-Send async futures
-    // (`future cannot be sent between threads safely`), which is the async form of E0277.
-    if expected_code == "E0277"
-        && error_class == "non_send_across_await"
+    if let Some(substr) = allow_codeless_error
         && diag.level == DiagnosticLevel::Error
-        && diag
-            .message
-            .contains("future cannot be sent between threads safely")
+        && diag.message.contains(substr)
     {
         return true;
     }
     false
 }
 
-fn collect_diag_codes(diags: &[RustcDiagnostic]) -> Vec<String> {
+fn collect_diag_codes(
+    diags: &[RustcDiagnostic],
+    allow_codeless_error: Option<&str>,
+    codeless_error_tag: Option<&str>,
+) -> Vec<String> {
     let mut out = Vec::new();
     for diag in diags {
         if let Some(code) = &diag.code {
             if !out.contains(code) {
                 out.push(code.clone());
             }
-        } else if diag.level == DiagnosticLevel::Error
-            && diag
-                .message
-                .contains("future cannot be sent between threads safely")
+        } else if let Some(substr) = allow_codeless_error
+            && diag.level == DiagnosticLevel::Error
+            && diag.message.contains(substr)
         {
-            let tag = String::from("future_not_send");
+            let tag = codeless_error_tag.unwrap_or("codeless_error").to_string();
             if !out.contains(&tag) {
                 out.push(tag);
             }

@@ -1,0 +1,6 @@
+Public Sub bad_alias()
+    Dim Mutable v: Vec Of i32 = Vec::new()
+    Dim view = Borrow v
+    v.push(1)
+    Dim _ = view.len()
+End Sub
