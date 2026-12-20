@@ -1,0 +1,8 @@
+{
+  "id": "P12",
+  "category": "C13_real_world_ts_rust_fail_closed",
+  "description": "Qualified crate::, super::, and self:: path roots round-trip and execute identically (promoted from U12)",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}

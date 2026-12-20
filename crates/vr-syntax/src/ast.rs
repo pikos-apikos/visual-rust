@@ -1,5 +1,7 @@
 use vr_spans::Span;
 
+use crate::token::PathRootKind;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AstModule {
     pub inner_docs: Vec<String>,
@@ -8,11 +10,17 @@ pub struct AstModule {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Visibility {
     Private,
     Public,
     PublicCrate,
+    PublicSuper,
+    PublicIn {
+        roots: Vec<(PathRootKind, Span)>,
+        segments: Vec<(String, Span)>,
+        span: Span,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,9 +60,39 @@ pub enum Item {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UseDecl {
     pub visibility: Visibility,
-    pub path: Vec<String>,
-    pub alias: Option<String>,
+    pub tree: UseTree,
     pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsePath {
+    pub roots: Vec<(PathRootKind, Span)>,
+    pub segments: Vec<(String, Span)>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UseTree {
+    Path(UsePath),
+    Alias {
+        path: UsePath,
+        alias: String,
+        alias_span: Span,
+        span: Span,
+    },
+    Glob {
+        prefix: UsePath,
+        span: Span,
+    },
+    SelfRef {
+        alias: Option<(String, Span)>,
+        span: Span,
+    },
+    Group {
+        prefix: Option<UsePath>,
+        items: Vec<UseTree>,
+        span: Span,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -381,6 +419,7 @@ pub enum TypeExpr {
         span: Span,
     },
     Path {
+        roots: Vec<(PathRootKind, Span)>,
         segments: Vec<String>,
         args: Vec<TypeExpr>,
         span: Span,
@@ -416,6 +455,7 @@ pub enum Pattern {
         span: Span,
     },
     Path {
+        roots: Vec<(PathRootKind, Span)>,
         segments: Vec<(String, Span)>,
         span: Span,
     },
@@ -428,6 +468,7 @@ pub enum Pattern {
         span: Span,
     },
     TupleVariant {
+        roots: Vec<(PathRootKind, Span)>,
         path: Vec<String>,
         elems: Vec<Pattern>,
         span: Span,
@@ -490,6 +531,7 @@ pub enum Expr {
         span: Span,
     },
     Path {
+        roots: Vec<(PathRootKind, Span)>,
         segments: Vec<(String, Span)>,
         span: Span,
     },
@@ -498,6 +540,7 @@ pub enum Expr {
         span: Span,
     },
     StructLit {
+        roots: Vec<(PathRootKind, Span)>,
         path: Vec<(String, Span)>,
         fields: Vec<(String, Option<Expr>, Span)>,
         span: Span,
@@ -562,6 +605,12 @@ pub enum Expr {
         left: Box<Expr>,
         op: BinaryOp,
         right: Box<Expr>,
+        span: Span,
+    },
+    Cast {
+        expr: Box<Expr>,
+        ty: TypeExpr,
+        as_span: Span,
         span: Span,
     },
     Unary {

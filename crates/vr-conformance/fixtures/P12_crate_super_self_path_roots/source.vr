@@ -1,0 +1,10 @@
+Use crate::root_helpers::base_value
+Use super::local_delta
+
+Function bonus() Returns i32
+    Return 7
+End Function
+
+Public Function compute() Returns i32
+    Return base_value() + local_delta() + self::bonus()
+End Function

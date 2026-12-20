@@ -34,6 +34,7 @@ fn check_no_opaque_expr(expr: &Expr, file: &str) -> Result<(), String> {
         | Expr::Await { inner, .. }
         | Expr::Try { inner, .. }
         | Expr::Spawn { inner, .. } => check_no_opaque_expr(inner, file),
+        Expr::Cast { expr, .. } => check_no_opaque_expr(expr, file),
         Expr::Call { callee, args, .. } => {
             check_no_opaque_expr(callee, file)?;
             for a in args {

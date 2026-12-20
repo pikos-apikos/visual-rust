@@ -71,6 +71,21 @@ All 11 primary upstream blockers are locked as standalone externalized fixtures 
 | `U21` | `U21_expr_bodied_match_arm` | `expr_bodied_match_arm` | `x` |
 | `U22` | `U22_pub_super_visibility` | `pub_super_visibility` | `super` |
 
+### Wave 1 Empirical Upstream Delta
+
+Following Wave 1 language extensions (qualified `crate::`/`super::`/`self::` path roots, grouped/glob `Use` trees, lossless backtick-escaped keyword identifiers and `r#` raw identifiers, byte literals `b'...'`/`b"..."`, `As` cast expressions, and `Public(Super)`/`Public(In ...)` visibility), fixtures `U12`, `U13`, `U14`, `U17`, `U18`, and `U22` were promoted to runnable positive differential fixtures `P12..P17` while `U15`, `U16`, `U19`, `U20`, and `U21` remain strictly fail-closed for Wave 2. Note that [`docs/pilots/ts-rust-scanner-pilot-receipt.json`](ts-rust-scanner-pilot-receipt.json) is the preserved M2 baseline receipt (`total_raw_vr3001 = 3206` at commit `1a36620`) against which the Wave 1 delta (`3206 -> 2783`, `-423` / `-13.2%`) is measured:
+
+| Metric (10 Unmodified Upstream Files, 11586 Lines) | Baseline (M2) | Wave 1 | Delta |
+| --- | --- | --- | --- |
+| Files converted (fail-closed, 0 lossy) | `0/10` | `0/10` | `0` |
+| Total raw `VR3001` diagnostics | `3206` | `2783` | `-423` (`-13.2%`) |
+| `crate_path_keyword_collision` | `>0` | `0` | Resolved (`P12`) |
+| `grouped_glob_use_tree` | `>0` | `0` | Resolved (`P13`) |
+| `ident_keyword_collision` | `>0` | `0` | Resolved (`P14`) |
+| `byte_literal` | `>0` | `0` | Resolved (`P15`) |
+| `as_numeric_cast` | `>0` | `0` | Resolved (`P16`) |
+| `pub_restricted_visibility` | `>0` | `0` | Resolved (`P17`) |
+
 ## 3. Authoritative Visual Rust (`.vr`) Scanner Modules & Differential Benchmark
 
 - **Toolchain:** `rustc 1.100.1 (20ddd0171 2026-11-25)`

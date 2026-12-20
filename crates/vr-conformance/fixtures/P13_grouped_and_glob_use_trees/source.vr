@@ -1,0 +1,7 @@
+Use crate::toolkit::{math::{add, mul As product}, prelude::*}
+
+Public Function run() Returns i32
+    Dim s: i32 = add(4, 5)
+    Dim p: i32 = product(s, 2)
+    Return p + unit_bonus()
+End Function

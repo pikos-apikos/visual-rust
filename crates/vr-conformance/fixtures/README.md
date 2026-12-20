@@ -14,6 +14,8 @@ crates/vr-conformance/fixtures/
     source.vr         # Visual Rust source
     reference.rs      # Native Rust reference
     expected.json     # Declarative expectations
+    prefix.rs         # Optional pure-ASCII Rust prefix wrapped around both sources at compile time
+    suffix.rs         # Optional pure-ASCII Rust suffix wrapped around both sources at compile time
   N01_<slug>/
     source.vr         # Visual Rust source expected to fail rustc
     reference.rs      # Native Rust reference expected to fail rustc identically
@@ -24,8 +26,9 @@ crates/vr-conformance/fixtures/
 ```
 
 - Top-level regular files (such as this `README.md`) are ignored by auto-discovery.
-- Fixtures are deterministically sorted by kind (`positive`, `negative_compile`, `negative_unlower`) and then natural fixture `id` (`P01..P11`, `N01..N08`, `U01..U11`, ...).
+- Fixtures are deterministically sorted by kind (`positive`, `negative_compile`, `negative_unlower`) and then natural fixture `id` (`P01..P17`, `N01..N08`, `U01..U11`, `U15`, `U16`, `U19..U21`, ...).
 - `negative_unlower` fixtures MUST NOT include `source.vr`; the loader fails closed if one is present.
+- Optional `prefix.rs` and `suffix.rs` fragments are allowed ONLY on `positive` fixtures (pure ASCII); the loader fails closed if present on `negative_compile` or `negative_unlower` fixtures. Determinism, R2, R3, reverse-unlower, and SHA-256 checks always operate on the raw `source.vr` and `reference.rs`.
 
 ## `expected.json` Schema
 

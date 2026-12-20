@@ -7,6 +7,7 @@ pub enum Keyword {
     As,
     Public,
     Crate,
+    Super,
     Async,
     Function,
     Sub,
@@ -52,6 +53,7 @@ impl Keyword {
             "As" => Some(Self::As),
             "Public" => Some(Self::Public),
             "Crate" => Some(Self::Crate),
+            "Super" => Some(Self::Super),
             "Async" => Some(Self::Async),
             "Function" => Some(Self::Function),
             "Sub" => Some(Self::Sub),
@@ -102,6 +104,7 @@ impl Keyword {
             "as" => Some(Self::As),
             "public" => Some(Self::Public),
             "crate" => Some(Self::Crate),
+            "super" => Some(Self::Super),
             "async" => Some(Self::Async),
             "function" => Some(Self::Function),
             "sub" => Some(Self::Sub),
@@ -146,6 +149,7 @@ impl Keyword {
             Self::As => "As",
             Self::Public => "Public",
             Self::Crate => "Crate",
+            Self::Super => "Super",
             Self::Async => "Async",
             Self::Function => "Function",
             Self::Sub => "Sub",
@@ -184,14 +188,130 @@ impl Keyword {
     }
 }
 
+/// Qualified Rust module path root (`crate::`, `super::`, `self::`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PathRootKind {
+    Crate,
+    Super,
+    SelfModule,
+}
+
+impl PathRootKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Crate => "crate",
+            Self::Super => "super",
+            Self::SelfModule => "self",
+        }
+    }
+}
+
+/// Returns true if `name` is forbidden as a raw/escaped identifier (`crate`, `super`, `self`, `Self`, `_`).
+#[must_use]
+pub fn is_rust_raw_forbidden(name: &str) -> bool {
+    matches!(name, "crate" | "super" | "self" | "Self" | "_")
+}
+
+/// Returns true if `name` is a Rust strict or reserved keyword that requires `r#` when lowered as an identifier.
+#[must_use]
+pub fn is_rust_raw_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "as" | "async"
+            | "await"
+            | "break"
+            | "const"
+            | "continue"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "static"
+            | "struct"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+            | "abstract"
+            | "become"
+            | "box"
+            | "do"
+            | "final"
+            | "macro"
+            | "override"
+            | "priv"
+            | "try"
+            | "typeof"
+            | "unsized"
+            | "virtual"
+            | "yield"
+            | "gen"
+    )
+}
+
+/// Single-source-of-truth Rust identifier emission:
+/// emits `r#<name>` ONLY for raw-able Rust strict/reserved keywords, and plain `<name>`
+/// for non-Rust keywords (such as `end`, `dim`, `sub`, `using`).
+#[must_use]
+pub fn lower_ident(name: &str) -> String {
+    if is_rust_raw_keyword(name) {
+        format!("r#{name}")
+    } else {
+        name.to_string()
+    }
+}
+
+/// Returns true if `name` requires backtick escaping in canonical Visual Rust source.
+#[must_use]
+pub fn needs_vr_backtick(name: &str) -> bool {
+    if name == "self" || name == "Self" {
+        return false;
+    }
+    Keyword::from_case_insensitive(name).is_some()
+        || matches!(name, "true" | "false" | "crate" | "super")
+        || is_rust_raw_keyword(name)
+}
+
+/// Single-source-of-truth canonical Visual Rust identifier emission.
+#[must_use]
+pub fn canonical_vr_ident(name: &str) -> String {
+    if needs_vr_backtick(name) {
+        format!("`{name}`")
+    } else {
+        name.to_string()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
     Keyword(Keyword),
+    PathRoot(PathRootKind),
     Ident(String),
+    EscapedIdent(String),
     IntLit(String),
     FloatLit(String),
     StringLit(String),
     CharLit(String),
+    ByteLit(String),
     BoolLit(bool),
     OpaqueRust(String),
     DocComment { is_inner: bool, text: String },

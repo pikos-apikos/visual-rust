@@ -1,0 +1,8 @@
+{
+  "id": "P16",
+  "category": "C13_real_world_ts_rust_fail_closed",
+  "description": "Expression As casts with precedence, chaining, and comparison termination round-trip identically (promoted from U18)",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}

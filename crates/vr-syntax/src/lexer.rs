@@ -1,6 +1,6 @@
 use vr_spans::{Diagnostic, DiagnosticOrigin, Span};
 
-use crate::token::{Keyword, Token, TokenKind};
+use crate::token::{Keyword, PathRootKind, Token, TokenKind, is_rust_raw_forbidden};
 
 /// Output of lexing a `.vr` source buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +68,18 @@ impl<'a> Lexer<'a> {
                 b'r' if self.is_raw_string_start() => {
                     self.lex_raw_string();
                 }
+                b'b' if self.peek_byte_at(1) == Some(b'r') && self.is_raw_byte_string_start() => {
+                    self.lex_raw_byte_string_error();
+                }
+                b'b' if self.peek_byte_at(1) == Some(b'\'') => {
+                    self.lex_byte_char();
+                }
+                b'b' if self.peek_byte_at(1) == Some(b'"') => {
+                    self.lex_byte_string();
+                }
+                b'`' => {
+                    self.lex_escaped_ident();
+                }
                 b'"' => {
                     self.lex_string();
                 }
@@ -113,6 +125,235 @@ impl<'a> Lexer<'a> {
             offset += 1;
         }
         self.peek_byte_at(offset) == Some(b'"')
+    }
+
+    fn is_raw_byte_string_start(&self) -> bool {
+        let mut offset = 2;
+        while self.peek_byte_at(offset) == Some(b'#') {
+            offset += 1;
+        }
+        self.peek_byte_at(offset) == Some(b'"')
+    }
+
+    fn followed_by_colon_colon_on_line(&self) -> bool {
+        let mut idx = self.pos;
+        while let Some(&b) = self.bytes.get(idx) {
+            if b == b' ' || b == b'\t' {
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        self.bytes.get(idx) == Some(&b':') && self.bytes.get(idx + 1) == Some(&b':')
+    }
+
+    fn lex_raw_byte_string_error(&mut self) {
+        let start = self.pos;
+        self.pos += 2; // "br"
+        let mut hashes = 0usize;
+        while self.peek_byte() == Some(b'#') {
+            hashes += 1;
+            self.pos += 1;
+        }
+        if self.peek_byte() == Some(b'"') {
+            self.pos += 1;
+            while let Some(b) = self.peek_byte() {
+                self.pos += 1;
+                if b == b'"' {
+                    let mut matched = 0usize;
+                    while matched < hashes && self.peek_byte() == Some(b'#') {
+                        matched += 1;
+                        self.pos += 1;
+                    }
+                    if matched == hashes {
+                        break;
+                    }
+                }
+            }
+        }
+        self.diagnostics.push(
+            Diagnostic::error(
+                DiagnosticOrigin::Lexer,
+                "raw byte string literals (`br\"...\"`) are not supported",
+                Span::new(start, self.pos),
+            )
+            .with_code("VR0007"),
+        );
+    }
+
+    fn lex_byte_char(&mut self) {
+        let start = self.pos;
+        self.pos += 2; // b'
+        let mut closed = false;
+        let mut non_ascii = false;
+        while let Some(b) = self.peek_byte() {
+            match b {
+                b'\\' => {
+                    self.pos += 1;
+                    if let Some(esc) = self.peek_byte() {
+                        if !esc.is_ascii() {
+                            non_ascii = true;
+                        }
+                        self.pos += 1;
+                    }
+                }
+                b'\'' => {
+                    self.pos += 1;
+                    closed = true;
+                    break;
+                }
+                b'\n' | b'\r' => break,
+                other => {
+                    if !other.is_ascii() {
+                        non_ascii = true;
+                    }
+                    self.pos += 1;
+                }
+            }
+        }
+        let span = Span::new(start, self.pos);
+        if !closed {
+            self.diagnostics.push(
+                Diagnostic::error(DiagnosticOrigin::Lexer, "unterminated byte literal", span)
+                    .with_code("VR0003"),
+            );
+            return;
+        }
+        if non_ascii {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    DiagnosticOrigin::Lexer,
+                    "byte literal must contain only ASCII characters",
+                    span,
+                )
+                .with_code("VR0003"),
+            );
+            return;
+        }
+        let text = self.src.get(start..self.pos).unwrap_or_default().to_owned();
+        self.tokens.push(Token::new(TokenKind::ByteLit(text), span));
+    }
+
+    fn lex_byte_string(&mut self) {
+        let start = self.pos;
+        self.pos += 2; // b"
+        let mut closed = false;
+        let mut non_ascii = false;
+        while let Some(b) = self.peek_byte() {
+            match b {
+                b'\\' => {
+                    self.pos += 1;
+                    if let Some(esc) = self.peek_byte() {
+                        if !esc.is_ascii() {
+                            non_ascii = true;
+                        }
+                        self.pos += 1;
+                    }
+                }
+                b'"' => {
+                    self.pos += 1;
+                    closed = true;
+                    break;
+                }
+                other => {
+                    if !other.is_ascii() {
+                        non_ascii = true;
+                    }
+                    self.pos += 1;
+                }
+            }
+        }
+        let span = Span::new(start, self.pos);
+        if !closed {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    DiagnosticOrigin::Lexer,
+                    "unterminated byte string literal",
+                    span,
+                )
+                .with_code("VR0002"),
+            );
+            return;
+        }
+        if non_ascii {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    DiagnosticOrigin::Lexer,
+                    "byte string literal must contain only ASCII characters",
+                    span,
+                )
+                .with_code("VR0002"),
+            );
+            return;
+        }
+        let text = self.src.get(start..self.pos).unwrap_or_default().to_owned();
+        self.tokens.push(Token::new(TokenKind::ByteLit(text), span));
+    }
+
+    fn lex_escaped_ident(&mut self) {
+        let start = self.pos;
+        self.pos += 1; // opening '`'
+        let inner_start = self.pos;
+        let mut closed = false;
+        while let Some(b) = self.peek_byte() {
+            if b == b'`' {
+                let inner_end = self.pos;
+                self.pos += 1; // closing '`'
+                closed = true;
+                let span = Span::new(start, self.pos);
+                let inner = self.src.get(inner_start..inner_end).unwrap_or_default();
+                let valid_chars = {
+                    let mut chars = inner.chars();
+                    match chars.next() {
+                        Some(first) if is_ident_start_char(first) => {
+                            chars.all(is_ident_continue_char)
+                        }
+                        _ => false,
+                    }
+                };
+                if inner.is_empty() || !valid_chars {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            DiagnosticOrigin::Lexer,
+                            format!("invalid backtick-escaped identifier `{inner}`"),
+                            span,
+                        )
+                        .with_code("VR0008"),
+                    );
+                } else if is_rust_raw_forbidden(inner) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            DiagnosticOrigin::Lexer,
+                            format!("identifier `{inner}` cannot be backtick-escaped"),
+                            span,
+                        )
+                        .with_code("VR0008"),
+                    );
+                } else {
+                    self.tokens
+                        .push(Token::new(TokenKind::EscapedIdent(inner.to_owned()), span));
+                }
+                break;
+            }
+            if b == b'\n' || b == b'\r' {
+                break;
+            }
+            if let Some(ch) = self.peek_char() {
+                self.pos += ch.len_utf8();
+            } else {
+                self.pos += 1;
+            }
+        }
+        if !closed {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    DiagnosticOrigin::Lexer,
+                    "unterminated backtick-escaped identifier",
+                    Span::new(start, self.pos),
+                )
+                .with_code("VR0008"),
+            );
+        }
     }
 
     fn lex_opaque_attribute(&mut self) {
@@ -619,6 +860,16 @@ impl<'a> Lexer<'a> {
         if text == "false" {
             self.tokens
                 .push(Token::new(TokenKind::BoolLit(false), span));
+            return;
+        }
+        if text == "crate" && self.followed_by_colon_colon_on_line() {
+            self.tokens
+                .push(Token::new(TokenKind::PathRoot(PathRootKind::Crate), span));
+            return;
+        }
+        if text == "super" && self.followed_by_colon_colon_on_line() {
+            self.tokens
+                .push(Token::new(TokenKind::PathRoot(PathRootKind::Super), span));
             return;
         }
         if let Some(kw) = Keyword::from_exact(text) {

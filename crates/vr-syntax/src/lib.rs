@@ -10,9 +10,12 @@ pub use ast::{
     EnumDecl, EnumVariant, Expr, ForStmt, FunctionDecl, FunctionSig, GenericParam, GenericParams,
     IfStmt, ImplDecl, ImplItem, Item, MacroDelim, MatchStmt, OpaqueAttr, OpaqueMacro, Param,
     Pattern, SelfKind, Stmt, StructDecl, StructField, SubDecl, SubSig, TraitDecl, TraitItem,
-    TypeExpr, UnaryOp, UseDecl, UsingStmt, VariantPayload, Visibility, WhereClause, WherePredicate,
-    WhileStmt,
+    TypeExpr, UnaryOp, UseDecl, UsePath, UseTree, UsingStmt, VariantPayload, Visibility,
+    WhereClause, WherePredicate, WhileStmt,
 };
 pub use lexer::{LexOutput, Lexer};
 pub use parser::{ParseOutput, Parser, parse};
-pub use token::{Keyword, Token, TokenKind};
+pub use token::{
+    Keyword, PathRootKind, Token, TokenKind, canonical_vr_ident, is_rust_raw_forbidden,
+    is_rust_raw_keyword, lower_ident, needs_vr_backtick,
+};

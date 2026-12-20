@@ -577,6 +577,17 @@ mod tests {
                 .is_ok()
             );
             assert!(load_fixtures_from_dir(ws.path()).is_err());
+
+            // prefix.rs on non-positive fixture must fail closed.
+            assert!(
+                fs::write(
+                    d.join("expected.json"),
+                    "{\"id\":\"U01\",\"category\":\"C11\",\"description\":\"d\",\"kind\":\"negative_unlower\",\"expected_verdict\":\"fail_closed_unlower\",\"expected_code\":\"VR3001\",\"expected_token\":\"unsafe\",\"error_class\":\"unsupported_unsafe\"}\n",
+                )
+                .is_ok()
+            );
+            assert!(fs::write(d.join("prefix.rs"), "mod m {\n").is_ok());
+            assert!(load_fixtures_from_dir(ws.path()).is_err());
         }
     }
 

@@ -191,28 +191,83 @@ impl<'a> RsLexer<'a> {
         match self.peek_byte() {
             Some(b'\'') => {
                 self.pos += 1;
+                let mut closed = false;
+                let mut non_ascii = false;
+                let mut unescaped_newline = false;
                 while let Some(cur) = self.peek_byte() {
+                    if cur == b'\n' || cur == b'\r' {
+                        unescaped_newline = true;
+                        break;
+                    }
+                    if cur >= 0x80 {
+                        non_ascii = true;
+                    }
                     self.pos += 1;
                     if cur == b'\\' {
-                        if self.peek_byte().is_some() {
+                        if let Some(esc) = self.peek_byte() {
+                            if esc >= 0x80 {
+                                non_ascii = true;
+                            }
                             self.pos += 1;
                         }
                     } else if cur == b'\'' {
+                        closed = true;
                         break;
                     }
+                }
+                if !closed || non_ascii || unescaped_newline {
+                    let msg = if non_ascii {
+                        "UnsupportedRust: non-ASCII byte character literal is not supported"
+                    } else {
+                        "UnsupportedRust: unterminated byte character literal"
+                    };
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            DiagnosticOrigin::Unlower,
+                            msg,
+                            Span::new(start, self.pos),
+                        )
+                        .with_code("VR3001"),
+                    );
+                    return;
                 }
             }
             Some(b'"') => {
                 self.pos += 1;
+                let mut closed = false;
+                let mut non_ascii = false;
                 while let Some(cur) = self.peek_byte() {
+                    if cur >= 0x80 {
+                        non_ascii = true;
+                    }
                     self.pos += 1;
                     if cur == b'\\' {
-                        if self.peek_byte().is_some() {
+                        if let Some(esc) = self.peek_byte() {
+                            if esc >= 0x80 {
+                                non_ascii = true;
+                            }
                             self.pos += 1;
                         }
                     } else if cur == b'"' {
+                        closed = true;
                         break;
                     }
+                }
+                if !closed || non_ascii {
+                    let msg = if non_ascii {
+                        "UnsupportedRust: non-ASCII byte string literal is not supported"
+                    } else {
+                        "UnsupportedRust: unterminated byte string literal"
+                    };
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            DiagnosticOrigin::Unlower,
+                            msg,
+                            Span::new(start, self.pos),
+                        )
+                        .with_code("VR3001"),
+                    );
+                    return;
                 }
             }
             Some(b'r') => {

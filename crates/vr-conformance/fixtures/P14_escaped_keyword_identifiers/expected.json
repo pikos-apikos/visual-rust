@@ -1,0 +1,8 @@
+{
+  "id": "P14",
+  "category": "C13_real_world_ts_rust_fail_closed",
+  "description": "Backtick-escaped VR keyword identifiers and Rust r# raw identifiers round-trip losslessly (promoted from U14)",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}

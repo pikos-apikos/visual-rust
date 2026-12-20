@@ -85,6 +85,14 @@ contract DeterministicTranspiler {
     @invariant RoundTripEquivalence
         -- lower(unlower(lower(v))) == lower(v) for all valid Visual Rust modules.
 
+    @invariant Wave1SyntaxFidelity
+        -- Qualified path roots (crate::/super::/self::), grouped/glob use trees, byte literals,
+        -- As casts, and restricted visibility round-trip losslessly across .vr <-> .rs.
+
+    @invariant EscapedIdentifierFidelity
+        -- Backtick-escaped identifiers lower to plain Rust names for non-Rust keywords and
+        -- r#<name> only for raw-able Rust strict/reserved keywords, preserving lossless round-trips.
+
     @invariant ZeroRuntimeSemantics
         -- Lowered Rust uses native rustc borrow checking with no custom runtime.
 }

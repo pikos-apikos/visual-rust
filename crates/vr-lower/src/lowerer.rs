@@ -5,9 +5,10 @@ use vr_spans::{
 use vr_syntax::{
     AssignOp, AstModule, BinaryOp, CaseArm, ClosureExpr, ClosureKind, DimStmt, EnumDecl, Expr,
     ForStmt, FunctionDecl, FunctionSig, GenericParam, GenericParams, IfStmt, ImplDecl, ImplItem,
-    Item, MacroDelim, MatchStmt, OpaqueAttr, OpaqueMacro, Param, Pattern, SelfKind, Stmt,
-    StructDecl, SubDecl, SubSig, TraitDecl, TraitItem, TypeExpr, UnaryOp, UseDecl, UsingStmt,
-    VariantPayload, Visibility, WhereClause, WherePredicate, WhileStmt,
+    Item, MacroDelim, MatchStmt, OpaqueAttr, OpaqueMacro, Param, PathRootKind, Pattern, SelfKind,
+    Stmt, StructDecl, SubDecl, SubSig, TraitDecl, TraitItem, TypeExpr, UnaryOp, UseDecl, UsePath,
+    UseTree, UsingStmt, VariantPayload, Visibility, WhereClause, WherePredicate, WhileStmt,
+    lower_ident,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,13 +41,14 @@ impl Lowerer {
         vr_source: &str,
         module: &AstModule,
     ) -> Result<LowerOutput, LowerError> {
-        let mut emitter = RsEmitter::new(vr_source.len());
+        let mut emitter = RsEmitter::new(vr_source);
         emitter.emit_module(module);
         emitter.finish(vr_source)
     }
 }
 
-struct RsEmitter {
+struct RsEmitter<'a> {
+    source: &'a str,
     out: String,
     segments: Vec<SpanSegment>,
     diagnostics: Vec<Diagnostic>,
@@ -54,13 +56,14 @@ struct RsEmitter {
     indent: usize,
 }
 
-impl RsEmitter {
-    fn new(source_len: usize) -> Self {
+impl<'a> RsEmitter<'a> {
+    fn new(source: &'a str) -> Self {
         Self {
+            source,
             out: String::new(),
             segments: Vec::new(),
             diagnostics: Vec::new(),
-            source_len,
+            source_len: source.len(),
             indent: 0,
         }
     }
@@ -185,12 +188,53 @@ impl RsEmitter {
         self.push_seg(&rendered, mac.span, SegmentKind::Opaque);
     }
 
-    fn emit_visibility(&mut self, vis: Visibility, span: Span) {
+    fn emit_ident(&mut self, name: &str, orig_span: Span) {
+        let lowered = lower_ident(name);
+        let kind = if self.source.get(orig_span.start..orig_span.end) == Some(lowered.as_str()) {
+            SegmentKind::Copied
+        } else {
+            SegmentKind::Rewritten
+        };
+        self.push_seg(&lowered, orig_span, kind);
+    }
+
+    fn emit_path_roots(&mut self, roots: &[(PathRootKind, Span)]) {
+        for (root, root_span) in roots {
+            let text = root.as_str();
+            let kind = if self.source.get(root_span.start..root_span.end) == Some(text) {
+                SegmentKind::Copied
+            } else {
+                SegmentKind::Rewritten
+            };
+            self.push_seg(text, *root_span, kind);
+            self.push_synth("::", root_span.end);
+        }
+    }
+
+    fn emit_visibility(&mut self, vis: &Visibility, span: Span) {
         match vis {
             Visibility::Private => {}
             Visibility::Public => self.push_seg("pub ", span, SegmentKind::Rewritten),
             Visibility::PublicCrate => {
                 self.push_seg("pub(crate) ", span, SegmentKind::Rewritten);
+            }
+            Visibility::PublicSuper => {
+                self.push_seg("pub(super) ", span, SegmentKind::Rewritten);
+            }
+            Visibility::PublicIn {
+                roots,
+                segments,
+                span: vspan,
+            } => {
+                self.push_seg("pub(in ", *vspan, SegmentKind::Rewritten);
+                self.emit_path_roots(roots);
+                for (i, (seg, seg_span)) in segments.iter().enumerate() {
+                    if i > 0 {
+                        self.push_synth("::", seg_span.start);
+                    }
+                    self.emit_ident(seg, *seg_span);
+                }
+                self.push_seg(") ", *vspan, SegmentKind::Rewritten);
             }
         }
     }
@@ -221,14 +265,76 @@ impl RsEmitter {
 
     fn emit_use(&mut self, u: &UseDecl) {
         self.push_indent(u.span.start);
-        self.emit_visibility(u.visibility, u.span);
+        self.emit_visibility(&u.visibility, u.span);
         self.push_seg("use ", u.span, SegmentKind::Rewritten);
-        self.push_seg(&u.path.join("::"), u.span, SegmentKind::Rewritten);
-        if let Some(alias) = &u.alias {
-            self.push_seg(" as ", u.span, SegmentKind::Rewritten);
-            self.push_seg(alias, u.span, SegmentKind::Rewritten);
-        }
+        self.emit_use_tree(&u.tree);
         self.push_synth(";\n", u.span.end);
+    }
+
+    fn emit_use_path(&mut self, p: &UsePath) {
+        self.emit_path_roots(&p.roots);
+        for (i, (seg, seg_span)) in p.segments.iter().enumerate() {
+            if i > 0 {
+                self.push_synth("::", seg_span.start);
+            }
+            self.emit_ident(seg, *seg_span);
+        }
+    }
+
+    fn emit_use_tree(&mut self, tree: &UseTree) {
+        match tree {
+            UseTree::Path(p) => self.emit_use_path(p),
+            UseTree::Alias {
+                path,
+                alias,
+                alias_span,
+                span,
+            } => {
+                self.emit_use_path(path);
+                self.push_seg(" as ", *span, SegmentKind::Rewritten);
+                self.emit_ident(alias, *alias_span);
+            }
+            UseTree::Glob { prefix, span } => {
+                self.emit_use_path(prefix);
+                if !prefix.segments.is_empty() {
+                    self.push_synth("::", span.start);
+                }
+                self.push_seg("*", *span, SegmentKind::Rewritten);
+            }
+            UseTree::SelfRef { alias, span } => {
+                let kind =
+                    if alias.is_none() && self.source.get(span.start..span.end) == Some("self") {
+                        SegmentKind::Copied
+                    } else {
+                        SegmentKind::Rewritten
+                    };
+                self.push_seg("self", *span, kind);
+                if let Some((a, a_span)) = alias {
+                    self.push_seg(" as ", *span, SegmentKind::Rewritten);
+                    self.emit_ident(a, *a_span);
+                }
+            }
+            UseTree::Group {
+                prefix,
+                items,
+                span,
+            } => {
+                if let Some(p) = prefix {
+                    self.emit_use_path(p);
+                    if !p.segments.is_empty() {
+                        self.push_synth("::", span.start);
+                    }
+                }
+                self.push_synth("{", span.start);
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        self.push_synth(", ", span.start);
+                    }
+                    self.emit_use_tree(item);
+                }
+                self.push_synth("}", span.end);
+            }
+        }
     }
 
     fn emit_generics(&mut self, generics: &GenericParams) {
@@ -242,7 +348,7 @@ impl RsEmitter {
                     self.push_seg(&format!("'{name}"), *span, SegmentKind::Rewritten);
                 }
                 GenericParam::Type { name, span } => {
-                    self.push_seg(name, *span, SegmentKind::Copied);
+                    self.emit_ident(name, *span);
                 }
             }
         }
@@ -261,7 +367,7 @@ impl RsEmitter {
                     bounds,
                     span,
                 } => {
-                    self.push_seg(target, *span, SegmentKind::Rewritten);
+                    self.push_seg(&lower_ident(target), *span, SegmentKind::Rewritten);
                     self.push_synth(": ", span.start);
                     for (bi, bound) in bounds.iter().enumerate() {
                         if bi > 0 {
@@ -276,7 +382,7 @@ impl RsEmitter {
                     span,
                 } => {
                     self.push_seg(
-                        &format!("{target}: '{lifetime}"),
+                        &format!("{}: '{lifetime}", lower_ident(target)),
                         *span,
                         SegmentKind::Rewritten,
                     );
@@ -318,7 +424,7 @@ impl RsEmitter {
                     ty,
                     span,
                 } => {
-                    self.push_seg(name, *name_span, SegmentKind::Copied);
+                    self.emit_ident(name, *name_span);
                     self.push_synth(": ", span.start);
                     self.emit_type(ty);
                 }
@@ -334,12 +440,12 @@ impl RsEmitter {
             self.push_synth("\n", attr.span.end);
         }
         self.push_indent(f.span.start);
-        self.emit_visibility(f.visibility, f.span);
+        self.emit_visibility(&f.visibility, f.span);
         if f.is_async {
             self.push_seg("async ", f.span, SegmentKind::Rewritten);
         }
         self.push_seg("fn ", f.span, SegmentKind::Rewritten);
-        self.push_seg(&f.name, f.name_span, SegmentKind::Copied);
+        self.emit_ident(&f.name, f.name_span);
         if let Some(generics) = &f.generics {
             self.emit_generics(generics);
         }
@@ -370,7 +476,7 @@ impl RsEmitter {
             self.push_seg("async ", f.span, SegmentKind::Rewritten);
         }
         self.push_seg("fn ", f.span, SegmentKind::Rewritten);
-        self.push_seg(&f.name, f.name_span, SegmentKind::Copied);
+        self.emit_ident(&f.name, f.name_span);
         if let Some(generics) = &f.generics {
             self.emit_generics(generics);
         }
@@ -390,12 +496,12 @@ impl RsEmitter {
             self.push_synth("\n", attr.span.end);
         }
         self.push_indent(s.span.start);
-        self.emit_visibility(s.visibility, s.span);
+        self.emit_visibility(&s.visibility, s.span);
         if s.is_async {
             self.push_seg("async ", s.span, SegmentKind::Rewritten);
         }
         self.push_seg("fn ", s.span, SegmentKind::Rewritten);
-        self.push_seg(&s.name, s.name_span, SegmentKind::Copied);
+        self.emit_ident(&s.name, s.name_span);
         if let Some(generics) = &s.generics {
             self.emit_generics(generics);
         }
@@ -424,7 +530,7 @@ impl RsEmitter {
             self.push_seg("async ", s.span, SegmentKind::Rewritten);
         }
         self.push_seg("fn ", s.span, SegmentKind::Rewritten);
-        self.push_seg(&s.name, s.name_span, SegmentKind::Copied);
+        self.emit_ident(&s.name, s.name_span);
         if let Some(generics) = &s.generics {
             self.emit_generics(generics);
         }
@@ -442,9 +548,9 @@ impl RsEmitter {
             self.push_synth("\n", attr.span.end);
         }
         self.push_indent(st.span.start);
-        self.emit_visibility(st.visibility, st.span);
+        self.emit_visibility(&st.visibility, st.span);
         self.push_seg("struct ", st.span, SegmentKind::Rewritten);
-        self.push_seg(&st.name, st.span, SegmentKind::Rewritten);
+        self.push_seg(&lower_ident(&st.name), st.span, SegmentKind::Rewritten);
         if let Some(generics) = &st.generics {
             self.emit_generics(generics);
         }
@@ -460,8 +566,12 @@ impl RsEmitter {
                 self.push_synth("\n", attr.span.end);
             }
             self.push_indent(field.span.start);
-            self.emit_visibility(field.visibility, field.span);
-            self.push_seg(&field.name, field.span, SegmentKind::Rewritten);
+            self.emit_visibility(&field.visibility, field.span);
+            self.push_seg(
+                &lower_ident(&field.name),
+                field.span,
+                SegmentKind::Rewritten,
+            );
             self.push_synth(": ", field.span.start);
             self.emit_type(&field.ty);
             self.push_synth(",\n", field.span.end);
@@ -478,9 +588,9 @@ impl RsEmitter {
             self.push_synth("\n", attr.span.end);
         }
         self.push_indent(en.span.start);
-        self.emit_visibility(en.visibility, en.span);
+        self.emit_visibility(&en.visibility, en.span);
         self.push_seg("enum ", en.span, SegmentKind::Rewritten);
-        self.push_seg(&en.name, en.span, SegmentKind::Rewritten);
+        self.push_seg(&lower_ident(&en.name), en.span, SegmentKind::Rewritten);
         if let Some(generics) = &en.generics {
             self.emit_generics(generics);
         }
@@ -496,7 +606,11 @@ impl RsEmitter {
                 self.push_synth("\n", attr.span.end);
             }
             self.push_indent(variant.span.start);
-            self.push_seg(&variant.name, variant.span, SegmentKind::Rewritten);
+            self.push_seg(
+                &lower_ident(&variant.name),
+                variant.span,
+                SegmentKind::Rewritten,
+            );
             match &variant.payload {
                 VariantPayload::Unit => {}
                 VariantPayload::Tuple(tys) => {
@@ -515,7 +629,11 @@ impl RsEmitter {
                         if i > 0 {
                             self.push_synth(", ", field.span.start);
                         }
-                        self.push_seg(&field.name, field.span, SegmentKind::Rewritten);
+                        self.push_seg(
+                            &lower_ident(&field.name),
+                            field.span,
+                            SegmentKind::Rewritten,
+                        );
                         self.push_synth(": ", field.span.start);
                         self.emit_type(&field.ty);
                     }
@@ -547,9 +665,9 @@ impl RsEmitter {
             self.push_synth("\n", attr.span.end);
         }
         self.push_indent(tr.span.start);
-        self.emit_visibility(tr.visibility, tr.span);
+        self.emit_visibility(&tr.visibility, tr.span);
         self.push_seg("trait ", tr.span, SegmentKind::Rewritten);
-        self.push_seg(&tr.name, tr.span, SegmentKind::Rewritten);
+        self.push_seg(&lower_ident(&tr.name), tr.span, SegmentKind::Rewritten);
         if let Some(generics) = &tr.generics {
             self.emit_generics(generics);
         }
@@ -563,7 +681,11 @@ impl RsEmitter {
                 TraitItem::AssocType { docs, name, span } => {
                     self.emit_spanned_docs(docs);
                     self.push_indent(span.start);
-                    self.push_seg(&format!("type {name}"), *span, SegmentKind::Rewritten);
+                    self.push_seg(
+                        &format!("type {}", lower_ident(name)),
+                        *span,
+                        SegmentKind::Rewritten,
+                    );
                     self.push_synth(";\n", span.end);
                 }
                 TraitItem::FunctionSig(f) => self.emit_function_sig(f),
@@ -609,7 +731,11 @@ impl RsEmitter {
                 } => {
                     self.emit_spanned_docs(docs);
                     self.push_indent(span.start);
-                    self.push_seg(&format!("type {name} = "), *span, SegmentKind::Rewritten);
+                    self.push_seg(
+                        &format!("type {} = ", lower_ident(name)),
+                        *span,
+                        SegmentKind::Rewritten,
+                    );
                     self.emit_type(ty);
                     self.push_synth(";\n", span.end);
                 }
@@ -688,7 +814,7 @@ impl RsEmitter {
         self.indent += 1;
         self.push_indent(u.span.start);
         self.push_synth("let ", u.binding_span.start);
-        self.push_seg(&u.binding, u.binding_span, SegmentKind::Copied);
+        self.emit_ident(&u.binding, u.binding_span);
         let borrow_op = if u.is_mutable { " = &mut " } else { " = &" };
         self.push_synth(borrow_op, target_start);
         self.emit_expr(&u.target);
@@ -830,11 +956,14 @@ impl RsEmitter {
                 self.push_seg("()", *span, SegmentKind::Copied);
             }
             TypeExpr::Path {
+                roots,
                 segments,
                 args,
                 span,
             } => {
-                self.push_seg(&segments.join("::"), *span, SegmentKind::Rewritten);
+                self.emit_path_roots(roots);
+                let lowered_segs: Vec<String> = segments.iter().map(|s| lower_ident(s)).collect();
+                self.push_seg(&lowered_segs.join("::"), *span, SegmentKind::Rewritten);
                 if !args.is_empty() {
                     self.push_synth("<", span.start);
                     for (i, arg) in args.iter().enumerate() {
@@ -898,17 +1027,20 @@ impl RsEmitter {
             } => {
                 if *is_mutable {
                     self.push_seg("mut ", *span, SegmentKind::Rewritten);
-                    self.push_seg(name, *span, SegmentKind::Rewritten);
+                    self.push_seg(&lower_ident(name), *span, SegmentKind::Rewritten);
                 } else {
-                    self.push_seg(name, *span, SegmentKind::Copied);
+                    self.emit_ident(name, *span);
                 }
             }
-            Pattern::Path { segments, .. } => {
+            Pattern::Path {
+                roots, segments, ..
+            } => {
+                self.emit_path_roots(roots);
                 for (i, (seg, seg_span)) in segments.iter().enumerate() {
                     if i > 0 {
                         self.push_synth("::", seg_span.start);
                     }
-                    self.push_seg(seg, *seg_span, SegmentKind::Copied);
+                    self.emit_ident(seg, *seg_span);
                 }
             }
             Pattern::Literal { raw, span } => self.push_seg(raw, *span, SegmentKind::Copied),
@@ -925,8 +1057,15 @@ impl RsEmitter {
                 }
                 self.push_synth(")", span.end);
             }
-            Pattern::TupleVariant { path, elems, span } => {
-                self.push_seg(&path.join("::"), *span, SegmentKind::Rewritten);
+            Pattern::TupleVariant {
+                roots,
+                path,
+                elems,
+                span,
+            } => {
+                self.emit_path_roots(roots);
+                let lowered_segs: Vec<String> = path.iter().map(|s| lower_ident(s)).collect();
+                self.push_seg(&lowered_segs.join("::"), *span, SegmentKind::Rewritten);
                 self.push_synth("(", span.start);
                 for (i, elem) in elems.iter().enumerate() {
                     if i > 0 {
@@ -957,29 +1096,38 @@ impl RsEmitter {
 
     fn emit_expr(&mut self, expr: &Expr) {
         match expr {
-            Expr::Ident { name, span } => self.push_seg(name, *span, SegmentKind::Copied),
-            Expr::Path { segments, .. } => {
+            Expr::Ident { name, span } => self.emit_ident(name, *span),
+            Expr::Path {
+                roots, segments, ..
+            } => {
+                self.emit_path_roots(roots);
                 for (i, (seg, seg_span)) in segments.iter().enumerate() {
                     if i > 0 {
                         self.push_synth("::", seg_span.start);
                     }
-                    self.push_seg(seg, *seg_span, SegmentKind::Copied);
+                    self.emit_ident(seg, *seg_span);
                 }
             }
             Expr::Literal { raw, span } => self.push_seg(raw, *span, SegmentKind::Copied),
-            Expr::StructLit { path, fields, span } => {
+            Expr::StructLit {
+                roots,
+                path,
+                fields,
+                span,
+            } => {
+                self.emit_path_roots(roots);
                 for (i, (seg, seg_span)) in path.iter().enumerate() {
                     if i > 0 {
                         self.push_synth("::", seg_span.start);
                     }
-                    self.push_seg(seg, *seg_span, SegmentKind::Copied);
+                    self.emit_ident(seg, *seg_span);
                 }
                 self.push_synth(" { ", span.start);
                 for (i, (fname, val, fspan)) in fields.iter().enumerate() {
                     if i > 0 {
                         self.push_synth(", ", fspan.start);
                     }
-                    self.push_seg(fname, *fspan, SegmentKind::Rewritten);
+                    self.push_seg(&lower_ident(fname), *fspan, SegmentKind::Rewritten);
                     if let Some(v) = val {
                         self.push_synth(": ", fspan.start);
                         self.emit_expr(v);
@@ -1085,7 +1233,7 @@ impl RsEmitter {
                 let wrap = needs_postfix_receiver_parens(base);
                 self.emit_expr_with_parens(base, wrap);
                 self.push_synth(".", span.start);
-                self.push_seg(field, *field_span, SegmentKind::Copied);
+                self.emit_ident(field, *field_span);
             }
             Expr::Call { callee, args, span } => {
                 let wrap = needs_postfix_receiver_parens(callee);
@@ -1109,7 +1257,7 @@ impl RsEmitter {
                 let wrap = needs_postfix_receiver_parens(receiver);
                 self.emit_expr_with_parens(receiver, wrap);
                 self.push_synth(".", span.start);
-                self.push_seg(method, *method_span, SegmentKind::Copied);
+                self.emit_ident(method, *method_span);
                 self.push_synth("(", span.start);
                 for (i, arg) in args.iter().enumerate() {
                     if i > 0 {
@@ -1126,7 +1274,9 @@ impl RsEmitter {
                 span,
             } => {
                 let parent_prec = binary_precedence(*op);
-                let wrap_left = needs_binary_child_parens(left, parent_prec, false);
+                let wrap_left = needs_binary_child_parens(left, parent_prec, false)
+                    || (matches!(op, BinaryOp::Lt | BinaryOp::Le)
+                        && matches!(left.as_ref(), Expr::Cast { .. }));
                 let wrap_right = needs_binary_child_parens(right, parent_prec, true);
                 self.emit_expr_with_parens(left, wrap_left);
                 let op_str = match op {
@@ -1146,6 +1296,14 @@ impl RsEmitter {
                 };
                 self.push_seg(op_str, *span, SegmentKind::Rewritten);
                 self.emit_expr_with_parens(right, wrap_right);
+            }
+            Expr::Cast {
+                expr, ty, as_span, ..
+            } => {
+                let wrap = needs_cast_operand_parens(expr);
+                self.emit_expr_with_parens(expr, wrap);
+                self.push_seg(" as ", *as_span, SegmentKind::Rewritten);
+                self.emit_type(ty);
             }
             Expr::Unary { op, inner, span } => {
                 let op_str = match op {
@@ -1186,7 +1344,11 @@ impl RsEmitter {
             if i > 0 {
                 self.push_synth(", ", param.span.start);
             }
-            self.push_seg(&param.name, param.span, SegmentKind::Rewritten);
+            self.push_seg(
+                &lower_ident(&param.name),
+                param.span,
+                SegmentKind::Rewritten,
+            );
             if let Some(ty) = &param.ty {
                 self.push_synth(": ", param.span.start);
                 self.emit_type(ty);
@@ -1249,10 +1411,21 @@ pub(crate) fn needs_binary_child_parens(child: &Expr, parent_prec: u8, is_right:
     }
 }
 
+pub(crate) fn needs_cast_operand_parens(inner: &Expr) -> bool {
+    matches!(
+        inner,
+        Expr::Binary { .. }
+            | Expr::Range { .. }
+            | Expr::Closure(_)
+            | Expr::Move { .. }
+            | Expr::Spawn { .. }
+    )
+}
+
 pub(crate) fn needs_unary_operand_parens(inner: &Expr) -> bool {
     matches!(
         inner,
-        Expr::Binary { .. } | Expr::Closure(_) | Expr::Range { .. }
+        Expr::Binary { .. } | Expr::Cast { .. } | Expr::Closure(_) | Expr::Range { .. }
     )
 }
 
@@ -1261,6 +1434,7 @@ pub(crate) fn needs_postfix_receiver_parens(receiver: &Expr) -> bool {
         receiver,
         Expr::Unary { .. }
             | Expr::Binary { .. }
+            | Expr::Cast { .. }
             | Expr::Borrow { .. }
             | Expr::Move { .. }
             | Expr::Closure(_)
@@ -1274,6 +1448,7 @@ pub(crate) fn contains_bare_struct_lit(expr: &Expr) -> bool {
         Expr::Binary { left, right, .. } => {
             contains_bare_struct_lit(left) || contains_bare_struct_lit(right)
         }
+        Expr::Cast { expr, .. } => contains_bare_struct_lit(expr),
         Expr::Unary { inner, .. }
         | Expr::Borrow { inner, .. }
         | Expr::Move { inner, .. }
@@ -1310,6 +1485,7 @@ fn expr_span(expr: &Expr) -> Span {
         | Expr::Call { span, .. }
         | Expr::MethodCall { span, .. }
         | Expr::Binary { span, .. }
+        | Expr::Cast { span, .. }
         | Expr::Unary { span, .. }
         | Expr::Tuple { span, .. } => *span,
         Expr::Closure(c) => c.span,
@@ -1355,6 +1531,7 @@ mod tests {
                     name: String::from("entry"),
                     name_span: Span::new(17, 22),
                     ty: TypeExpr::Path {
+                        roots: vec![],
                         segments: vec![String::from("String")],
                         args: vec![],
                         span,
@@ -1469,8 +1646,10 @@ mod tests {
                         }],
                         returns_span: s,
                         return_type: TypeExpr::Path {
+                            roots: vec![],
                             segments: vec![String::from("Option")],
                             args: vec![TypeExpr::Path {
+                                roots: vec![],
                                 segments: vec![String::from("Self"), String::from("Item")],
                                 args: vec![],
                                 span: s,
@@ -1588,6 +1767,7 @@ mod tests {
             },
             ty: Some(TypeExpr::Tuple {
                 elems: vec![TypeExpr::Path {
+                    roots: vec![],
                     segments: vec![String::from("i32")],
                     args: vec![],
                     span: s,
@@ -1937,6 +2117,82 @@ End Impl
         assert!(formatted.contains("/// variant doc\n"));
         assert!(formatted.contains("/// assoc doc\n"));
         assert!(formatted.contains("/// impl assoc doc\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn maps_escaped_ident_as_rewritten_and_projects_per_root_and_self_alias_spans()
+    -> Result<(), LowerError> {
+        let vr = "\
+Use foo::{self As f}
+Public(In super::super::missing_mod) Function `match`(`match`: i32) Returns i32
+    Return `match`
+End Function
+";
+        let parsed = vr_syntax::parse(vr);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            parsed.diagnostics
+        );
+        let lowered = Lowerer::new().lower_module(vr, &parsed.module)?;
+
+        // 1. `` `match` `` (7 bytes) -> `r#match` (7 bytes) MUST be Rewritten (never Copied).
+        let rs_match_pos = lowered.rs_source.find("r#match").unwrap_or(0);
+        assert!(rs_match_pos > 0);
+        let proj_match = lowered
+            .span_map
+            .rs_to_vr(Span::new(rs_match_pos, rs_match_pos + "r#match".len()));
+        assert!(
+            !proj_match.single_copied_segment,
+            "escaped ident `match` -> r#match must not be tagged Copied"
+        );
+        assert_eq!(
+            vr.get(proj_match.vr_span.start..proj_match.vr_span.end),
+            Some("`match`")
+        );
+
+        // 2. Per-root exact span projection for `Public(In super::super::missing_mod)`:
+        //    first `super` and second `super` must map to their own exact slices (not col 1 `Public`).
+        let first_rs_super = lowered.rs_source.find("super").unwrap_or(0);
+        let second_rs_super = lowered
+            .rs_source
+            .get(first_rs_super + 5..)
+            .and_then(|rest| rest.find("super"))
+            .map_or(0, |off| first_rs_super + 5 + off);
+        assert!(first_rs_super > 0 && second_rs_super > first_rs_super);
+
+        let proj_super1 = lowered
+            .span_map
+            .rs_to_vr(Span::new(first_rs_super, first_rs_super + 5));
+        let proj_super2 = lowered
+            .span_map
+            .rs_to_vr(Span::new(second_rs_super, second_rs_super + 5));
+        assert!(proj_super1.single_copied_segment);
+        assert!(proj_super2.single_copied_segment);
+        assert_eq!(
+            vr.get(proj_super1.vr_span.start..proj_super1.vr_span.end),
+            Some("super")
+        );
+        assert_eq!(
+            vr.get(proj_super2.vr_span.start..proj_super2.vr_span.end),
+            Some("super")
+        );
+        assert!(
+            proj_super2.vr_span.start > proj_super1.vr_span.end,
+            "second super must map strictly after first super"
+        );
+
+        // 3. `Use foo::{self As f}`: `self` must be Rewritten (not Copied with enclosing `self As f` span).
+        let rs_self_pos = lowered.rs_source.find("self as f").unwrap_or(0);
+        assert!(rs_self_pos > 0);
+        let proj_self = lowered
+            .span_map
+            .rs_to_vr(Span::new(rs_self_pos, rs_self_pos + 4));
+        assert!(
+            !proj_self.single_copied_segment,
+            "self in `self As f` must not be Copied with enclosing span"
+        );
         Ok(())
     }
 }

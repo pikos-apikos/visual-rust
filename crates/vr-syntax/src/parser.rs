@@ -5,11 +5,11 @@ use crate::ast::{
     EnumDecl, EnumVariant, Expr, ForStmt, FunctionDecl, FunctionSig, GenericParam, GenericParams,
     IfStmt, ImplDecl, ImplItem, Item, MacroDelim, MatchStmt, OpaqueAttr, OpaqueMacro, Param,
     Pattern, SelfKind, Stmt, StructDecl, StructField, SubDecl, SubSig, TraitDecl, TraitItem,
-    TypeExpr, UnaryOp, UseDecl, UsingStmt, VariantPayload, Visibility, WhereClause, WherePredicate,
-    WhileStmt,
+    TypeExpr, UnaryOp, UseDecl, UsePath, UseTree, UsingStmt, VariantPayload, Visibility,
+    WhereClause, WherePredicate, WhileStmt,
 };
 use crate::lexer::Lexer;
-use crate::token::{Keyword, Token, TokenKind};
+use crate::token::{Keyword, PathRootKind, Token, TokenKind};
 
 const MAX_RECURSION_DEPTH: usize = 64;
 
@@ -288,6 +288,20 @@ impl<'a> Parser<'a> {
 
     fn expect_ident(&mut self, context: &str) -> Option<(String, Span)> {
         match self.peek().clone() {
+            TokenKind::Ident(name) | TokenKind::EscapedIdent(name) => {
+                let span = self.bump().span;
+                Some((name, span))
+            }
+            _ => {
+                let span = self.peek_span();
+                self.error("VR1003", format!("expected identifier for {context}"), span);
+                None
+            }
+        }
+    }
+
+    fn expect_plain_ident(&mut self, context: &str) -> Option<(String, Span)> {
+        match self.peek().clone() {
             TokenKind::Ident(name) => {
                 let span = self.bump().span;
                 Some((name, span))
@@ -298,6 +312,61 @@ impl<'a> Parser<'a> {
                 None
             }
         }
+    }
+
+    /// Parses leading qualified path roots (`crate::`, `super::` possibly repeated, or `self::`).
+    /// Does not consume bare `self` if not followed by `::`.
+    fn parse_path_roots(&mut self) -> Result<Vec<(PathRootKind, Span)>, ()> {
+        let mut roots = Vec::new();
+        loop {
+            match self.peek() {
+                TokenKind::PathRoot(root) => {
+                    let root = *root;
+                    let root_span = self.bump().span;
+                    if !roots.is_empty() && root != PathRootKind::Super {
+                        self.error(
+                            "VR1004",
+                            format!(
+                                "path root `{}::` is only allowed at the start of a path",
+                                root.as_str()
+                            ),
+                            root_span,
+                        );
+                        return Err(());
+                    }
+                    if roots.iter().any(|(r, _)| *r != PathRootKind::Super) {
+                        self.error(
+                            "VR1004",
+                            "only `super::` may be repeated as a qualified path root",
+                            root_span,
+                        );
+                        return Err(());
+                    }
+                    if self.eat(&TokenKind::ColonColon).is_none() {
+                        self.error(
+                            "VR1004",
+                            format!("expected `::` after `{}` path root", root.as_str()),
+                            self.peek_span(),
+                        );
+                        return Err(());
+                    }
+                    roots.push((root, root_span));
+                }
+                TokenKind::Keyword(Keyword::SelfValue)
+                    if roots.is_empty()
+                        && matches!(
+                            self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                            Some(TokenKind::ColonColon)
+                        ) =>
+                {
+                    let self_span = self.bump().span; // `self`
+                    self.bump(); // `::`
+                    roots.push((PathRootKind::SelfModule, self_span));
+                }
+                _ => break,
+            }
+        }
+        Ok(roots)
     }
 
     fn expect_token(&mut self, expected: &TokenKind, label: &str) -> Option<Span> {
@@ -500,15 +569,90 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_visibility(&mut self) -> Visibility {
-        if self.eat_kw(Keyword::Public).is_some() {
-            if self.eat(&TokenKind::LParen).is_some() {
-                let _ = self.expect_kw(Keyword::Crate);
+        let pub_span = match self.eat_kw(Keyword::Public) {
+            Some(sp) => sp,
+            None => return Visibility::Private,
+        };
+        if self.eat(&TokenKind::LParen).is_some() {
+            if self.eat_kw(Keyword::Crate).is_some() {
                 let _ = self.expect_token(&TokenKind::RParen, ")");
                 return Visibility::PublicCrate;
             }
+            if self.eat_kw(Keyword::Super).is_some() {
+                let _ = self.expect_token(&TokenKind::RParen, ")");
+                return Visibility::PublicSuper;
+            }
+            if self.eat_kw(Keyword::In).is_some() {
+                let Ok(roots) = self.parse_path_roots() else {
+                    let _ = self.eat(&TokenKind::RParen);
+                    return Visibility::Public;
+                };
+                if roots.is_empty() {
+                    self.error(
+                        "VR1004",
+                        "`Public(In ...)` requires a `crate::` or `super::` qualified module path",
+                        self.peek_span(),
+                    );
+                    while !matches!(
+                        self.peek(),
+                        TokenKind::RParen | TokenKind::Newline | TokenKind::Eof
+                    ) {
+                        self.bump();
+                    }
+                    let _ = self.eat(&TokenKind::RParen);
+                    return Visibility::Public;
+                }
+                if roots.iter().any(|(r, _)| *r == PathRootKind::SelfModule) {
+                    self.error(
+                        "VR1004",
+                        "`Public(In self::...)` is not supported",
+                        self.peek_span(),
+                    );
+                    while !matches!(
+                        self.peek(),
+                        TokenKind::RParen | TokenKind::Newline | TokenKind::Eof
+                    ) {
+                        self.bump();
+                    }
+                    let _ = self.eat(&TokenKind::RParen);
+                    return Visibility::Public;
+                }
+                let Some((first, first_span)) = self.expect_ident("visibility module path") else {
+                    let _ = self.eat(&TokenKind::RParen);
+                    return Visibility::Public;
+                };
+                let mut segments = vec![(first, first_span)];
+                while self.eat(&TokenKind::ColonColon).is_some() {
+                    let Some((seg, seg_span)) = self.expect_ident("visibility module path segment")
+                    else {
+                        break;
+                    };
+                    segments.push((seg, seg_span));
+                }
+                let rp = self
+                    .expect_token(&TokenKind::RParen, ")")
+                    .unwrap_or(self.prev_span());
+                return Visibility::PublicIn {
+                    roots,
+                    segments,
+                    span: pub_span.merge(rp),
+                };
+            }
+            self.error(
+                "VR1004",
+                "expected `Crate`, `Super`, or `In <path>` inside `Public(...)`",
+                self.peek_span(),
+            );
+            while !matches!(
+                self.peek(),
+                TokenKind::RParen | TokenKind::Newline | TokenKind::Eof
+            ) {
+                self.bump();
+            }
+            let _ = self.eat(&TokenKind::RParen);
             return Visibility::Public;
         }
-        Visibility::Private
+        Visibility::Public
     }
 
     // -------------------------------------------------------------------------
@@ -639,28 +783,223 @@ impl<'a> Parser<'a> {
         } else {
             start
         };
-        let mut path = Vec::new();
-        let (first, mut end) = self.expect_ident("use path")?;
-        path.push(first);
-        while self.eat(&TokenKind::ColonColon).is_some() {
-            let (seg, seg_span) = self.expect_ident("use path segment")?;
-            path.push(seg);
-            end = seg_span;
-        }
-        let alias = if self.eat_kw(Keyword::As).is_some() {
-            let (a, a_span) = self.expect_ident("use alias")?;
-            end = a_span;
-            Some(a)
-        } else {
-            None
-        };
+        let tree = self.parse_use_tree(true, false)?;
+        let end = self.prev_span();
         self.expect_newline_or_eof();
         Some(UseDecl {
             visibility,
-            path,
-            alias,
+            tree,
             span: decl_start.merge(end),
         })
+    }
+
+    fn parse_use_tree(&mut self, is_top_level: bool, in_prefixed_group: bool) -> Option<UseTree> {
+        let start = self.peek_span();
+        if !self.enter_depth(start) {
+            return None;
+        }
+        let res = self.parse_use_tree_inner(is_top_level, in_prefixed_group, start);
+        self.exit_depth();
+        res
+    }
+
+    fn parse_use_tree_inner(
+        &mut self,
+        is_top_level: bool,
+        in_prefixed_group: bool,
+        start: Span,
+    ) -> Option<UseTree> {
+        if *self.peek() == TokenKind::Star {
+            let star_span = self.bump().span;
+            if is_top_level || !in_prefixed_group {
+                self.error(
+                    "VR1004",
+                    "top-level or bare `*` glob import requires a module prefix",
+                    star_span,
+                );
+                return None;
+            }
+            return Some(UseTree::Glob {
+                prefix: UsePath {
+                    roots: Vec::new(),
+                    segments: Vec::new(),
+                    span: star_span,
+                },
+                span: star_span,
+            });
+        }
+
+        // Bare group without prefix: `Use {a, b}` or nested `{...}`
+        if *self.peek() == TokenKind::LBrace {
+            let items = self.parse_use_group_items(in_prefixed_group)?;
+            let end = self.prev_span();
+            return Some(UseTree::Group {
+                prefix: None,
+                items,
+                span: start.merge(end),
+            });
+        }
+
+        // `self` inside a group: `Use foo::{self, bar}` or `self As alias`
+        if !is_top_level
+            && self.at_kw(Keyword::SelfValue)
+            && !matches!(
+                self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                Some(TokenKind::ColonColon)
+            )
+        {
+            let self_span = self.bump().span;
+            let alias = if self.eat_kw(Keyword::As).is_some() {
+                if *self.peek() == TokenKind::Underscore {
+                    let sp = self.bump().span;
+                    self.error("VR1004", "unnamed `_` use alias is not supported", sp);
+                    return None;
+                }
+                let (a, a_span) = self.expect_ident("use alias")?;
+                Some((a, a_span))
+            } else {
+                None
+            };
+            let end = alias.as_ref().map_or(self_span, |(_, sp)| *sp);
+            return Some(UseTree::SelfRef {
+                alias,
+                span: self_span.merge(end),
+            });
+        }
+
+        let roots = if is_top_level {
+            self.parse_path_roots().ok()?
+        } else {
+            if matches!(self.peek(), TokenKind::PathRoot(_)) {
+                let sp = self.bump().span;
+                self.error(
+                    "VR1004",
+                    "path roots (`crate::`, `super::`, `self::`) are only allowed at the top level of a `Use` path",
+                    sp,
+                );
+                return None;
+            }
+            Vec::new()
+        };
+
+        // After `crate::` / `super::` / `self::`, allow `{...}` or `*` directly
+        if !roots.is_empty() && *self.peek() == TokenKind::LBrace {
+            let prefix = UsePath {
+                roots,
+                segments: Vec::new(),
+                span: start.merge(self.prev_span()),
+            };
+            let items = self.parse_use_group_items(true)?;
+            let end = self.prev_span();
+            return Some(UseTree::Group {
+                prefix: Some(prefix),
+                items,
+                span: start.merge(end),
+            });
+        }
+        if !roots.is_empty() && *self.peek() == TokenKind::Star {
+            let star_span = self.bump().span;
+            let prefix = UsePath {
+                roots,
+                segments: Vec::new(),
+                span: start.merge(star_span),
+            };
+            return Some(UseTree::Glob {
+                prefix,
+                span: start.merge(star_span),
+            });
+        }
+
+        let (first, mut end) = self.expect_ident("use path")?;
+        let mut segments = vec![(first, end)];
+
+        while self.eat(&TokenKind::ColonColon).is_some() {
+            if *self.peek() == TokenKind::LBrace {
+                let prefix = UsePath {
+                    roots,
+                    segments,
+                    span: start.merge(end),
+                };
+                let items = self.parse_use_group_items(true)?;
+                let gend = self.prev_span();
+                return Some(UseTree::Group {
+                    prefix: Some(prefix),
+                    items,
+                    span: start.merge(gend),
+                });
+            }
+            if *self.peek() == TokenKind::Star {
+                let star_span = self.bump().span;
+                let prefix = UsePath {
+                    roots,
+                    segments,
+                    span: start.merge(end),
+                };
+                return Some(UseTree::Glob {
+                    prefix,
+                    span: start.merge(star_span),
+                });
+            }
+            let (seg, seg_span) = self.expect_ident("use path segment")?;
+            segments.push((seg, seg_span));
+            end = seg_span;
+        }
+
+        let path = UsePath {
+            roots,
+            segments,
+            span: start.merge(end),
+        };
+
+        if self.eat_kw(Keyword::As).is_some() {
+            if *self.peek() == TokenKind::Underscore {
+                let sp = self.bump().span;
+                self.error("VR1004", "unnamed `_` use alias is not supported", sp);
+                return None;
+            }
+            let (alias, alias_span) = self.expect_ident("use alias")?;
+            return Some(UseTree::Alias {
+                path,
+                alias,
+                alias_span,
+                span: start.merge(alias_span),
+            });
+        }
+
+        Some(UseTree::Path(path))
+    }
+
+    fn parse_use_group_items(&mut self, in_prefixed_group: bool) -> Option<Vec<UseTree>> {
+        let lb = self.expect_token(&TokenKind::LBrace, "{")?;
+        self.skip_newlines();
+        let mut items = Vec::new();
+        while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
+            let before = self.pos;
+            if let Some(item) = self.parse_use_tree(false, in_prefixed_group) {
+                items.push(item);
+            } else {
+                break;
+            }
+            self.skip_newlines();
+            if self.eat(&TokenKind::Comma).is_some() {
+                self.skip_newlines();
+            } else {
+                break;
+            }
+            if self.pos == before && !self.at_eof() {
+                self.bump();
+            }
+        }
+        let rb = self.expect_token(&TokenKind::RBrace, "}")?;
+        if items.is_empty() {
+            self.error(
+                "VR1004",
+                "empty `Use` import group `{}` is not allowed",
+                lb.merge(rb),
+            );
+            return None;
+        }
+        Some(items)
     }
 
     fn parse_generic_params(&mut self) -> Option<GenericParams> {
@@ -688,7 +1027,7 @@ impl<'a> Parser<'a> {
                         lt_kw,
                     );
                 }
-                if let Some((name, nspan)) = self.expect_ident("lifetime parameter") {
+                if let Some((name, nspan)) = self.expect_plain_ident("lifetime parameter") {
                     end = nspan;
                     params.push(GenericParam::Lifetime {
                         name,
@@ -728,10 +1067,10 @@ impl<'a> Parser<'a> {
 
         loop {
             if let Some(lt_kw) = self.eat_kw(Keyword::Lifetime) {
-                let (longer, _) = self.expect_ident("lifetime name")?;
+                let (longer, _) = self.expect_plain_ident("lifetime name")?;
                 self.expect_kw(Keyword::Outlives)?;
                 self.expect_kw(Keyword::Lifetime)?;
-                let (shorter, sspan) = self.expect_ident("lifetime name")?;
+                let (shorter, sspan) = self.expect_plain_ident("lifetime name")?;
                 end = sspan;
                 predicates.push(WherePredicate::LifetimeOutlives {
                     longer,
@@ -761,7 +1100,7 @@ impl<'a> Parser<'a> {
                     });
                 } else if self.eat_kw(Keyword::Outlives).is_some() {
                     self.expect_kw(Keyword::Lifetime)?;
-                    let (lifetime, lspan) = self.expect_ident("lifetime name")?;
+                    let (lifetime, lspan) = self.expect_plain_ident("lifetime name")?;
                     end = lspan;
                     predicates.push(WherePredicate::TypeOutlives {
                         target,
@@ -990,17 +1329,18 @@ impl<'a> Parser<'a> {
                     && let Some(ty) = self.parse_type()
                 {
                     let f_end = self.prev_span();
+                    let span = if f_vis == Visibility::Private {
+                        f_name_span.merge(f_end)
+                    } else {
+                        f_start.merge(f_end)
+                    };
                     fields.push(StructField {
                         docs: f_docs,
                         attrs: f_attrs,
                         visibility: f_vis,
                         name: f_name,
                         ty,
-                        span: if f_vis == Visibility::Private {
-                            f_name_span.merge(f_end)
-                        } else {
-                            f_start.merge(f_end)
-                        },
+                        span,
                     });
                 }
             }
@@ -1729,7 +2069,7 @@ impl<'a> Parser<'a> {
         if !self.enter_depth(self.peek_span()) {
             return None;
         }
-        let res = self.parse_type_inner(true);
+        let res = self.parse_type_inner(true, false);
         self.exit_depth();
         res
     }
@@ -1738,17 +2078,30 @@ impl<'a> Parser<'a> {
         if !self.enter_depth(self.peek_span()) {
             return None;
         }
-        let res = self.parse_type_inner(false);
+        let res = self.parse_type_inner(false, false);
         self.exit_depth();
         res
     }
 
-    fn parse_type_inner(&mut self, allow_multi_of: bool) -> Option<TypeExpr> {
+    fn parse_cast_type(&mut self) -> Option<TypeExpr> {
+        if !self.enter_depth(self.peek_span()) {
+            return None;
+        }
+        let res = self.parse_type_inner(false, true);
+        self.exit_depth();
+        res
+    }
+
+    fn parse_type_inner(
+        &mut self,
+        allow_multi_of: bool,
+        allow_lt_termination: bool,
+    ) -> Option<TypeExpr> {
         let start = self.peek_span();
 
         // Lifetime argument: `Lifetime a`
         if self.eat_kw(Keyword::Lifetime).is_some() {
-            let (name, nspan) = self.expect_ident("lifetime name")?;
+            let (name, nspan) = self.expect_plain_ident("lifetime name")?;
             return Some(TypeExpr::Lifetime {
                 name,
                 span: start.merge(nspan),
@@ -1758,7 +2111,7 @@ impl<'a> Parser<'a> {
         // Borrow type: `Borrow [Lifetime a] [Mutable] Type`
         if self.eat_kw(Keyword::Borrow).is_some() {
             let lifetime = if self.eat_kw(Keyword::Lifetime).is_some() {
-                let (lt, _) = self.expect_ident("lifetime name")?;
+                let (lt, _) = self.expect_plain_ident("lifetime name")?;
                 Some(lt)
             } else {
                 None
@@ -1766,6 +2119,8 @@ impl<'a> Parser<'a> {
             let is_mutable = self.eat_kw(Keyword::Mutable).is_some();
             let inner = if allow_multi_of {
                 self.parse_type()?
+            } else if allow_lt_termination {
+                self.parse_cast_type()?
             } else {
                 self.parse_type_arg()?
             };
@@ -1834,14 +2189,15 @@ impl<'a> Parser<'a> {
             });
         }
 
-        // TypePath (`Self` | `Ident`) { (`::` | `.`) Ident } [ `Of` ... ]
+        // TypePath (`crate::`/`super::`/`self::`)* (`Self` | `Ident` | `EscapedIdent`) { (`::` | `.`) Ident } [ `Of` ... ]
+        let roots = self.parse_path_roots().ok()?;
         let mut segments = Vec::new();
         let mut end = match self.peek().clone() {
-            TokenKind::Keyword(Keyword::SelfType) => {
+            TokenKind::Keyword(Keyword::SelfType) if roots.is_empty() => {
                 segments.push(String::from("Self"));
                 self.bump().span
             }
-            TokenKind::Ident(name) => {
+            TokenKind::Ident(name) | TokenKind::EscapedIdent(name) => {
                 segments.push(name);
                 self.bump().span
             }
@@ -1858,8 +2214,9 @@ impl<'a> Parser<'a> {
             end = seg_span;
         }
 
-        // Reject Rust angle-bracket generics in type position with a clear diagnostic.
-        if *self.peek() == TokenKind::Lt {
+        // Reject Rust angle-bracket generics in type position with a clear diagnostic,
+        // except in cast-type position where `<` starts a comparison operator (e.g. `x As i32 < y`).
+        if !allow_lt_termination && *self.peek() == TokenKind::Lt {
             let lt_span = self.peek_span();
             self.error(
                 "VR1002",
@@ -1872,7 +2229,11 @@ impl<'a> Parser<'a> {
         let mut args = Vec::new();
         if self.eat_kw(Keyword::Of).is_some() {
             self.skip_newlines();
-            let first_arg = self.parse_type_arg()?;
+            let first_arg = if allow_lt_termination {
+                self.parse_cast_type()?
+            } else {
+                self.parse_type_arg()?
+            };
             end = self.prev_span();
             args.push(first_arg);
 
@@ -1888,6 +2249,7 @@ impl<'a> Parser<'a> {
         }
 
         Some(TypeExpr::Path {
+            roots,
             segments,
             args,
             span: start.merge(end),
@@ -1944,16 +2306,18 @@ impl<'a> Parser<'a> {
                 Some(TokenKind::Keyword(Keyword::SelfValue)),
             ) => true,
             // Next parameter or field: `Ident :`
-            (Some(TokenKind::Ident(_)), Some(TokenKind::Colon), _) => true,
-            // Next untyped closure parameter: `Ident )` or `Ident ,`
-            (Some(TokenKind::Ident(_)), Some(TokenKind::RParen | TokenKind::Comma), _)
-                if self.in_closure_params =>
-            {
+            (Some(TokenKind::Ident(_) | TokenKind::EscapedIdent(_)), Some(TokenKind::Colon), _) => {
                 true
             }
+            // Next untyped closure parameter: `Ident )` or `Ident ,`
+            (
+                Some(TokenKind::Ident(_) | TokenKind::EscapedIdent(_)),
+                Some(TokenKind::RParen | TokenKind::Comma),
+                _,
+            ) if self.in_closure_params => true,
             // Next Where predicate: `Ident Implements`, `Ident Outlives`, `Lifetime Ident Outlives`
             (
-                Some(TokenKind::Ident(_)),
+                Some(TokenKind::Ident(_) | TokenKind::EscapedIdent(_)),
                 Some(TokenKind::Keyword(Keyword::Implements | Keyword::Outlives)),
                 _,
             )
@@ -1989,7 +2353,8 @@ impl<'a> Parser<'a> {
             TokenKind::IntLit(raw)
             | TokenKind::FloatLit(raw)
             | TokenKind::StringLit(raw)
-            | TokenKind::CharLit(raw) => {
+            | TokenKind::CharLit(raw)
+            | TokenKind::ByteLit(raw) => {
                 self.bump();
                 Some(Pattern::Literal { raw, span: start })
             }
@@ -2036,8 +2401,12 @@ impl<'a> Parser<'a> {
                     span: start.merge(nspan),
                 })
             }
-            TokenKind::Ident(first) => {
-                let first_span = self.bump().span;
+            TokenKind::PathRoot(_)
+            | TokenKind::Keyword(Keyword::SelfValue)
+            | TokenKind::Ident(_)
+            | TokenKind::EscapedIdent(_) => {
+                let roots = self.parse_path_roots().ok()?;
+                let (first, first_span) = self.expect_ident("pattern")?;
                 let mut segs = vec![(first.clone(), first_span)];
                 let mut end = first_span;
                 while self.eat(&TokenKind::ColonColon).is_some() {
@@ -2064,17 +2433,20 @@ impl<'a> Parser<'a> {
                     let rp = self.expect_token(&TokenKind::RParen, ")")?;
                     let path = segs.into_iter().map(|(s, _)| s).collect();
                     return Some(Pattern::TupleVariant {
+                        roots,
                         path,
                         elems,
-                        span: first_span.merge(rp),
+                        span: start.merge(rp),
                     });
                 }
-                let is_variant_like =
-                    segs.len() > 1 || first.chars().next().is_some_and(char::is_uppercase);
+                let is_variant_like = !roots.is_empty()
+                    || segs.len() > 1
+                    || first.chars().next().is_some_and(char::is_uppercase);
                 if is_variant_like {
                     Some(Pattern::Path {
+                        roots,
                         segments: segs,
-                        span: first_span.merge(end),
+                        span: start.merge(end),
                     })
                 } else {
                     Some(Pattern::Ident {
@@ -2143,17 +2515,6 @@ impl<'a> Parser<'a> {
                 Some(Expr::Channel {
                     capacity,
                     span: start.merge(rp),
-                })
-            }
-            TokenKind::Keyword(Keyword::Borrow) => {
-                let start = self.bump().span;
-                let is_mutable = self.eat_kw(Keyword::Mutable).is_some();
-                let inner = self.parse_unary()?;
-                let end = self.prev_span();
-                Some(Expr::Borrow {
-                    is_mutable,
-                    inner: Box::new(inner),
-                    span: start.merge(end),
                 })
             }
             _ => self.parse_range(),
@@ -2333,10 +2694,13 @@ impl<'a> Parser<'a> {
         matches!(
             self.peek(),
             TokenKind::Ident(_)
+                | TokenKind::EscapedIdent(_)
+                | TokenKind::PathRoot(_)
                 | TokenKind::IntLit(_)
                 | TokenKind::FloatLit(_)
                 | TokenKind::StringLit(_)
                 | TokenKind::CharLit(_)
+                | TokenKind::ByteLit(_)
                 | TokenKind::BoolLit(_)
                 | TokenKind::LParen
                 | TokenKind::Minus
@@ -2357,7 +2721,7 @@ impl<'a> Parser<'a> {
 
     fn parse_binary(&mut self, min_prec: u8) -> Option<Expr> {
         let start = self.peek_span();
-        let mut lhs = self.parse_unary()?;
+        let mut lhs = self.parse_cast()?;
 
         while let Some((op, prec)) = peek_binary_op(self.peek()) {
             if prec < min_prec {
@@ -2378,8 +2742,39 @@ impl<'a> Parser<'a> {
         Some(lhs)
     }
 
+    fn parse_cast(&mut self) -> Option<Expr> {
+        let start = self.peek_span();
+        let mut expr = self.parse_unary()?;
+        while let Some(as_span) = self.eat_kw(Keyword::As) {
+            let ty = self.parse_cast_type()?;
+            let end = self.prev_span();
+            expr = Expr::Cast {
+                expr: Box::new(expr),
+                ty,
+                as_span,
+                span: start.merge(end),
+            };
+        }
+        Some(expr)
+    }
+
     fn parse_unary(&mut self) -> Option<Expr> {
         let start = self.peek_span();
+        if self.eat_kw(Keyword::Borrow).is_some() {
+            if !self.enter_depth(start) {
+                return None;
+            }
+            let is_mutable = self.eat_kw(Keyword::Mutable).is_some();
+            let inner = self.parse_unary();
+            self.exit_depth();
+            let inner = inner?;
+            let end = self.prev_span();
+            return Some(Expr::Borrow {
+                is_mutable,
+                inner: Box::new(inner),
+                span: start.merge(end),
+            });
+        }
         let op = match self.peek() {
             TokenKind::Minus => Some(UnaryOp::Neg),
             TokenKind::Bang => Some(UnaryOp::Not),
@@ -2420,47 +2815,53 @@ impl<'a> Parser<'a> {
                 TokenKind::Dot => {
                     let dot_span = self.bump().span;
                     self.skip_newlines();
-                    if let TokenKind::Ident(name) = self.peek().clone() {
-                        let name_span = self.bump().span;
-                        if name == "await" {
+                    match self.peek().clone() {
+                        TokenKind::Ident(name) if name == "await" => {
+                            let name_span = self.bump().span;
                             expr = Expr::Await {
                                 inner: Box::new(expr),
                                 await_span: dot_span.merge(name_span),
                                 span: start.merge(name_span),
                             };
-                        } else if self.eat(&TokenKind::LParen).is_some() {
-                            let args = self.parse_arg_list_after_lparen();
-                            let end = self.prev_span();
-                            expr = Expr::MethodCall {
-                                receiver: Box::new(expr),
-                                method: name,
-                                method_span: name_span,
-                                args,
-                                span: start.merge(end),
-                            };
-                        } else {
+                        }
+                        TokenKind::Ident(name) | TokenKind::EscapedIdent(name) => {
+                            let name_span = self.bump().span;
+                            if self.eat(&TokenKind::LParen).is_some() {
+                                let args = self.parse_arg_list_after_lparen();
+                                let end = self.prev_span();
+                                expr = Expr::MethodCall {
+                                    receiver: Box::new(expr),
+                                    method: name,
+                                    method_span: name_span,
+                                    args,
+                                    span: start.merge(end),
+                                };
+                            } else {
+                                expr = Expr::Field {
+                                    base: Box::new(expr),
+                                    field: name,
+                                    field_span: name_span,
+                                    span: start.merge(name_span),
+                                };
+                            }
+                        }
+                        TokenKind::IntLit(idx) => {
+                            let idx_span = self.bump().span;
                             expr = Expr::Field {
                                 base: Box::new(expr),
-                                field: name,
-                                field_span: name_span,
-                                span: start.merge(name_span),
+                                field: idx,
+                                field_span: idx_span,
+                                span: start.merge(idx_span),
                             };
                         }
-                    } else if let TokenKind::IntLit(idx) = self.peek().clone() {
-                        let idx_span = self.bump().span;
-                        expr = Expr::Field {
-                            base: Box::new(expr),
-                            field: idx,
-                            field_span: idx_span,
-                            span: start.merge(idx_span),
-                        };
-                    } else {
-                        self.error(
-                            "VR1004",
-                            "expected field name, method name, or `await` after `.`",
-                            self.peek_span(),
-                        );
-                        break;
+                        _ => {
+                            self.error(
+                                "VR1004",
+                                "expected field name, method name, or `await` after `.`",
+                                self.peek_span(),
+                            );
+                            break;
+                        }
                     }
                 }
                 TokenKind::Question => {
@@ -2524,7 +2925,7 @@ impl<'a> Parser<'a> {
         let mut idx = self.pos;
         if !matches!(
             self.tokens.get(idx).map(|t| &t.kind),
-            Some(TokenKind::Ident(_))
+            Some(TokenKind::Ident(_) | TokenKind::EscapedIdent(_))
         ) {
             return false;
         }
@@ -2536,7 +2937,7 @@ impl<'a> Parser<'a> {
             idx += 1;
             if !matches!(
                 self.tokens.get(idx).map(|t| &t.kind),
-                Some(TokenKind::Ident(_))
+                Some(TokenKind::Ident(_) | TokenKind::EscapedIdent(_))
             ) {
                 return false;
             }
@@ -2613,7 +3014,8 @@ impl<'a> Parser<'a> {
             TokenKind::IntLit(raw)
             | TokenKind::FloatLit(raw)
             | TokenKind::StringLit(raw)
-            | TokenKind::CharLit(raw) => {
+            | TokenKind::CharLit(raw)
+            | TokenKind::ByteLit(raw) => {
                 self.bump();
                 Some(Expr::Literal { raw, span: start })
             }
@@ -2667,21 +3069,33 @@ impl<'a> Parser<'a> {
                     span: start.merge(rp),
                 })
             }
-            TokenKind::Keyword(Keyword::SelfValue) => {
+            TokenKind::Keyword(Keyword::SelfValue)
+                if !matches!(
+                    self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                    Some(TokenKind::ColonColon)
+                ) =>
+            {
                 self.bump();
                 Some(Expr::Ident {
                     name: String::from("self"),
                     span: start,
                 })
             }
-            TokenKind::Keyword(Keyword::SelfType) | TokenKind::Ident(_) => {
-                let first_name = match self.bump().kind {
-                    TokenKind::Keyword(Keyword::SelfType) => String::from("Self"),
-                    TokenKind::Ident(n) => n,
-                    _ => String::new(),
+            TokenKind::PathRoot(_)
+            | TokenKind::Keyword(Keyword::SelfValue)
+            | TokenKind::Keyword(Keyword::SelfType)
+            | TokenKind::Ident(_)
+            | TokenKind::EscapedIdent(_) => {
+                let roots = self.parse_path_roots().ok()?;
+                let (first_name, first_span) = match self.peek().clone() {
+                    TokenKind::Keyword(Keyword::SelfType) if roots.is_empty() => {
+                        let sp = self.bump().span;
+                        (String::from("Self"), sp)
+                    }
+                    _ => self.expect_ident("expression path")?,
                 };
-                let mut segments = vec![(first_name.clone(), start)];
-                let mut end = start;
+                let mut segments = vec![(first_name.clone(), first_span)];
+                let mut end = first_span;
                 while self.eat(&TokenKind::ColonColon).is_some() {
                     let (seg, seg_span) = self.expect_ident("path segment")?;
                     segments.push((seg, seg_span));
@@ -2712,19 +3126,21 @@ impl<'a> Parser<'a> {
                     }
                     let rb = self.expect_token(&TokenKind::RBrace, "}")?;
                     return Some(Expr::StructLit {
+                        roots,
                         path: segments,
                         fields,
                         span: start.merge(rb),
                     });
                 }
 
-                if segments.len() == 1 {
+                if roots.is_empty() && segments.len() == 1 {
                     Some(Expr::Ident {
                         name: first_name,
-                        span: start,
+                        span: first_span,
                     })
                 } else {
                     Some(Expr::Path {
+                        roots,
                         segments,
                         span: start.merge(end),
                     })
@@ -3104,5 +3520,30 @@ End Function
         if let Some(Item::Function(f)) = out.module.items.first() {
             assert_eq!(f.docs, vec![String::from("/// Function doc")]);
         }
+    }
+
+    #[test]
+    fn rejects_backtick_escaped_identifier_as_lifetime_name() {
+        let src = "\
+Function f Of Lifetime `match`() Returns i32
+    Return 1
+End Function
+";
+        let out = parse(src);
+        assert!(
+            !out.diagnostics.is_empty(),
+            "expected parser diagnostic for escaped lifetime name"
+        );
+
+        let where_src = "\
+Function g Of Lifetime a, T(x: Borrow Lifetime a T) Returns i32 Where T Outlives Lifetime `match`
+    Return 1
+End Function
+";
+        let where_out = parse(where_src);
+        assert!(
+            !where_out.diagnostics.is_empty(),
+            "expected parser diagnostic for escaped lifetime in Where clause"
+        );
     }
 }

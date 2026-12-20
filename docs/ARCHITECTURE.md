@@ -62,7 +62,10 @@ Lowering rule:
 
 ### 4.1 Lowering (`.vr -> .rs`)
 Key deterministic lowering rules:
-- `Public` -> `pub`; `Public(Crate)` -> `pub(crate)`.
+- Visibility: `Public` -> `pub`; `Public(Crate)` -> `pub(crate)`; `Public(Super)` -> `pub(super)`; `Public(In crate::a::b)` -> `pub(in crate::a::b)`.
+- Qualified path roots & `Use` trees (Wave 1): `crate::`, `super::` (repeatable), `self::`, grouped `{...}`, aliased `As`, and glob `::*` lower losslessly to Rust paths and `use` trees.
+- Lossless backtick-escaped identifiers (Wave 1): `` `ident` `` lowers via `lower_ident` to plain `ident` for non-Rust keywords (`` `end` `` -> `end`, `` `dim` `` -> `dim`) and to `r#ident` for strict/reserved Rust keywords (`` `match` `` -> `r#match`, `` `type` `` -> `r#type`). Canonical formatting (`canonical_vr_ident`) escapes any identifier colliding case-insensitively with a `.vr` keyword or requiring `r#` in Rust.
+- Byte literals & `As` casts (Wave 1): `b'x'`/`b"..."` lower verbatim as `Copied` segments; `expr As Type` lowers to `expr as Type`, and casts on the left-hand side of `<`/`<=` are automatically parenthesized as `(expr as Type) < rhs` so `rustc` never misinterprets `<` as generic arguments.
 - `Function f Of Lifetime a, T(x: Borrow Lifetime a T) Returns Borrow Lifetime a T Where T Implements PartialOrd, T Outlives Lifetime a ... End Function`
   -> `fn f<'a, T>(x: &'a T) -> &'a T where T: PartialOrd, T: 'a { ... }`.
 - `Sub s(x: i32) ... End Sub` -> `fn s(x: i32) { ... }`.

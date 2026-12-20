@@ -12,6 +12,8 @@ pub enum FixtureKind {
     Positive {
         vr_source: String,
         rs_source: String,
+        prefix_rs: Option<String>,
+        suffix_rs: Option<String>,
         expected_verdict: String,
         expected_exit_code: i32,
     },
@@ -153,22 +155,33 @@ fn load_single_fixture(dir: &Path) -> Result<Fixture, String> {
     let rs_source = fs::read_to_string(&rs_path)
         .map_err(|e| format!("fixture `{dir_name}` missing or unreadable reference.rs: {e}"))?;
     let vr_path = dir.join("source.vr");
+    let prefix_path = dir.join("prefix.rs");
+    let suffix_path = dir.join("suffix.rs");
 
     let kind = match kind_str.as_str() {
         "positive" => {
             let vr_source = fs::read_to_string(&vr_path).map_err(|e| {
                 format!("fixture `{dir_name}` missing or unreadable source.vr: {e}")
             })?;
+            let prefix_rs = read_optional_ascii_fragment(&prefix_path, "prefix.rs", &dir_name)?;
+            let suffix_rs = read_optional_ascii_fragment(&suffix_path, "suffix.rs", &dir_name)?;
             let expected_verdict = req_verdict(obj, VERDICT_POSITIVE_PASS, "positive", &dir_name)?;
             let expected_exit_code = req_i32(obj, "expected_exit_code", &dir_name)?;
             FixtureKind::Positive {
                 vr_source,
                 rs_source,
+                prefix_rs,
+                suffix_rs,
                 expected_verdict,
                 expected_exit_code,
             }
         }
         "negative_compile" => {
+            if prefix_path.exists() || suffix_path.exists() {
+                return Err(format!(
+                    "fixture `{dir_name}` has kind `negative_compile` and must not contain prefix.rs or suffix.rs"
+                ));
+            }
             let vr_source = fs::read_to_string(&vr_path).map_err(|e| {
                 format!("fixture `{dir_name}` missing or unreadable source.vr: {e}")
             })?;
@@ -211,6 +224,11 @@ fn load_single_fixture(dir: &Path) -> Result<Fixture, String> {
                     "fixture `{dir_name}` has kind `negative_unlower` and must not contain source.vr"
                 ));
             }
+            if prefix_path.exists() || suffix_path.exists() {
+                return Err(format!(
+                    "fixture `{dir_name}` has kind `negative_unlower` and must not contain prefix.rs or suffix.rs"
+                ));
+            }
             let expected_verdict = req_verdict(
                 obj,
                 VERDICT_NEGATIVE_UNLOWER_PASS,
@@ -242,6 +260,22 @@ fn load_single_fixture(dir: &Path) -> Result<Fixture, String> {
         dir_name,
         kind,
     })
+}
+
+fn read_optional_ascii_fragment(
+    path: &Path,
+    name: &str,
+    dir_name: &str,
+) -> Result<Option<String>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("fixture `{dir_name}` unreadable {name}: {e}"))?;
+    if !content.is_ascii() {
+        return Err(format!("fixture `{dir_name}` {name} must be pure ASCII"));
+    }
+    Ok(Some(content))
 }
 
 fn split_natural_id(s: &str) -> (&str, Option<u64>) {

@@ -1,0 +1,17 @@
+Struct Span
+    start: usize
+    `end`: usize
+End Struct
+
+Function span_len(s: Span, `match`: usize) Returns usize
+    Dim `dim`: usize = s.`end` - s.start
+    Dim `sub`: usize = `dim` + `match`
+    Dim `using`: usize = `sub` * 2
+    Return `using`
+End Function
+
+Sub main()
+    Dim s = Span { start: 3, `end`: 11 }
+    Dim total = span_len(s, 4)
+    println!("{}", total)
+End Sub

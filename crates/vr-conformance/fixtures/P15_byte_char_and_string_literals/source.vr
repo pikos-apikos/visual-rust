@@ -1,0 +1,20 @@
+Function classify(b: u8) Returns i32
+    Match b
+        Case b'x'
+            Return 1
+        Case b'\n'
+            Return 2
+        Case b'\x00'
+            Return 3
+        Case _
+            Return 0
+    End Match
+End Function
+
+Sub main()
+    Dim bytes = b"hi\n"
+    Dim a = classify(b'x')
+    Dim b = classify(b'\n')
+    Dim c = classify(b'\x00')
+    println!("{}:{}:{}:{}", a, b, c, bytes.len())
+End Sub

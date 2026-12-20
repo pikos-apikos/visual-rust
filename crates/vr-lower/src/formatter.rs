@@ -1,13 +1,14 @@
 use vr_syntax::{
     AssignOp, AstModule, BinaryOp, ClosureExpr, ClosureKind, ClosureParam, Expr, FunctionDecl,
     FunctionSig, GenericParam, GenericParams, ImplItem, Item, MacroDelim, OpaqueAttr, OpaqueMacro,
-    Param, Pattern, SelfKind, Stmt, SubDecl, SubSig, TraitItem, TypeExpr, UnaryOp, UseDecl,
-    VariantPayload, Visibility, WhereClause, WherePredicate,
+    Param, PathRootKind, Pattern, SelfKind, Stmt, SubDecl, SubSig, TraitItem, TypeExpr, UnaryOp,
+    UseDecl, UsePath, UseTree, VariantPayload, Visibility, WhereClause, WherePredicate,
+    canonical_vr_ident,
 };
 
 use crate::lowerer::{
-    binary_precedence, needs_binary_child_parens, needs_postfix_receiver_parens,
-    needs_unary_operand_parens,
+    binary_precedence, needs_binary_child_parens, needs_cast_operand_parens,
+    needs_postfix_receiver_parens, needs_unary_operand_parens,
 };
 
 /// Canonical, deterministic `.vr` AST pretty-printer.
@@ -121,11 +122,36 @@ impl VrFmt {
         self.out.push(close);
     }
 
-    fn format_visibility(&mut self, vis: Visibility) {
+    fn push_ident(&mut self, name: &str) {
+        self.out.push_str(&canonical_vr_ident(name));
+    }
+
+    fn format_path_roots(&mut self, roots: &[(PathRootKind, vr_spans::Span)]) {
+        for (root, _) in roots {
+            self.out.push_str(root.as_str());
+            self.out.push_str("::");
+        }
+    }
+
+    fn format_visibility(&mut self, vis: &Visibility) {
         match vis {
             Visibility::Private => {}
             Visibility::Public => self.out.push_str("Public "),
             Visibility::PublicCrate => self.out.push_str("Public(Crate) "),
+            Visibility::PublicSuper => self.out.push_str("Public(Super) "),
+            Visibility::PublicIn {
+                roots, segments, ..
+            } => {
+                self.out.push_str("Public(In ");
+                self.format_path_roots(roots);
+                for (i, (seg, _)) in segments.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str("::");
+                    }
+                    self.push_ident(seg);
+                }
+                self.out.push_str(") ");
+            }
         }
     }
 
@@ -140,7 +166,7 @@ impl VrFmt {
                     self.out.push_str("Lifetime ");
                     self.out.push_str(name);
                 }
-                GenericParam::Type { name, .. } => self.out.push_str(name),
+                GenericParam::Type { name, .. } => self.push_ident(name),
             }
         }
     }
@@ -153,7 +179,7 @@ impl VrFmt {
             }
             match pred {
                 WherePredicate::Implements { target, bounds, .. } => {
-                    self.out.push_str(target);
+                    self.push_ident(target);
                     self.out.push_str(" Implements ");
                     for (bi, bound) in bounds.iter().enumerate() {
                         if bi > 0 {
@@ -165,7 +191,7 @@ impl VrFmt {
                 WherePredicate::TypeOutlives {
                     target, lifetime, ..
                 } => {
-                    self.out.push_str(target);
+                    self.push_ident(target);
                     self.out.push_str(" Outlives Lifetime ");
                     self.out.push_str(lifetime);
                 }
@@ -195,7 +221,7 @@ impl VrFmt {
                     SelfKind::BorrowMut => self.out.push_str("Borrow Mutable self"),
                 },
                 Param::Typed { name, ty, .. } => {
-                    self.out.push_str(name);
+                    self.push_ident(name);
                     self.out.push_str(": ");
                     self.format_type(ty);
                 }
@@ -209,7 +235,7 @@ impl VrFmt {
             if i > 0 {
                 self.out.push_str(", ");
             }
-            self.out.push_str(&p.name);
+            self.push_ident(&p.name);
             if let Some(ty) = &p.ty {
                 self.out.push_str(": ");
                 self.format_type(ty);
@@ -233,9 +259,9 @@ impl VrFmt {
                     self.format_attr(attr, 0);
                     self.out.push('\n');
                 }
-                self.format_visibility(st.visibility);
+                self.format_visibility(&st.visibility);
                 self.out.push_str("Struct ");
-                self.out.push_str(&st.name);
+                self.push_ident(&st.name);
                 if let Some(g) = &st.generics {
                     self.format_generics(g);
                 }
@@ -250,8 +276,8 @@ impl VrFmt {
                         self.out.push('\n');
                     }
                     self.push_indent(1);
-                    self.format_visibility(f.visibility);
-                    self.out.push_str(&f.name);
+                    self.format_visibility(&f.visibility);
+                    self.push_ident(&f.name);
                     self.out.push_str(": ");
                     self.format_type(&f.ty);
                     self.out.push('\n');
@@ -266,9 +292,9 @@ impl VrFmt {
                     self.format_attr(attr, 0);
                     self.out.push('\n');
                 }
-                self.format_visibility(en.visibility);
+                self.format_visibility(&en.visibility);
                 self.out.push_str("Enum ");
-                self.out.push_str(&en.name);
+                self.push_ident(&en.name);
                 if let Some(g) = &en.generics {
                     self.format_generics(g);
                 }
@@ -283,7 +309,7 @@ impl VrFmt {
                         self.out.push('\n');
                     }
                     self.push_indent(1);
-                    self.out.push_str(&v.name);
+                    self.push_ident(&v.name);
                     match &v.payload {
                         VariantPayload::Unit => {}
                         VariantPayload::Tuple(tys) => {
@@ -302,7 +328,7 @@ impl VrFmt {
                                 if i > 0 {
                                     self.out.push_str(", ");
                                 }
-                                self.out.push_str(&f.name);
+                                self.push_ident(&f.name);
                                 self.out.push_str(": ");
                                 self.format_type(&f.ty);
                             }
@@ -321,9 +347,9 @@ impl VrFmt {
                     self.format_attr(attr, 0);
                     self.out.push('\n');
                 }
-                self.format_visibility(tr.visibility);
+                self.format_visibility(&tr.visibility);
                 self.out.push_str("Trait ");
-                self.out.push_str(&tr.name);
+                self.push_ident(&tr.name);
                 if let Some(g) = &tr.generics {
                     self.format_generics(g);
                 }
@@ -337,7 +363,7 @@ impl VrFmt {
                             self.format_spanned_docs(docs, 1);
                             self.push_indent(1);
                             self.out.push_str("Type ");
-                            self.out.push_str(name);
+                            self.push_ident(name);
                             self.out.push('\n');
                         }
                         TraitItem::FunctionSig(sig) => self.format_function_sig(sig, 1),
@@ -376,7 +402,7 @@ impl VrFmt {
                             self.format_spanned_docs(docs, 1);
                             self.push_indent(1);
                             self.out.push_str("Type ");
-                            self.out.push_str(name);
+                            self.push_ident(name);
                             self.out.push_str(" = ");
                             self.format_type(ty);
                             self.out.push('\n');
@@ -392,14 +418,61 @@ impl VrFmt {
     }
 
     fn format_use(&mut self, u: &UseDecl) {
-        self.format_visibility(u.visibility);
+        self.format_visibility(&u.visibility);
         self.out.push_str("Use ");
-        self.out.push_str(&u.path.join("::"));
-        if let Some(alias) = &u.alias {
-            self.out.push_str(" As ");
-            self.out.push_str(alias);
-        }
+        self.format_use_tree(&u.tree);
         self.out.push('\n');
+    }
+
+    fn format_use_path(&mut self, p: &UsePath) {
+        self.format_path_roots(&p.roots);
+        for (i, (seg, _)) in p.segments.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str("::");
+            }
+            self.push_ident(seg);
+        }
+    }
+
+    fn format_use_tree(&mut self, tree: &UseTree) {
+        match tree {
+            UseTree::Path(p) => self.format_use_path(p),
+            UseTree::Alias { path, alias, .. } => {
+                self.format_use_path(path);
+                self.out.push_str(" As ");
+                self.push_ident(alias);
+            }
+            UseTree::Glob { prefix, .. } => {
+                self.format_use_path(prefix);
+                if !prefix.segments.is_empty() {
+                    self.out.push_str("::");
+                }
+                self.out.push('*');
+            }
+            UseTree::SelfRef { alias, .. } => {
+                self.out.push_str("self");
+                if let Some((a, _)) = alias {
+                    self.out.push_str(" As ");
+                    self.push_ident(a);
+                }
+            }
+            UseTree::Group { prefix, items, .. } => {
+                if let Some(p) = prefix {
+                    self.format_use_path(p);
+                    if !p.segments.is_empty() {
+                        self.out.push_str("::");
+                    }
+                }
+                self.out.push('{');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.format_use_tree(item);
+                }
+                self.out.push('}');
+            }
+        }
     }
 
     fn format_function_sig(&mut self, f: &FunctionSig, indent: usize) {
@@ -414,7 +487,7 @@ impl VrFmt {
             self.out.push_str("Async ");
         }
         self.out.push_str("Function ");
-        self.out.push_str(&f.name);
+        self.push_ident(&f.name);
         if let Some(g) = &f.generics {
             self.format_generics(g);
         }
@@ -440,7 +513,7 @@ impl VrFmt {
             self.out.push_str("Async ");
         }
         self.out.push_str("Sub ");
-        self.out.push_str(&s.name);
+        self.push_ident(&s.name);
         if let Some(g) = &s.generics {
             self.format_generics(g);
         }
@@ -460,12 +533,12 @@ impl VrFmt {
             self.out.push('\n');
         }
         self.push_indent(indent);
-        self.format_visibility(f.visibility);
+        self.format_visibility(&f.visibility);
         if f.is_async {
             self.out.push_str("Async ");
         }
         self.out.push_str("Function ");
-        self.out.push_str(&f.name);
+        self.push_ident(&f.name);
         if let Some(g) = &f.generics {
             self.format_generics(g);
         }
@@ -492,12 +565,12 @@ impl VrFmt {
             self.out.push('\n');
         }
         self.push_indent(indent);
-        self.format_visibility(s.visibility);
+        self.format_visibility(&s.visibility);
         if s.is_async {
             self.out.push_str("Async ");
         }
         self.out.push_str("Sub ");
-        self.out.push_str(&s.name);
+        self.push_ident(&s.name);
         if let Some(g) = &s.generics {
             self.format_generics(g);
         }
@@ -536,7 +609,7 @@ impl VrFmt {
                 } else {
                     "Using Borrow "
                 });
-                self.out.push_str(&u.binding);
+                self.push_ident(&u.binding);
                 self.out.push_str(" = ");
                 self.format_expr(&u.target, indent);
                 self.out.push('\n');
@@ -694,15 +767,24 @@ impl VrFmt {
     fn format_type(&mut self, ty: &TypeExpr) {
         match ty {
             TypeExpr::Unit { .. } => self.out.push_str("()"),
-            TypeExpr::Path { segments, args, .. } => {
-                let use_dot = segments.len() > 1
+            TypeExpr::Path {
+                roots,
+                segments,
+                args,
+                ..
+            } => {
+                self.format_path_roots(roots);
+                let use_dot = roots.is_empty()
+                    && segments.len() > 1
                     && segments
                         .first()
                         .is_some_and(|root| self.is_associated_projection_root(root));
-                if use_dot {
-                    self.out.push_str(&segments.join("."));
-                } else {
-                    self.out.push_str(&segments.join("::"));
+                let sep = if use_dot { "." } else { "::" };
+                for (i, seg) in segments.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(sep);
+                    }
+                    self.push_ident(seg);
                 }
                 if !args.is_empty() {
                     self.out.push_str(" Of ");
@@ -765,14 +847,17 @@ impl VrFmt {
                 if *is_mutable {
                     self.out.push_str("Mutable ");
                 }
-                self.out.push_str(name);
+                self.push_ident(name);
             }
-            Pattern::Path { segments, .. } => {
+            Pattern::Path {
+                roots, segments, ..
+            } => {
+                self.format_path_roots(roots);
                 for (i, (seg, _)) in segments.iter().enumerate() {
                     if i > 0 {
                         self.out.push_str("::");
                     }
-                    self.out.push_str(seg);
+                    self.push_ident(seg);
                 }
             }
             Pattern::Literal { raw, .. } => self.out.push_str(raw),
@@ -789,8 +874,16 @@ impl VrFmt {
                 }
                 self.out.push(')');
             }
-            Pattern::TupleVariant { path, elems, .. } => {
-                self.out.push_str(&path.join("::"));
+            Pattern::TupleVariant {
+                roots, path, elems, ..
+            } => {
+                self.format_path_roots(roots);
+                for (i, seg) in path.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str("::");
+                    }
+                    self.push_ident(seg);
+                }
                 self.out.push('(');
                 for (i, e) in elems.iter().enumerate() {
                     if i > 0 {
@@ -815,29 +908,38 @@ impl VrFmt {
 
     fn format_expr(&mut self, expr: &Expr, indent: usize) {
         match expr {
-            Expr::Ident { name, .. } => self.out.push_str(name),
-            Expr::Path { segments, .. } => {
+            Expr::Ident { name, .. } => self.push_ident(name),
+            Expr::Path {
+                roots, segments, ..
+            } => {
+                self.format_path_roots(roots);
                 for (i, (seg, _)) in segments.iter().enumerate() {
                     if i > 0 {
                         self.out.push_str("::");
                     }
-                    self.out.push_str(seg);
+                    self.push_ident(seg);
                 }
             }
             Expr::Literal { raw, .. } => self.out.push_str(raw),
-            Expr::StructLit { path, fields, .. } => {
+            Expr::StructLit {
+                roots,
+                path,
+                fields,
+                ..
+            } => {
+                self.format_path_roots(roots);
                 for (i, (seg, _)) in path.iter().enumerate() {
                     if i > 0 {
                         self.out.push_str("::");
                     }
-                    self.out.push_str(seg);
+                    self.push_ident(seg);
                 }
                 self.out.push_str(" { ");
                 for (i, (fname, val, _)) in fields.iter().enumerate() {
                     if i > 0 {
                         self.out.push_str(", ");
                     }
-                    self.out.push_str(fname);
+                    self.push_ident(fname);
                     if let Some(v) = val {
                         self.out.push_str(": ");
                         self.format_expr(v, indent);
@@ -918,7 +1020,7 @@ impl VrFmt {
                 let wrap = needs_postfix_receiver_parens(base);
                 self.format_expr_with_parens(base, indent, wrap);
                 self.out.push('.');
-                self.out.push_str(field);
+                self.push_ident(field);
             }
             Expr::Call { callee, args, .. } => {
                 let wrap = needs_postfix_receiver_parens(callee);
@@ -941,7 +1043,7 @@ impl VrFmt {
                 let wrap = needs_postfix_receiver_parens(receiver);
                 self.format_expr_with_parens(receiver, indent, wrap);
                 self.out.push('.');
-                self.out.push_str(method);
+                self.push_ident(method);
                 self.out.push('(');
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
@@ -975,6 +1077,12 @@ impl VrFmt {
                 };
                 self.out.push_str(op_str);
                 self.format_expr_with_parens(right, indent, wrap_right);
+            }
+            Expr::Cast { expr, ty, .. } => {
+                let wrap = needs_cast_operand_parens(expr);
+                self.format_expr_with_parens(expr, indent, wrap);
+                self.out.push_str(" As ");
+                self.format_type_arg(ty);
             }
             Expr::Unary { op, inner, .. } => {
                 self.out.push_str(match op {
@@ -1107,6 +1215,7 @@ mod tests {
             predicates: vec![WherePredicate::Implements {
                 target: String::from("T"),
                 bounds: vec![TypeExpr::Path {
+                    roots: vec![],
                     segments: vec![String::from("Clone")],
                     args: vec![],
                     span: s,
@@ -1139,6 +1248,7 @@ mod tests {
                         visibility: Visibility::Private,
                         name: String::from("inner"),
                         ty: TypeExpr::Path {
+                            roots: vec![],
                             segments: vec![String::from("T")],
                             args: vec![],
                             span: s,
@@ -1161,11 +1271,13 @@ mod tests {
                             name: String::from("Pair"),
                             payload: VariantPayload::Tuple(vec![
                                 TypeExpr::Path {
+                                    roots: vec![],
                                     segments: vec![String::from("i32")],
                                     args: vec![],
                                     span: s,
                                 },
                                 TypeExpr::Path {
+                                    roots: vec![],
                                     segments: vec![String::from("String")],
                                     args: vec![],
                                     span: s,
@@ -1183,6 +1295,7 @@ mod tests {
                                 visibility: Visibility::Private,
                                 name: String::from("code"),
                                 ty: TypeExpr::Path {
+                                    roots: vec![],
                                     segments: vec![String::from("u16")],
                                     args: vec![],
                                     span: s,
@@ -1220,8 +1333,10 @@ mod tests {
                             }],
                             returns_span: s,
                             return_type: TypeExpr::Path {
+                                roots: vec![],
                                 segments: vec![String::from("Option")],
                                 args: vec![TypeExpr::Path {
+                                    roots: vec![],
                                     segments: vec![String::from("Self"), String::from("Item")],
                                     args: vec![],
                                     span: s,
@@ -1245,13 +1360,16 @@ mod tests {
                         span: s,
                     }),
                     trait_type: Some(TypeExpr::Path {
+                        roots: vec![],
                         segments: vec![String::from("Container")],
                         args: vec![],
                         span: s,
                     }),
                     self_type: TypeExpr::Path {
+                        roots: vec![],
                         segments: vec![String::from("Boxed")],
                         args: vec![TypeExpr::Path {
+                            roots: vec![],
                             segments: vec![String::from("T")],
                             args: vec![],
                             span: s,
@@ -1264,6 +1382,7 @@ mod tests {
                             docs: vec![],
                             name: String::from("Item"),
                             ty: TypeExpr::Path {
+                                roots: vec![],
                                 segments: vec![String::from("T")],
                                 args: vec![],
                                 span: s,
@@ -1286,6 +1405,7 @@ mod tests {
                                     params: vec![ClosureParam {
                                         name: String::from("n"),
                                         ty: Some(TypeExpr::Path {
+                                            roots: vec![],
                                             segments: vec![String::from("i64")],
                                             args: vec![],
                                             span: s,
@@ -1355,6 +1475,7 @@ mod tests {
                         lifetime: None,
                         is_mutable: true,
                         inner: Box::new(TypeExpr::Path {
+                            roots: vec![],
                             segments: vec![String::from("T")],
                             args: vec![],
                             span: s,
@@ -1365,8 +1486,10 @@ mod tests {
                 }],
                 returns_span: s,
                 return_type: TypeExpr::Path {
+                    roots: vec![],
                     segments: vec![String::from("Option")],
                     args: vec![TypeExpr::Path {
+                        roots: vec![],
                         segments: vec![String::from("T"), String::from("Item")],
                         args: vec![],
                         span: s,
@@ -1377,6 +1500,7 @@ mod tests {
                     predicates: vec![WherePredicate::Implements {
                         target: String::from("T"),
                         bounds: vec![TypeExpr::Path {
+                            roots: vec![],
                             segments: vec![String::from("Container")],
                             args: vec![],
                             span: s,

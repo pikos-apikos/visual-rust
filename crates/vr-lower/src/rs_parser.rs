@@ -2,10 +2,10 @@ use vr_spans::{Diagnostic, DiagnosticOrigin, Span};
 use vr_syntax::{
     AssignOp, AstModule, BinaryOp, CaseArm, ClosureExpr, ClosureKind, ClosureParam, DimStmt,
     EnumDecl, EnumVariant, Expr, ForStmt, FunctionDecl, FunctionSig, GenericParam, GenericParams,
-    IfStmt, ImplDecl, ImplItem, Item, Keyword, MacroDelim, MatchStmt, OpaqueAttr, OpaqueMacro,
-    Param, Pattern, SelfKind, Stmt, StructDecl, StructField, SubDecl, SubSig, TraitDecl, TraitItem,
-    TypeExpr, UnaryOp, UseDecl, UsingStmt, VariantPayload, Visibility, WhereClause, WherePredicate,
-    WhileStmt,
+    IfStmt, ImplDecl, ImplItem, Item, MacroDelim, MatchStmt, OpaqueAttr, OpaqueMacro, Param,
+    PathRootKind, Pattern, SelfKind, Stmt, StructDecl, StructField, SubDecl, SubSig, TraitDecl,
+    TraitItem, TypeExpr, UnaryOp, UseDecl, UsePath, UseTree, UsingStmt, VariantPayload, Visibility,
+    WhereClause, WherePredicate, WhileStmt, is_rust_raw_forbidden,
 };
 
 use crate::lowerer::contains_bare_struct_lit;
@@ -186,15 +186,9 @@ impl RsParser {
     }
 
     fn check_vr_ident(&mut self, name: &str, span: Span) -> bool {
-        if name == "self" || name == "Self" {
-            return true;
-        }
-        if let Some(kw) = Keyword::from_case_insensitive(name) {
+        if matches!(name, "crate" | "super") {
             self.unsupported(
-                format!(
-                    "identifier `{name}` collides with Visual Rust keyword `{}`",
-                    kw.as_str()
-                ),
+                format!("keyword `{name}` cannot be used as an identifier"),
                 span,
             );
             return false;
@@ -216,16 +210,47 @@ impl RsParser {
                 let span = self.bump().span;
                 Some((s, span))
             }
-            RsTokenKind::RawIdent(_) => {
+            RsTokenKind::RawIdent(raw) => {
                 let span = self.bump().span;
-                self.unsupported("raw identifiers (`r#...`) are not supported in M2", span);
-                None
+                let inner = raw.strip_prefix("r#").unwrap_or(&raw).to_string();
+                if inner.is_empty() || inner == "_" || is_rust_raw_forbidden(&inner) {
+                    self.unsupported(format!("raw identifier `{raw}` is not supported"), span);
+                    return None;
+                }
+                Some((inner, span))
             }
             _ => {
                 self.unsupported(format!("expected identifier for {ctx}"), self.peek_span());
                 None
             }
         }
+    }
+
+    fn at_path_root(&self) -> bool {
+        (self.at_kw("crate") || self.at_kw("super") || self.at_kw("self"))
+            && *self.peek_at(1) == RsTokenKind::ColonColon
+    }
+
+    fn parse_rs_path_roots(&mut self) -> Vec<(PathRootKind, Span)> {
+        let mut roots = Vec::new();
+        if self.at_kw("crate") && *self.peek_at(1) == RsTokenKind::ColonColon {
+            let sp = self.bump().span;
+            self.bump();
+            roots.push((PathRootKind::Crate, sp));
+            return roots;
+        }
+        if self.at_kw("self") && *self.peek_at(1) == RsTokenKind::ColonColon {
+            let sp = self.bump().span;
+            self.bump();
+            roots.push((PathRootKind::SelfModule, sp));
+            return roots;
+        }
+        while self.at_kw("super") && *self.peek_at(1) == RsTokenKind::ColonColon {
+            let sp = self.bump().span;
+            self.bump();
+            roots.push((PathRootKind::Super, sp));
+        }
+        roots
     }
 
     fn expect_ident(&mut self, ctx: &str) -> Option<(String, Span)> {
@@ -345,24 +370,68 @@ impl RsParser {
     }
 
     fn parse_visibility(&mut self) -> Visibility {
-        if self.eat_kw("pub").is_some() {
-            if self.eat(&RsTokenKind::LParen).is_some() {
-                if self.eat_kw("crate").is_some() && self.eat(&RsTokenKind::RParen).is_some() {
+        let Some(pub_start) = self.eat_kw("pub") else {
+            return Visibility::Private;
+        };
+        if self.eat(&RsTokenKind::LParen).is_some() {
+            if self.eat_kw("crate").is_some() && self.eat(&RsTokenKind::RParen).is_some() {
+                return Visibility::PublicCrate;
+            }
+            if self.eat_kw("super").is_some() && self.eat(&RsTokenKind::RParen).is_some() {
+                return Visibility::PublicSuper;
+            }
+            if self.eat_kw("in").is_some() {
+                if self.at_kw("crate") && *self.peek_at(1) == RsTokenKind::RParen {
+                    self.bump();
+                    let _ = self.eat(&RsTokenKind::RParen);
                     return Visibility::PublicCrate;
                 }
-                self.unsupported(
-                    "only `pub` and `pub(crate)` visibility are supported",
-                    self.peek_span(),
-                );
-                while !matches!(self.peek(), RsTokenKind::RParen | RsTokenKind::Eof) {
-                    self.pos += 1;
+                if self.at_kw("super") && *self.peek_at(1) == RsTokenKind::RParen {
+                    self.bump();
+                    let _ = self.eat(&RsTokenKind::RParen);
+                    return Visibility::PublicSuper;
                 }
-                let _ = self.eat(&RsTokenKind::RParen);
-                return Visibility::Public;
+                if (self.at_kw("crate") || self.at_kw("super"))
+                    && *self.peek_at(1) == RsTokenKind::ColonColon
+                {
+                    let roots = self.parse_rs_path_roots();
+                    let mut segments = Vec::new();
+                    let mut ok = true;
+                    if let Some((first, first_sp)) = self.expect_ident("visibility path") {
+                        segments.push((first, first_sp));
+                        while self.eat(&RsTokenKind::ColonColon).is_some() {
+                            if let Some((seg, seg_sp)) =
+                                self.expect_ident("visibility path segment")
+                            {
+                                segments.push((seg, seg_sp));
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        ok = false;
+                    }
+                    if ok && let Some(rp) = self.eat(&RsTokenKind::RParen) {
+                        return Visibility::PublicIn {
+                            roots,
+                            segments,
+                            span: pub_start.merge(rp),
+                        };
+                    }
+                }
             }
+            self.unsupported(
+                "only `pub`, `pub(crate)`, `pub(super)`, and `pub(in crate::.../super::...)` visibility are supported",
+                self.peek_span(),
+            );
+            while !matches!(self.peek(), RsTokenKind::RParen | RsTokenKind::Eof) {
+                self.pos += 1;
+            }
+            let _ = self.eat(&RsTokenKind::RParen);
             return Visibility::Public;
         }
-        Visibility::Private
+        Visibility::Public
     }
 
     fn is_macro_start(&self) -> bool {
@@ -528,33 +597,184 @@ impl RsParser {
 
     fn parse_use(&mut self, visibility: Visibility, start: Span) -> Option<UseDecl> {
         self.eat_kw("use")?;
-        let mut path = Vec::new();
-        let (first, _) = self.expect_ident("use path")?;
-        path.push(first);
-        while self.eat(&RsTokenKind::ColonColon).is_some() {
-            if matches!(self.peek(), RsTokenKind::LBrace | RsTokenKind::Star) {
-                self.unsupported(
-                    "glob or grouped `use` trees are not supported",
-                    self.peek_span(),
-                );
-                return None;
-            }
-            let (seg, _) = self.expect_ident("use segment")?;
-            path.push(seg);
-        }
-        let alias = if self.eat_kw("as").is_some() {
-            let (a, _) = self.expect_ident("use alias")?;
-            Some(a)
-        } else {
-            None
-        };
+        let tree = self.parse_use_tree(false, false)?;
         let end = self.expect_tok(&RsTokenKind::Semicolon, ";")?;
         Some(UseDecl {
             visibility,
-            path,
-            alias,
+            tree,
             span: start.merge(end),
         })
+    }
+
+    fn parse_use_tree(&mut self, in_group: bool, in_prefixed_group: bool) -> Option<UseTree> {
+        if !self.enter_depth(self.peek_span()) {
+            return None;
+        }
+        let res = self.parse_use_tree_inner(in_group, in_prefixed_group);
+        self.exit_depth();
+        res
+    }
+
+    fn parse_use_tree_inner(&mut self, in_group: bool, in_prefixed_group: bool) -> Option<UseTree> {
+        let start = self.peek_span();
+        if *self.peek() == RsTokenKind::Star {
+            let sp = self.bump().span;
+            if !in_group || !in_prefixed_group {
+                self.unsupported("top-level or unprefixed bare `use *` is not supported", sp);
+                return None;
+            }
+            return Some(UseTree::Glob {
+                prefix: UsePath {
+                    roots: Vec::new(),
+                    segments: Vec::new(),
+                    span: sp,
+                },
+                span: sp,
+            });
+        }
+        if *self.peek() == RsTokenKind::LBrace {
+            let (items, group_span) = self.parse_use_group(in_prefixed_group)?;
+            return Some(UseTree::Group {
+                prefix: None,
+                items,
+                span: group_span,
+            });
+        }
+        if self.at_kw("self") && *self.peek_at(1) != RsTokenKind::ColonColon {
+            let sp = self.bump().span;
+            if !in_group {
+                self.unsupported("bare `use self;` is not supported", sp);
+                return None;
+            }
+            let alias = if self.eat_kw("as").is_some() {
+                if *self.peek() == RsTokenKind::Underscore {
+                    let asp = self.bump().span;
+                    self.unsupported("anonymous `use ... as _` alias is not supported", asp);
+                    return None;
+                }
+                let (a, asp) = self.expect_ident("use alias")?;
+                Some((a, asp))
+            } else {
+                None
+            };
+            let end = alias.as_ref().map_or(sp, |(_, asp)| *asp);
+            return Some(UseTree::SelfRef {
+                alias,
+                span: sp.merge(end),
+            });
+        }
+
+        if in_group && self.at_path_root() {
+            let sp = self.bump().span;
+            self.unsupported(
+                "path roots (`crate::`, `super::`, `self::`) are not supported inside grouped `use` trees",
+                sp,
+            );
+            return None;
+        }
+
+        let roots = self.parse_rs_path_roots();
+        let roots_end = self.prev_span();
+        if !roots.is_empty() {
+            if *self.peek() == RsTokenKind::Star {
+                let star_sp = self.bump().span;
+                return Some(UseTree::Glob {
+                    prefix: UsePath {
+                        roots,
+                        segments: Vec::new(),
+                        span: start.merge(roots_end),
+                    },
+                    span: start.merge(star_sp),
+                });
+            }
+            if *self.peek() == RsTokenKind::LBrace {
+                let (items, group_span) = self.parse_use_group(true)?;
+                return Some(UseTree::Group {
+                    prefix: Some(UsePath {
+                        roots,
+                        segments: Vec::new(),
+                        span: start.merge(roots_end),
+                    }),
+                    items,
+                    span: start.merge(group_span),
+                });
+            }
+        }
+
+        let (first, mut path_end) = self.expect_ident("use path")?;
+        let mut segments = vec![(first, path_end)];
+        while self.eat(&RsTokenKind::ColonColon).is_some() {
+            if *self.peek() == RsTokenKind::Star {
+                let star_sp = self.bump().span;
+                let prefix = UsePath {
+                    roots,
+                    segments,
+                    span: start.merge(path_end),
+                };
+                return Some(UseTree::Glob {
+                    prefix,
+                    span: start.merge(star_sp),
+                });
+            }
+            if *self.peek() == RsTokenKind::LBrace {
+                let (items, group_span) = self.parse_use_group(true)?;
+                let prefix = UsePath {
+                    roots,
+                    segments,
+                    span: start.merge(path_end),
+                };
+                return Some(UseTree::Group {
+                    prefix: Some(prefix),
+                    items,
+                    span: start.merge(group_span),
+                });
+            }
+            let (seg, seg_sp) = self.expect_ident("use segment")?;
+            segments.push((seg, seg_sp));
+            path_end = seg_sp;
+        }
+
+        let path = UsePath {
+            roots,
+            segments,
+            span: start.merge(path_end),
+        };
+        if self.eat_kw("as").is_some() {
+            if *self.peek() == RsTokenKind::Underscore {
+                let sp = self.bump().span;
+                self.unsupported("anonymous `use ... as _` alias is not supported", sp);
+                return None;
+            }
+            let (alias, alias_span) = self.expect_ident("use alias")?;
+            return Some(UseTree::Alias {
+                path,
+                alias,
+                alias_span,
+                span: start.merge(alias_span),
+            });
+        }
+        Some(UseTree::Path(path))
+    }
+
+    fn parse_use_group(&mut self, in_prefixed_group: bool) -> Option<(Vec<UseTree>, Span)> {
+        let lbrace = self.expect_tok(&RsTokenKind::LBrace, "{")?;
+        let mut items = Vec::new();
+        while !matches!(self.peek(), RsTokenKind::RBrace | RsTokenKind::Eof) {
+            let before = self.pos;
+            items.push(self.parse_use_tree(true, in_prefixed_group)?);
+            if self.eat(&RsTokenKind::Comma).is_none() || self.pos == before {
+                break;
+            }
+        }
+        let rbrace = self.expect_tok(&RsTokenKind::RBrace, "}")?;
+        if items.is_empty() {
+            self.unsupported(
+                "empty `use { ... }` group is not supported",
+                lbrace.merge(rbrace),
+            );
+            return None;
+        }
+        Some((items, lbrace.merge(rbrace)))
     }
 
     fn parse_generics(&mut self) -> Option<GenericParams> {
@@ -575,11 +795,8 @@ impl RsParser {
                     }
                     params.push(GenericParam::Lifetime { name: lt, span: sp });
                 }
-                RsTokenKind::Ident(name) => {
-                    let sp = self.bump().span;
-                    if !self.check_vr_ident(&name, sp) {
-                        return None;
-                    }
+                RsTokenKind::Ident(_) | RsTokenKind::RawIdent(_) => {
+                    let (name, sp) = self.expect_ident("generic parameter")?;
                     if *self.peek() == RsTokenKind::Colon {
                         self.unsupported(
                             "inline generic bounds are not supported; use a `where` clause",
@@ -1514,15 +1731,23 @@ impl RsParser {
     // -------------------------------------------------------------------------
 
     fn parse_type(&mut self) -> Option<TypeExpr> {
+        self.parse_type_with_generics(true)
+    }
+
+    fn parse_cast_type(&mut self) -> Option<TypeExpr> {
+        self.parse_type_with_generics(false)
+    }
+
+    fn parse_type_with_generics(&mut self, allow_lt_generics: bool) -> Option<TypeExpr> {
         if !self.enter_depth(self.peek_span()) {
             return None;
         }
-        let res = self.parse_type_inner();
+        let res = self.parse_type_inner(allow_lt_generics);
         self.exit_depth();
         res
     }
 
-    fn parse_type_inner(&mut self) -> Option<TypeExpr> {
+    fn parse_type_inner(&mut self, allow_lt_generics: bool) -> Option<TypeExpr> {
         let start = self.peek_span();
         if self.at_kw("dyn") {
             let sp = self.bump().span;
@@ -1557,7 +1782,7 @@ impl RsParser {
                 None
             };
             let is_mutable = self.eat_kw("mut").is_some();
-            let inner = self.parse_type()?;
+            let inner = self.parse_type_with_generics(allow_lt_generics)?;
             let end = self.prev_span();
             return Some(TypeExpr::Borrow {
                 lifetime,
@@ -1604,6 +1829,7 @@ impl RsParser {
             });
         }
 
+        let roots = self.parse_rs_path_roots();
         let (first, mut end) = self.expect_ident("type")?;
         let mut segments = vec![first];
         while self.eat(&RsTokenKind::ColonColon).is_some() {
@@ -1612,7 +1838,7 @@ impl RsParser {
             end = s;
         }
         let mut args = Vec::new();
-        if self.eat(&RsTokenKind::Lt).is_some() {
+        if allow_lt_generics && self.eat(&RsTokenKind::Lt).is_some() {
             while !self.at_type_gt() && !self.at_eof() {
                 let before = self.pos;
                 args.push(self.parse_type()?);
@@ -1623,6 +1849,7 @@ impl RsParser {
             end = self.eat_type_gt()?;
         }
         Some(TypeExpr::Path {
+            roots,
             segments,
             args,
             span: start.merge(end),
@@ -1649,10 +1876,55 @@ impl RsParser {
             self.unsupported("`ref` / `ref mut` patterns are not supported", sp);
             return None;
         }
+        if self.at_path_root() {
+            let roots = self.parse_rs_path_roots();
+            let (first, first_span) = self.expect_ident("pattern path")?;
+            let mut segs = vec![(first, first_span)];
+            let mut end = first_span;
+            while self.eat(&RsTokenKind::ColonColon).is_some() {
+                let (seg, s) = self.expect_ident("pattern path segment")?;
+                segs.push((seg, s));
+                end = s;
+            }
+            if self.eat(&RsTokenKind::LParen).is_some() {
+                let mut elems = Vec::new();
+                while !matches!(self.peek(), RsTokenKind::RParen | RsTokenKind::Eof) {
+                    let before = self.pos;
+                    elems.push(self.parse_pattern()?);
+                    if self.eat(&RsTokenKind::Comma).is_none() || self.pos == before {
+                        break;
+                    }
+                }
+                let rp = self.expect_tok(&RsTokenKind::RParen, ")")?;
+                let path = segs.into_iter().map(|(s, _)| s).collect();
+                return Some(Pattern::TupleVariant {
+                    roots,
+                    path,
+                    elems,
+                    span: start.merge(rp),
+                });
+            }
+            return Some(Pattern::Path {
+                roots,
+                segments: segs,
+                span: start.merge(end),
+            });
+        }
         match self.peek().clone() {
             RsTokenKind::Underscore => {
                 self.bump();
                 Some(Pattern::Wildcard { span: start })
+            }
+            RsTokenKind::ByteLit(raw) => {
+                let sp = self.bump().span;
+                if raw.starts_with("br") {
+                    self.unsupported(
+                        "raw byte string literals (`br\"...\"`) are not supported",
+                        sp,
+                    );
+                    return None;
+                }
+                Some(Pattern::Literal { raw, span: sp })
             }
             RsTokenKind::IntLit(raw)
             | RsTokenKind::FloatLit(raw)
@@ -1697,11 +1969,8 @@ impl RsParser {
                     span: start.merge(nspan),
                 })
             }
-            RsTokenKind::Ident(first) => {
-                let first_span = self.bump().span;
-                if !self.check_vr_ident(&first, first_span) {
-                    return None;
-                }
+            RsTokenKind::Ident(_) | RsTokenKind::RawIdent(_) => {
+                let (first, first_span) = self.expect_ident("pattern")?;
                 let mut segs = vec![(first.clone(), first_span)];
                 let mut end = first_span;
                 while self.eat(&RsTokenKind::ColonColon).is_some() {
@@ -1721,6 +1990,7 @@ impl RsParser {
                     let rp = self.expect_tok(&RsTokenKind::RParen, ")")?;
                     let path = segs.into_iter().map(|(s, _)| s).collect();
                     return Some(Pattern::TupleVariant {
+                        roots: Vec::new(),
                         path,
                         elems,
                         span: first_span.merge(rp),
@@ -1730,6 +2000,7 @@ impl RsParser {
                     segs.len() > 1 || first.chars().next().is_some_and(char::is_uppercase);
                 if is_variant_like {
                     Some(Pattern::Path {
+                        roots: Vec::new(),
                         segments: segs,
                         span: first_span.merge(end),
                     })
@@ -1906,6 +2177,8 @@ impl RsParser {
         matches!(
             self.peek(),
             RsTokenKind::Ident(_)
+                | RsTokenKind::RawIdent(_)
+                | RsTokenKind::ByteLit(_)
                 | RsTokenKind::IntLit(_)
                 | RsTokenKind::FloatLit(_)
                 | RsTokenKind::StringLit(_)
@@ -1923,12 +2196,7 @@ impl RsParser {
 
     fn parse_binary(&mut self, min_prec: u8, allow_struct_lit: bool) -> Option<Expr> {
         let start = self.peek_span();
-        let mut lhs = self.parse_unary(allow_struct_lit)?;
-        if self.at_kw("as") {
-            let sp = self.bump().span;
-            self.unsupported("`as` casts are not supported", sp);
-            return None;
-        }
+        let mut lhs = self.parse_cast(allow_struct_lit)?;
         while let Some((op, prec)) = peek_rs_binary_op(self.peek()) {
             if prec < min_prec {
                 break;
@@ -1944,6 +2212,22 @@ impl RsParser {
             };
         }
         Some(lhs)
+    }
+
+    fn parse_cast(&mut self, allow_struct_lit: bool) -> Option<Expr> {
+        let start = self.peek_span();
+        let mut expr = self.parse_unary(allow_struct_lit)?;
+        while let Some(as_span) = self.eat_kw("as") {
+            let ty = self.parse_cast_type()?;
+            let end = self.prev_span();
+            expr = Expr::Cast {
+                expr: Box::new(expr),
+                ty,
+                as_span,
+                span: start.merge(end),
+            };
+        }
+        Some(expr)
     }
 
     fn parse_unary(&mut self, allow_struct_lit: bool) -> Option<Expr> {
@@ -2027,6 +2311,27 @@ impl RsParser {
                                 }
                             }
                         }
+                        RsTokenKind::RawIdent(_) => {
+                            let (name, name_span) = self.expect_ident("field or method")?;
+                            if self.eat(&RsTokenKind::LParen).is_some() {
+                                let args = self.parse_arg_list()?;
+                                let end = self.prev_span();
+                                expr = Expr::MethodCall {
+                                    receiver: Box::new(expr),
+                                    method: name,
+                                    method_span: name_span,
+                                    args,
+                                    span: start.merge(end),
+                                };
+                            } else {
+                                expr = Expr::Field {
+                                    base: Box::new(expr),
+                                    field: name,
+                                    field_span: name_span,
+                                    span: start.merge(name_span),
+                                };
+                            }
+                        }
                         RsTokenKind::IntLit(idx) => {
                             let idx_span = self.bump().span;
                             expr = Expr::Field {
@@ -2103,16 +2408,58 @@ impl RsParser {
             return self.parse_opaque_macro().map(Expr::OpaqueMacro);
         }
         let start = self.peek_span();
-        match self.peek().clone() {
-            RsTokenKind::RawIdent(_) => {
-                let sp = self.bump().span;
-                self.unsupported("raw identifiers (`r#...`) are not supported", sp);
-                None
+        if self.at_path_root() {
+            let roots = self.parse_rs_path_roots();
+            let (first, first_span) = self.expect_ident("path segment")?;
+            let mut segments = vec![(first, first_span)];
+            let mut end = first_span;
+            while self.eat(&RsTokenKind::ColonColon).is_some() {
+                let (seg, s) = self.expect_ident("path segment")?;
+                segments.push((seg, s));
+                end = s;
             }
-            RsTokenKind::ByteLit(_) => {
+            if allow_struct_lit && *self.peek() == RsTokenKind::LBrace {
+                self.bump();
+                let mut fields = Vec::new();
+                while !matches!(self.peek(), RsTokenKind::RBrace | RsTokenKind::Eof) {
+                    let before = self.pos;
+                    let (fname, fspan) = self.expect_ident("struct field")?;
+                    if self.eat(&RsTokenKind::Colon).is_some() {
+                        let val = self.parse_expr(true)?;
+                        let fend = self.prev_span();
+                        fields.push((fname, Some(val), fspan.merge(fend)));
+                    } else {
+                        fields.push((fname, None, fspan));
+                    }
+                    if self.eat(&RsTokenKind::Comma).is_none() || self.pos == before {
+                        break;
+                    }
+                }
+                let rb = self.expect_tok(&RsTokenKind::RBrace, "}")?;
+                return Some(Expr::StructLit {
+                    roots,
+                    path: segments,
+                    fields,
+                    span: start.merge(rb),
+                });
+            }
+            return Some(Expr::Path {
+                roots,
+                segments,
+                span: start.merge(end),
+            });
+        }
+        match self.peek().clone() {
+            RsTokenKind::ByteLit(raw) => {
                 let sp = self.bump().span;
-                self.unsupported("byte literals (`b'...'`/`b\"...\"`) are not supported", sp);
-                None
+                if raw.starts_with("br") {
+                    self.unsupported(
+                        "raw byte string literals (`br\"...\"`) are not supported",
+                        sp,
+                    );
+                    return None;
+                }
+                Some(Expr::Literal { raw, span: sp })
             }
             RsTokenKind::IntLit(raw)
             | RsTokenKind::FloatLit(raw)
@@ -2162,8 +2509,8 @@ impl RsParser {
                     span: start.merge(rp),
                 })
             }
-            RsTokenKind::Ident(first) => {
-                let first_span = self.bump().span;
+            RsTokenKind::Ident(_) | RsTokenKind::RawIdent(_) => {
+                let (first, first_span) = self.expect_ident_raw("identifier")?;
                 let mut segments = vec![(first.clone(), first_span)];
                 let mut end = first_span;
                 while self.eat(&RsTokenKind::ColonColon).is_some() {
@@ -2206,6 +2553,7 @@ impl RsParser {
                     }
                     let rb = self.expect_tok(&RsTokenKind::RBrace, "}")?;
                     return Some(Expr::StructLit {
+                        roots: Vec::new(),
                         path: segments,
                         fields,
                         span: start.merge(rb),
@@ -2218,6 +2566,7 @@ impl RsParser {
                     })
                 } else {
                     Some(Expr::Path {
+                        roots: Vec::new(),
                         segments,
                         span: start.merge(end),
                     })
@@ -2239,9 +2588,15 @@ fn unwrap_synthetic_header_paren(expr: Expr) -> Expr {
 }
 
 fn recognize_concurrency_shim(callee: &Expr, args: &[Expr], span: Span) -> Option<Expr> {
-    let Expr::Path { segments, .. } = callee else {
+    let Expr::Path {
+        roots, segments, ..
+    } = callee
+    else {
         return None;
     };
+    if !roots.is_empty() {
+        return None;
+    }
     let names: Vec<&str> = segments.iter().map(|(s, _)| s.as_str()).collect();
     match names.as_slice() {
         ["std", "sync", "mpsc", "channel"] if args.is_empty() => Some(Expr::Channel {

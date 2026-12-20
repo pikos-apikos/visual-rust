@@ -1,0 +1,8 @@
+{
+  "id": "P13",
+  "category": "C13_real_world_ts_rust_fail_closed",
+  "description": "Grouped, nested, aliased, and glob use trees round-trip and execute identically (promoted from U13)",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}

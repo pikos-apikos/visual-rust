@@ -226,15 +226,49 @@ End Function
     }
 
     #[test]
-    fn rejects_rust_identifiers_colliding_with_vr_keywords_at_exact_span() {
-        let rs = "pub fn span_len(start: usize, end: usize) -> usize { return end - start; }\n";
-        let res = Unlowerer::new().unlower(rs);
-        assert!(res.is_err());
-        if let Err(UnlowerError { diagnostics }) = res {
-            assert_eq!(diagnostics[0].code.as_deref(), Some("VR3001"));
-            assert!(diagnostics[0].message.contains("end"));
-            let span = diagnostics[0].spans[0].span;
-            assert_eq!(rs.get(span.start..span.end), Some("end"));
+    fn round_trips_escaped_vr_keywords_and_rust_raw_idents_losslessly() {
+        let rs = concat!(
+            "pub fn span_len(start: usize, end: usize, r#match: usize) -> usize {\n",
+            "    let dim = end - start;\n",
+            "    return dim + r#match;\n",
+            "}\n",
+        );
+        let vr = Unlowerer::new().unlower(rs);
+        assert!(vr.is_ok(), "unlower failed: {vr:?}");
+        if let Ok(vr) = vr {
+            assert!(vr.contains("`end`: usize"), "expected escaped end: {vr}");
+            assert!(
+                vr.contains("`match`: usize"),
+                "expected escaped match: {vr}"
+            );
+            assert!(vr.contains("Dim `dim` ="), "expected escaped dim: {vr}");
+            let parsed = vr_syntax::parse(&vr);
+            assert!(
+                parsed.diagnostics.is_empty(),
+                "parse failed: {:?}",
+                parsed.diagnostics
+            );
+            let lowered = Lowerer::new().lower_module(&vr, &parsed.module);
+            assert!(lowered.is_ok(), "lower failed: {lowered:?}");
+            if let Ok(out) = lowered {
+                // `end` and `dim` lower back to plain Rust idents; `match` lowers to `r#match`.
+                assert!(out.rs_source.contains("end: usize"), "{}", out.rs_source);
+                assert!(out.rs_source.contains("let dim = end - start;"));
+                assert!(out.rs_source.contains("r#match: usize"));
+                assert!(out.rs_source.contains("return dim + r#match;"));
+            }
+        }
+
+        // Raw-forbidden identifiers still fail closed with VR3001.
+        for bad in [
+            "pub fn bad() { let r#self = 1; }\n",
+            "pub fn bad() { let r#crate = 1; }\n",
+            "pub fn bad() { let r#super = 1; }\n",
+        ] {
+            assert!(
+                Unlowerer::new().unlower(bad).is_err(),
+                "expected err: {bad}"
+            );
         }
     }
 
@@ -296,18 +330,137 @@ End Function
     }
 
     #[test]
-    fn rejects_as_casts_in_expressions_while_preserving_use_alias() {
-        let rs = "pub fn widen(b: u8) -> i32 { return b as i32; }\n";
-        let res = Unlowerer::new().unlower(rs);
-        assert!(res.is_err());
-        if let Err(UnlowerError { diagnostics }) = res {
-            assert_eq!(diagnostics[0].code.as_deref(), Some("VR3001"));
-            assert!(diagnostics[0].message.contains("`as` casts"));
-            let sp = diagnostics[0].spans[0].span;
-            assert_eq!(rs.get(sp.start..sp.end), Some("as"));
+    fn round_trips_wave1_constructs_and_rejects_fail_closed_edge_cases() {
+        let rs = concat!(
+            "use crate::frontend::Scanner;\n",
+            "use std::collections::{BTreeMap, BTreeSet};\n",
+            "use super::prelude::*;\n",
+            "pub(super) fn helper(b: u8) -> usize {\n",
+            "    let ch = b'x';\n",
+            "    let bytes = b\"hi\";\n",
+            "    if b as i32 < 300 {\n",
+            "        return ch as u32 as usize + bytes.len();\n",
+            "    }\n",
+            "    return (b as usize) + 1;\n",
+            "}\n",
+            "pub(in crate::scope) fn scoped() -> i32 {\n",
+            "    return 1;\n",
+            "}\n",
+        );
+        let vr1 = Unlowerer::new().unlower(rs);
+        assert!(vr1.is_ok(), "unlower failed: {vr1:?}");
+        if let Ok(vr1) = vr1 {
+            let parsed1 = vr_syntax::parse(&vr1);
+            assert!(
+                parsed1.diagnostics.is_empty(),
+                "parse failed: {:?}\nVR:\n{vr1}",
+                parsed1.diagnostics
+            );
+            let vr_fmt = crate::Formatter::new().format_module(&parsed1.module);
+            assert_eq!(vr1, vr_fmt, "R2 idempotence failed");
+            let lowered1 = Lowerer::new().lower_module(&vr1, &parsed1.module);
+            assert!(lowered1.is_ok(), "lower failed: {lowered1:?}");
+            if let Ok(out1) = lowered1 {
+                let vr2 = Unlowerer::new().unlower(&out1.rs_source);
+                assert!(vr2.is_ok(), "second unlower failed: {vr2:?}");
+                if let Ok(vr2) = vr2 {
+                    let parsed2 = vr_syntax::parse(&vr2);
+                    assert!(parsed2.diagnostics.is_empty());
+                    if let Ok(out2) = Lowerer::new().lower_module(&vr2, &parsed2.module) {
+                        assert_eq!(out2.rs_source, out1.rs_source, "R3 stability failed");
+                    }
+                }
+            }
         }
 
-        let valid_use = "use std::collections::HashMap as Map;\n";
-        assert!(Unlowerer::new().unlower(valid_use).is_ok());
+        // Fail-closed Wave 1 edge cases MUST reject with VR3001.
+        for bad in [
+            "use std::collections::{};\n",
+            "use *;\n",
+            "use std::fmt as _;\n",
+            "pub fn raw_byte() { let b = br\"abc\"; }\n",
+            "pub fn raw_ptr(x: usize) -> usize { return x as *const u8 as usize; }\n",
+            "pub(self) fn f() {}\n",
+            "pub(in self::sub) fn f() {}\n",
+            "use {crate::a, super::b};\n",
+            "use foo::{crate::a};\n",
+            "use { * };\n",
+            "fn f() { let b = b'x; }\n",
+            "fn f() { let b = b'\n'; }\n",
+            "fn f() { let b = b'\u{00e9}'; }\n",
+            "fn f() { let b = b\"unterminated; }\n",
+            "fn f() { let b = b\"\u{00e9}\"; }\n",
+        ] {
+            assert!(
+                Unlowerer::new().unlower(bad).is_err(),
+                "expected VR3001 for: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn round_trips_escaped_generics_where_assoc_types_grouped_glob_and_borrow_cast_cmp() {
+        let rs = concat!(
+            "use foo::{a, *};\n",
+            "pub fn identity<r#match>(x: r#match) -> r#match where r#match: Copy {\n",
+            "    return x;\n",
+            "}\n",
+            "pub trait Marker {\n",
+            "    type r#match;\n",
+            "}\n",
+            "impl Marker for i32 {\n",
+            "    type r#match = i32;\n",
+            "}\n",
+            "pub fn cmp_ref(x: &i32, y: &i32) -> bool {\n",
+            "    return x as &i32 < y;\n",
+            "}\n",
+            "pub fn cmp_mut(x: &mut i32, y: &mut i32) -> bool {\n",
+            "    return x as &mut i32 > y;\n",
+            "}\n",
+        );
+        let vr1 = Unlowerer::new().unlower(rs);
+        assert!(vr1.is_ok(), "unlower failed: {vr1:?}");
+        if let Ok(vr1) = vr1 {
+            assert!(vr1.contains("Use foo::{a, *}"), "missing glob: {vr1}");
+            assert!(
+                vr1.contains("Function identity Of `match`(x: `match`) Returns `match` Where `match` Implements Copy"),
+                "missing escaped generic: {vr1}"
+            );
+            assert!(vr1.contains("Type `match`\n"), "missing trait assoc: {vr1}");
+            assert!(
+                vr1.contains("Type `match` = i32\n"),
+                "missing impl assoc: {vr1}"
+            );
+
+            let parsed1 = vr_syntax::parse(&vr1);
+            assert!(
+                parsed1.diagnostics.is_empty(),
+                "parse failed: {:?}\nVR:\n{vr1}",
+                parsed1.diagnostics
+            );
+            let vr_fmt = crate::Formatter::new().format_module(&parsed1.module);
+            assert_eq!(vr1, vr_fmt, "R2 idempotence failed");
+
+            let lowered1 = Lowerer::new().lower_module(&vr1, &parsed1.module);
+            assert!(lowered1.is_ok(), "lower failed: {lowered1:?}");
+            if let Ok(out1) = lowered1 {
+                assert!(out1.rs_source.contains("use foo::{a, *};"));
+                assert!(out1.rs_source.contains(
+                    "pub fn identity<r#match>(x: r#match) -> r#match where r#match: Copy"
+                ));
+                assert!(out1.rs_source.contains("type r#match;"));
+                assert!(out1.rs_source.contains("type r#match = i32;"));
+
+                let vr2 = Unlowerer::new().unlower(&out1.rs_source);
+                assert!(vr2.is_ok(), "second unlower failed: {vr2:?}");
+                if let Ok(vr2) = vr2 {
+                    let parsed2 = vr_syntax::parse(&vr2);
+                    assert!(parsed2.diagnostics.is_empty());
+                    if let Ok(out2) = Lowerer::new().lower_module(&vr2, &parsed2.module) {
+                        assert_eq!(out2.rs_source, out1.rs_source, "R3 stability failed");
+                    }
+                }
+            }
+        }
     }
 }

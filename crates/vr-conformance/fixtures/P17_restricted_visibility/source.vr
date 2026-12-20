@@ -1,0 +1,11 @@
+Public(Super) Function for_parent() Returns i32
+    Return 10
+End Function
+
+Public(In crate::scope) Function for_scope() Returns i32
+    Return 20
+End Function
+
+Public(Crate) Function for_crate() Returns i32
+    Return 30
+End Function

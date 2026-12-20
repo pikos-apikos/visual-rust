@@ -1,0 +1,14 @@
+Function add_pair(a: i64, b: usize) Returns i64
+    Return a + b As i64
+End Function
+
+Sub main()
+    Dim b: u8 = 65
+    Dim wide: i64 = b As i64
+    Dim chained: usize = b As u32 As usize
+    Dim neg: i32 = -1 As i32
+    Dim sum: i64 = (b + 5) As i64
+    Dim cmp: bool = b As i32 < 300
+    Dim res: i64 = add_pair(sum, chained)
+    println!("{}:{}:{}:{}:{}:{}", wide, chained, neg, sum, cmp, res)
+End Sub

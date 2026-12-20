@@ -81,12 +81,16 @@ pub fn evaluate_fixture(fixture: &Fixture, rustc_ver: &str) -> FixtureReceipt {
         FixtureKind::Positive {
             vr_source,
             rs_source,
+            prefix_rs,
+            suffix_rs,
             expected_verdict,
             expected_exit_code,
         } => evaluate_positive(
             fixture,
             vr_source,
             rs_source,
+            prefix_rs.as_deref(),
+            suffix_rs.as_deref(),
             expected_verdict,
             *expected_exit_code,
             rustc_ver,
@@ -168,10 +172,13 @@ fn parse_and_lower(vr_source: &str) -> Result<(vr_syntax::AstModule, LowerOutput
     Ok((parsed.module, lowered))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_positive(
     fixture: &Fixture,
     vr_source: &str,
     rs_source: &str,
+    prefix_rs: Option<&str>,
+    suffix_rs: Option<&str>,
     expected_verdict: &str,
     expected_exit_code: i32,
     rustc_ver: &str,
@@ -279,7 +286,20 @@ fn evaluate_positive(
         }
     };
 
-    let rs_compile = match compile_bin(&workspace, "native_rs", rs_source) {
+    let wrapped_rs = format!(
+        "{}{}{}",
+        prefix_rs.unwrap_or(""),
+        rs_source,
+        suffix_rs.unwrap_or("")
+    );
+    let wrapped_vr = format!(
+        "{}{}{}",
+        prefix_rs.unwrap_or(""),
+        lowered1.rs_source,
+        suffix_rs.unwrap_or("")
+    );
+
+    let rs_compile = match compile_bin(&workspace, "native_rs", &wrapped_rs) {
         Ok(out) => out,
         Err(detail) => {
             return positive_failure(
@@ -307,7 +327,7 @@ fn evaluate_positive(
         );
     }
 
-    let vr_compile = match compile_bin(&workspace, "lowered_vr", &lowered1.rs_source) {
+    let vr_compile = match compile_bin(&workspace, "lowered_vr", &wrapped_vr) {
         Ok(out) => out,
         Err(detail) => {
             return positive_failure(

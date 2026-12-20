@@ -1,0 +1,8 @@
+{
+  "id": "P15",
+  "category": "C13_real_world_ts_rust_fail_closed",
+  "description": "Byte character and byte string literals round-trip and execute identically (promoted from U17)",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}

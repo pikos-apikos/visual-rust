@@ -19,25 +19,27 @@ This document defines the normative lexical rules, grammar, and syntactic conven
 Keywords are **case-sensitive** and written in canonical PascalCase (except `self`):
 
 ```text
-Use        As         Public     Crate      Async      Function
-Sub        Dim        Struct     Enum       Trait      Impl
-Type       Returns    Of         Lifetime   Where      Implements
-Outlives   If         Then       Else       Match      Case
-While      Let        In         For        Return     Mutable
-Move       Borrow     Using      Spawn      Channel    End
-Self       self
+Use        As         Public     Crate      Super      Async
+Function   Sub        Dim        Struct     Enum       Trait
+Impl       Type       Returns    Of         Lifetime   Where
+Implements Outlives   If         Then       Else       Match
+Case       While      Let        In         For        Return
+Mutable    Move       Borrow     Using      Spawn      Channel
+End        Self       self
 ```
 
-### 1.4 Identifiers
-- In Milestone 0 (std-only lexer), identifiers start with `_` or any Unicode alphabetic scalar (`char::is_alphabetic`) and continue with `_` or any Unicode alphanumeric scalar (`char::is_alphanumeric`). Full UAX#31 `XID_Start`/`XID_Continue` support (including combining marks) is scheduled for Milestone 1.
-- **Case-insensitive keyword reservation:** An identifier MUST NOT match any Visual Rust keyword case-insensitively (for example, `function`, `FUNCTION`, `using`, `borrow`, `end`, `as` are rejected as invalid identifiers with a lexer diagnostic).
-- `Self` refers to the implementing type; `self` refers to the receiver parameter/value.
+### 1.4 Identifiers and Backtick Escaping
+- In the std-only lexer, identifiers start with `_` or any Unicode alphabetic scalar (`char::is_alphabetic`) and continue with `_` or any Unicode alphanumeric scalar (`char::is_alphanumeric`).
+- **Case-insensitive keyword reservation:** An unescaped identifier MUST NOT match any Visual Rust keyword case-insensitively (for example, `function`, `FUNCTION`, `using`, `borrow`, `end`, `as` are rejected as invalid identifiers with `VR0004`). Exception: lowercase `crate` or `super` immediately followed on the same line (with optional spaces/tabs) by `::` is lexed as a qualified path root (`crate::`, `super::`).
+- **Backtick-escaped identifiers (Wave 1):** Any valid Rust identifier (other than `_` and raw-forbidden `crate`, `super`, `self`, `Self`) may be escaped in backticks as `` `ident` `` (for example, `` `end` ``, `` `dim` ``, `` `match` ``). Lowering emits plain `ident` for non-Rust keywords (`end`, `dim`) and Rust raw identifier `r#ident` for strict/reserved Rust keywords (`r#match`, `r#type`). Escaped identifiers are accepted everywhere an identifier is valid except lifetimes and `.await`.
+- `Self` refers to the implementing type; `self` refers to the receiver parameter/value (and `self::` in path root position).
 
 ### 1.5 Literals
 - Integer literals: decimal (`42`, `1_000`), hex (`0xff`), octal (`0o77`), binary (`0b1010`), optional type suffix (`42u64`, `10usize`).
 - Floating-point literals: `3.14`, `1.0e-5`, optional suffix (`f32`, `f64`).
 - String literals: double-quoted `"..."` with Rust escape sequences; raw strings `r#"..."#`.
 - Character literals: `'a'`, `'\n'`.
+- Byte literals (Wave 1): ASCII byte char literals `b'x'`, `b'\n'`, `b'\x00'` and ASCII byte string literals `b"..."` (raw byte strings `br"..."` / `br#"..."#` remain fail-closed).
 - Boolean literals: `true`, `false`.
 
 ### 1.6 Operators and Punctuation
@@ -78,7 +80,8 @@ Every block-structured construct closes with an explicit named `End` terminator:
 ```ebnf
 Module          := { OuterAttr | InnerAttr | Item | NEWLINE } EOF ;
 
-Visibility      := "Public" [ "(" "Crate" ")" ] ;
+Visibility      := "Public" [ "(" ( "Crate" | "Super" | "In" VisPath ) ")" ] ;
+VisPath         := ( "crate::" | "super::" { "super::" } ) Ident { "::" Ident } ;
 
 Item            := UseDecl
                  | FunctionDecl
@@ -89,7 +92,16 @@ Item            := UseDecl
                  | ImplDecl
                  | OpaqueMacro ;
 
-UseDecl         := [ Visibility ] "Use" Path [ "As" Ident ] NEWLINE ;
+UseDecl         := [ Visibility ] "Use" UseTree NEWLINE ;
+UseTree         := UsePath [ "As" Ident ]
+                 | UsePath "::" "*"
+                 | "*"
+                 | [ UsePath "::" ] "{" UseTree { "," UseTree } [ "," ] "}"
+                 | "self" [ "As" Ident ] ;
+(* Standalone `"*"` is permitted only inside prefixed `{ ... }` groups (e.g. `Use foo::{a, *}`).
+   Empty `{}`, top-level `Use *`, unprefixed `Use { * }`, bare `Use self`, and alias `_` are rejected. *)
+UsePath         := [ PathRoots ] Ident { "::" Ident } ;
+PathRoots       := "crate::" | "self::" | "super::" { "super::" } ;
 
 FunctionDecl    := { OuterAttr } [ Visibility ] [ "Async" ] "Function" Ident
                    [ GenericParams ] "(" [ ParamList ] ")" "Returns" TypeExpr
@@ -196,7 +208,7 @@ TypeExpr        := "Borrow" [ "Lifetime" Ident ] [ "Mutable" ] TypeExpr
                  | "(" [ TypeExpr { "," TypeExpr } [ "," ] ] ")"
                  | "[" TypeExpr "]"
                  | TypePath [ "Of" TypeArg { "," TypeArg } ] ;
-TypePath        := ( "Self" | Ident ) { ( "::" | "." ) Ident } ;
+TypePath        := [ PathRoots ] ( "Self" | Ident ) { ( "::" | "." ) Ident } ;
 TypeArg         := "Lifetime" Ident | TypeExpr ;
 
 Pattern         := "_"
@@ -215,7 +227,9 @@ Expr            := ClosureExpr
 RangeExpr       := BinaryExpr [ ( ".." | "..=" ) [ BinaryExpr ] ]
                  | ( ".." | "..=" ) [ BinaryExpr ] ;
 
-BinaryExpr      := UnaryExpr { BinaryOp UnaryExpr } ;
+BinaryExpr      := CastExpr { BinaryOp CastExpr } ;
+CastExpr        := UnaryExpr { "As" CastType } ;
+(* CastType uses single-arg Of mode; `<` and `>` terminate CastType so `x As i32 < y` parses cleanly. *)
 BinaryOp        := "||" | "&&" | "==" | "!=" | "<" | "<=" | ">" | ">="
                  | "+" | "-" | "*" | "/" | "%" ;
 
@@ -249,7 +263,7 @@ PrimaryExpr     := Path [ StructLitBody ]
                  | OpaqueMacro ;
 StructLitBody   := "{" [ StructLitField { "," StructLitField } [ "," ] ] "}" ;
 StructLitField  := Ident [ ":" Expr ] ;
-Path            := ( "Self" | "self" | Ident ) { "::" Ident } ;
+Path            := [ PathRoots ] ( "Self" | "self" | Ident ) { "::" Ident } ;
 
 OpaqueAttr      := "#" [ "!" ] "[" RawRustTokenTree "]" ;
 OpaqueMacro     := Path "!" ( "(" RawRustTokenTree ")"
