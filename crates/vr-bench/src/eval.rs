@@ -15,10 +15,10 @@ use vr_spans::{
 use vr_syntax::{Lexer, Parser};
 
 use crate::json::{JsonValue, json_escape, parse_json};
-use crate::prompts::{PromptHashes, build_eval_prompt, prompt_hashes};
-use crate::tasks::{BenchTask, TASKS, find_task};
+use crate::prompts::{PromptHashes, PromptVersion, build_eval_prompt, prompt_hashes_for};
+use crate::tasks::{BenchTask, SuiteFilter, TASKS, find_task};
 
-pub const EVAL_SCHEMA_VERSION: u32 = 1;
+pub const EVAL_SCHEMA_VERSION: u32 = 2;
 pub const DEFAULT_MAX_REPAIRS: usize = 3;
 pub const MAX_ALLOWED_REPAIRS: usize = 16;
 pub const DEFAULT_ATTEMPT_TIMEOUT_SECS: u64 = 120;
@@ -186,6 +186,9 @@ pub struct EvalOptions {
     pub driver_args: Vec<String>,
     pub arms: Vec<EvalArm>,
     pub max_repairs: usize,
+    pub suite: SuiteFilter,
+    pub prompt_version: PromptVersion,
+    pub model_id_override: Option<String>,
     pub task_ids: Vec<String>,
     pub attempt_timeout_secs: u64,
     pub test_timeout_secs: u64,
@@ -239,7 +242,9 @@ pub struct TokenBreakdown {
     pub repair_input: u64,
     pub generation: u64,
     pub total_inference_tokens: u64,
-    pub tokens_to_green: u64,
+    pub tokens_to_green: Option<u64>,
+    pub accounted_attempts: usize,
+    pub total_attempts: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -279,6 +284,8 @@ pub struct CategoryArmSummary {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EvalReceipt {
     pub schema_version: u32,
+    pub suite: String,
+    pub prompt_version: String,
     pub rustc_version: String,
     pub max_repairs: usize,
     pub arms: Vec<EvalArm>,
@@ -332,6 +339,13 @@ pub fn run_eval(opts: &EvalOptions) -> Result<EvalReceipt, String> {
     let mut selected_tasks: Vec<&'static BenchTask> = Vec::with_capacity(opts.task_ids.len());
     for id in &opts.task_ids {
         let task = find_task(id).ok_or_else(|| format!("unknown task `{id}`"))?;
+        if !opts.suite.matches(task.suite) {
+            return Err(format!(
+                "task `{id}` belongs to suite `{}` which does not match requested `--suite {}`",
+                task.suite.as_str(),
+                opts.suite.as_str()
+            ));
+        }
         selected_tasks.push(task);
     }
 
@@ -366,11 +380,14 @@ pub fn run_eval(opts: &EvalOptions) -> Result<EvalReceipt, String> {
     }
 
     Ok(build_receipt(
+        EVAL_SCHEMA_VERSION,
+        opts.suite.as_str().to_string(),
+        opts.prompt_version.as_str().to_string(),
         rustc_ver,
         opts.max_repairs,
         opts.arms.clone(),
         opts.task_ids.clone(),
-        prompt_hashes(),
+        prompt_hashes_for(opts.prompt_version),
         evaluations,
     ))
 }
@@ -385,11 +402,15 @@ fn run_cell(
     let mut attempts = Vec::new();
     let mut previous_code: Option<String> = None;
     let mut previous_feedback: Option<String> = None;
-    let mut observed_model_id = String::from("unknown");
+    let mut observed_model_id = opts
+        .model_id_override
+        .clone()
+        .unwrap_or_else(|| String::from("unknown"));
     let mut passing_code: Option<String> = None;
 
     for attempt in 0..=opts.max_repairs {
         let built = build_eval_prompt(
+            opts.prompt_version,
             arm,
             phase,
             task,
@@ -451,7 +472,9 @@ fn run_cell(
                 attempts.push(rec);
             }
             Ok(resp) => {
-                observed_model_id = resp.model_id;
+                if opts.model_id_override.is_none() {
+                    observed_model_id = resp.model_id;
+                }
                 let (stripped, fence_stripped) = strip_outer_code_fence(&resp.candidate_code);
                 let eval_out = evaluate_candidate(
                     arm,
@@ -1384,7 +1407,11 @@ impl Drop for EvalTempDir {
 // Aggregation, Merging, JSON Serialization & Markdown Reporting
 // =============================================================================
 
+#[allow(clippy::too_many_arguments)]
 fn build_receipt(
+    schema_version: u32,
+    suite: String,
+    prompt_version: String,
     rustc_version: String,
     max_repairs: usize,
     arms: Vec<EvalArm>,
@@ -1438,7 +1465,9 @@ fn build_receipt(
     }
 
     EvalReceipt {
-        schema_version: EVAL_SCHEMA_VERSION,
+        schema_version,
+        suite,
+        prompt_version,
         rustc_version,
         max_repairs,
         arms,
@@ -1484,6 +1513,8 @@ fn aggregate_arm(evals: &[&CellEvaluation], max_repairs: usize) -> ArmSummary {
     }
 
     let mut by_category: BTreeMap<String, CategoryArmSummary> = BTreeMap::new();
+    let mut green_tokens_sum = 0u64;
+    let mut green_has_unavailable = false;
 
     for ev in evals {
         let cat = by_category.entry(ev.category.clone()).or_default();
@@ -1529,7 +1560,17 @@ fn aggregate_arm(evals: &[&CellEvaluation], max_repairs: usize) -> ArmSummary {
         }
 
         let mut cell_tokens = 0u64;
+        let mut cell_has_unavailable = false;
         for att in &ev.attempts {
+            tokens.total_attempts += 1;
+            let att_accounted = att.token_accounting_mode != TokenAccountingMode::Unavailable
+                && att.input_tokens.is_some()
+                && att.output_tokens.is_some();
+            if att_accounted {
+                tokens.accounted_attempts += 1;
+            } else {
+                cell_has_unavailable = true;
+            }
             tokens.grammar_card_overhead_est = tokens
                 .grammar_card_overhead_est
                 .saturating_add(att.grammar_card_overhead_est);
@@ -1563,9 +1604,18 @@ fn aggregate_arm(evals: &[&CellEvaluation], max_repairs: usize) -> ArmSummary {
             }
         }
         if ev.passed {
-            tokens.tokens_to_green = tokens.tokens_to_green.saturating_add(cell_tokens);
+            if cell_has_unavailable {
+                green_has_unavailable = true;
+            } else {
+                green_tokens_sum = green_tokens_sum.saturating_add(cell_tokens);
+            }
         }
     }
+    tokens.tokens_to_green = if green_has_unavailable {
+        None
+    } else {
+        Some(green_tokens_sum)
+    };
 
     let mean_repairs_passing_only = if init_pass_within_k == 0 {
         0.0
@@ -1618,6 +1668,12 @@ pub fn merge_receipts(receipts: &[EvalReceipt]) -> Result<EvalReceipt, String> {
         if r.schema_version != first.schema_version {
             return Err(format!("receipt {idx} schema_version mismatch"));
         }
+        if r.suite != first.suite {
+            return Err(format!("receipt {idx} suite mismatch"));
+        }
+        if r.prompt_version != first.prompt_version {
+            return Err(format!("receipt {idx} prompt_version mismatch"));
+        }
         if r.rustc_version != first.rustc_version {
             return Err(format!("receipt {idx} rustc_version mismatch"));
         }
@@ -1654,6 +1710,9 @@ pub fn merge_receipts(receipts: &[EvalReceipt]) -> Result<EvalReceipt, String> {
     }
 
     Ok(build_receipt(
+        first.schema_version,
+        first.suite.clone(),
+        first.prompt_version.clone(),
         first.rustc_version.clone(),
         first.max_repairs,
         first.arms.clone(),
@@ -1669,6 +1728,13 @@ impl EvalReceipt {
         let mut out = String::new();
         out.push_str("{\n");
         out.push_str(&format!("  \"schema_version\": {},\n", self.schema_version));
+        if self.schema_version >= 2 {
+            out.push_str(&format!("  \"suite\": {},\n", json_escape(&self.suite)));
+            out.push_str(&format!(
+                "  \"prompt_version\": {},\n",
+                json_escape(&self.prompt_version)
+            ));
+        }
         out.push_str(&format!(
             "  \"rustc_version\": {},\n",
             json_escape(&self.rustc_version)
@@ -1769,9 +1835,20 @@ impl EvalReceipt {
             .and_then(JsonValue::as_u64)
             .and_then(|v| u32::try_from(v).ok())
             .ok_or_else(|| String::from("missing or invalid schema_version"))?;
-        if schema_version != EVAL_SCHEMA_VERSION {
+        if schema_version != 1 && schema_version != EVAL_SCHEMA_VERSION {
             return Err(format!("unsupported schema_version `{schema_version}`"));
         }
+
+        let suite = match obj.get("suite").and_then(JsonValue::as_str) {
+            Some(s) => s.to_string(),
+            None if schema_version == 1 => String::from("pilot-v0.1"),
+            None => return Err(String::from("missing suite")),
+        };
+        let prompt_version = match obj.get("prompt_version").and_then(JsonValue::as_str) {
+            Some(s) => s.to_string(),
+            None if schema_version == 1 => String::from("v0.1"),
+            None => return Err(String::from("missing prompt_version")),
+        };
 
         let rustc_version = obj
             .get("rustc_version")
@@ -1840,6 +1917,9 @@ impl EvalReceipt {
         }
 
         Ok(build_receipt(
+            schema_version,
+            suite,
+            prompt_version,
             rustc_version,
             max_repairs,
             arms,
@@ -1852,9 +1932,15 @@ impl EvalReceipt {
     #[must_use]
     pub fn to_markdown(&self) -> String {
         let mut out = String::new();
-        out.push_str("# Visual Rust Empirical LLM Benchmark Pilot Report (v0.1)\n\n");
         out.push_str(&format!(
-            "- **Toolchain:** `{}`\n- **Tasks:** {} ({} planned cells across {} model(s) x {} arm(s) x 2 phases)\n- **Max Repairs (K):** {}\n- **Prompt Hashes:** `vr_grammar_card={}`, `rs_reminder={}`, `vr_fewshot_examples={}`\n\n",
+            "# Visual Rust Empirical LLM Benchmark Report ({}, prompts {})\n\n",
+            self.suite, self.prompt_version
+        ));
+        out.push_str(&format!(
+            "- **Suite / Prompts:** `{}` / `{}` (schema v{})\n- **Toolchain:** `{}`\n- **Tasks:** {} ({} planned cells across {} model(s) x {} arm(s) x 2 phases)\n- **Max Repairs (K):** {}\n- **Prompt Hashes:** `vr_grammar_card={}`, `rs_reminder={}`, `vr_fewshot_examples={}`\n\n",
+            self.suite,
+            self.prompt_version,
+            self.schema_version,
             self.rustc_version,
             self.task_ids.len(),
             self.evaluations.len(),
@@ -1906,6 +1992,13 @@ impl EvalReceipt {
         for arm in &self.arms {
             if let Some(s) = self.overall.get(arm.as_str()) {
                 let t = &s.tokens;
+                let ttg = match t.tokens_to_green {
+                    Some(v) => v.to_string(),
+                    None => format!(
+                        "N/A ({}/{} accounted)",
+                        t.accounted_attempts, t.total_attempts
+                    ),
+                };
                 out.push_str(&format!(
                     "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
                     arm.as_str(),
@@ -1913,7 +2006,7 @@ impl EvalReceipt {
                     t.repair_input,
                     t.generation,
                     t.total_inference_tokens,
-                    t.tokens_to_green,
+                    ttg,
                     t.grammar_card_overhead_est,
                     t.fewshot_overhead_est,
                     t.task_prompt_est,
@@ -1996,8 +2089,11 @@ fn arm_summary_to_json(s: &ArmSummary) -> String {
     cats.push('}');
 
     let t = &s.tokens;
+    let ttg_json = t
+        .tokens_to_green
+        .map_or_else(|| String::from("null"), |v| v.to_string());
     format!(
-        "{{\"init_total\": {}, \"init_compile_pass_at_0\": {}, \"init_pass_at_0\": {}, \"init_pass_within_k\": {}, \"edit_eligible\": {}, \"edit_skipped\": {}, \"edit_pass_within_k\": {}, \"edit_regressed\": {}, \"first_pass_compilation_pct\": {:.2}, \"first_pass_conformance_pct\": {:.2}, \"init_pass_within_k_pct\": {:.2}, \"mean_repairs_passing_only\": {:.3}, \"mean_repairs_capped_overall\": {:.3}, \"regression_rate_after_edits_pct\": {:.2}, \"cross_agent_maintainability_pct\": {:.2}, \"tokens\": {{\"grammar_card_overhead_est\": {}, \"fewshot_overhead_est\": {}, \"task_prompt_est\": {}, \"repair_context_est\": {}, \"initial_input\": {}, \"repair_input\": {}, \"generation\": {}, \"total_inference_tokens\": {}, \"tokens_to_green\": {}}}, \"token_accounting_mode_counts\": {modes}, \"failure_buckets\": {buckets}, \"by_category\": {cats}}}",
+        "{{\"init_total\": {}, \"init_compile_pass_at_0\": {}, \"init_pass_at_0\": {}, \"init_pass_within_k\": {}, \"edit_eligible\": {}, \"edit_skipped\": {}, \"edit_pass_within_k\": {}, \"edit_regressed\": {}, \"first_pass_compilation_pct\": {:.2}, \"first_pass_conformance_pct\": {:.2}, \"init_pass_within_k_pct\": {:.2}, \"mean_repairs_passing_only\": {:.3}, \"mean_repairs_capped_overall\": {:.3}, \"regression_rate_after_edits_pct\": {:.2}, \"cross_agent_maintainability_pct\": {:.2}, \"tokens\": {{\"grammar_card_overhead_est\": {}, \"fewshot_overhead_est\": {}, \"task_prompt_est\": {}, \"repair_context_est\": {}, \"initial_input\": {}, \"repair_input\": {}, \"generation\": {}, \"total_inference_tokens\": {}, \"tokens_to_green\": {ttg_json}, \"accounted_attempts\": {}, \"total_attempts\": {}}}, \"token_accounting_mode_counts\": {modes}, \"failure_buckets\": {buckets}, \"by_category\": {cats}}}",
         s.init_total,
         s.init_compile_pass_at_0,
         s.init_pass_at_0,
@@ -2021,7 +2117,8 @@ fn arm_summary_to_json(s: &ArmSummary) -> String {
         t.repair_input,
         t.generation,
         t.total_inference_tokens,
-        t.tokens_to_green,
+        t.accounted_attempts,
+        t.total_attempts,
     )
 }
 
@@ -2370,17 +2467,20 @@ mod tests {
             }],
         };
         build_receipt(
+            EVAL_SCHEMA_VERSION,
+            String::from("pilot-v0.1"),
+            String::from("v0.1"),
             rustc_ver.to_string(),
             3,
             vec![EvalArm::Rs],
             vec![String::from("gb_01_clamp_sum")],
-            prompt_hashes(),
+            prompt_hashes_for(PromptVersion::V01),
             vec![cell],
         )
     }
 
     #[test]
-    fn merge_receipts_rejects_duplicate_cells_and_mismatched_rustc_version() {
+    fn merge_receipts_rejects_duplicate_cells_and_mismatched_metadata() {
         let r1 = minimal_receipt("model-a", "rustc 1.100.1");
         let r1_dup = minimal_receipt("model-a", "rustc 1.100.1");
         let dup_res = merge_receipts(&[r1.clone(), r1_dup]);
@@ -2390,11 +2490,63 @@ mod tests {
         }
 
         let r2_diff_rustc = minimal_receipt("model-b", "rustc 1.99.0");
-        let ver_res = merge_receipts(&[r1, r2_diff_rustc]);
+        let ver_res = merge_receipts(&[r1.clone(), r2_diff_rustc]);
         assert!(ver_res.is_err());
         if let Err(msg) = ver_res {
             assert!(msg.contains("rustc_version mismatch"));
         }
+
+        let mut r2_diff_suite = minimal_receipt("model-b", "rustc 1.100.1");
+        r2_diff_suite.suite = String::from("hard-v0.2");
+        assert!(merge_receipts(&[r1.clone(), r2_diff_suite]).is_err());
+
+        let mut r2_diff_pv = minimal_receipt("model-b", "rustc 1.100.1");
+        r2_diff_pv.prompt_version = String::from("v0.2");
+        assert!(merge_receipts(&[r1, r2_diff_pv]).is_err());
+    }
+
+    #[test]
+    fn from_json_reads_legacy_v1_and_tracks_unavailable_tokens_to_green() {
+        let legacy_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/benchmarks/pilot-llm-eval-v0.1.json"
+        );
+        let raw_v1 = fs::read_to_string(legacy_path);
+        assert!(raw_v1.is_ok(), "failed to read v0.1 receipt: {raw_v1:?}");
+        if let Ok(raw) = raw_v1 {
+            let parsed = EvalReceipt::from_json(&raw);
+            assert!(parsed.is_ok(), "v1 receipt failed to parse: {parsed:?}");
+            if let Ok(r) = parsed {
+                assert_eq!(r.schema_version, 1);
+                assert_eq!(r.suite, "pilot-v0.1");
+                assert_eq!(r.prompt_version, "v0.1");
+                assert_eq!(r.evaluations.len(), 120);
+            }
+        }
+
+        let mut r = minimal_receipt("model-a", "rustc 1.100.1");
+        r.evaluations[0].attempts[0].input_tokens = None;
+        r.evaluations[0].attempts[0].output_tokens = None;
+        r.evaluations[0].attempts[0].token_accounting_mode = TokenAccountingMode::Unavailable;
+        let rebuilt = build_receipt(
+            EVAL_SCHEMA_VERSION,
+            r.suite,
+            r.prompt_version,
+            r.rustc_version,
+            r.max_repairs,
+            r.arms,
+            r.task_ids,
+            r.prompt_hashes,
+            r.evaluations,
+        );
+        let rs_sum = rebuilt.overall.get("rs");
+        assert!(rs_sum.is_some());
+        if let Some(s) = rs_sum {
+            assert_eq!(s.tokens.tokens_to_green, None);
+            assert_eq!(s.tokens.accounted_attempts, 0);
+            assert_eq!(s.tokens.total_attempts, 1);
+        }
+        assert!(rebuilt.to_markdown().contains("N/A (0/1 accounted)"));
     }
 
     #[test]
@@ -2407,5 +2559,29 @@ mod tests {
             .to_json()
             .replace("\"input_tokens\": 10", "\"input_tokens\": null");
         assert!(EvalReceipt::from_json(&bad_exact).is_err());
+    }
+
+    #[test]
+    fn run_eval_rejects_task_ids_outside_requested_suite() {
+        let opts = EvalOptions {
+            driver: PathBuf::from("true"),
+            driver_args: Vec::new(),
+            suite: SuiteFilter::HardV02,
+            prompt_version: PromptVersion::V02,
+            model_id_override: None,
+            arms: vec![EvalArm::Rs],
+            max_repairs: 0,
+            task_ids: vec![String::from("ac_01_channel_worker")],
+            attempt_timeout_secs: 5,
+            test_timeout_secs: 5,
+        };
+        let err = run_eval(&opts).err();
+        assert!(err.is_some());
+        if let Some(msg) = err {
+            assert!(
+                msg.contains("does not match requested `--suite hard-v0.2`"),
+                "unexpected error: {msg}"
+            );
+        }
     }
 }

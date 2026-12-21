@@ -16,8 +16,15 @@ pub use eval::{
     EvalOptions, EvalPhase, EvalReceipt, FailureBucket, MAX_ALLOWED_REPAIRS, TokenAccountingMode,
     all_task_ids, merge_receipts, run_eval, strip_outer_code_fence,
 };
-pub use runner::{BaselineReport, BenchLang, ManifestoMetrics, TaskArmResult, run_baseline};
-pub use tasks::{BenchTask, Category, TASKS, find_task};
+pub use prompts::PromptVersion;
+pub use runner::{
+    BaselineReport, BenchLang, ManifestoMetrics, TaskArmResult, run_baseline,
+    run_baseline_for_suite,
+};
+pub use tasks::{
+    BenchTask, Category, SuiteFilter, TASKS, TaskSuite, find_task, task_ids_for_suite,
+    tasks_for_suite,
+};
 
 pub const EXIT_OK: u8 = 0;
 pub const EXIT_FAIL: u8 = 1;
@@ -26,10 +33,12 @@ pub const EXIT_USAGE: u8 = 2;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BenchCommand {
     Baseline {
+        suite: SuiteFilter,
         json: bool,
         markdown: Option<PathBuf>,
     },
     List {
+        suite: SuiteFilter,
         json: bool,
     },
     Prompt {
@@ -61,13 +70,14 @@ USAGE:
     vr-bench <COMMAND> [OPTIONS]
 
 COMMANDS:
-    baseline [--json] [--markdown <path>]
-        Run all 10 paired tasks in .rs and .vr (compile, test, and R2/R3 round-trip)
-    list [--json]
-        List all curated benchmark tasks
+    baseline [--suite pilot-v0.1|hard-v0.2|all] [--json] [--markdown <path>]
+        Run paired tasks in .rs and .vr (compile, test, and R2/R3 round-trip)
+    list [--suite pilot-v0.1|hard-v0.2|all] [--json]
+        List curated benchmark tasks
     prompt --task <id> --lang rs|vr [--edit]
         Render a paired prompt for a specific task and language arm
-    eval --driver <cmd> [--driver-arg <arg>]... [--arms rs,vr-0shot,vr-fewshot]
+    eval --driver <cmd> [--driver-arg <arg>]... [--suite pilot-v0.1|hard-v0.2|all]
+         [--prompt-version v0.1|v0.2] [--model-id <name>] [--arms rs,vr-0shot,vr-fewshot]
          [--max-repairs 3] [--tasks id1,id2,...] [--json] [--markdown <path>] [--receipt <path>]
         Run live or mock-driver empirical LLM evaluation across arms, repairs, and chained edits
     merge-receipts --input <a.json> --input <b.json> --output <combined.json> [--markdown <path>] [--json]
@@ -94,17 +104,37 @@ where
     match first.as_str() {
         "-h" | "--help" | "help" => Ok(BenchCommand::Help),
         "list" => {
+            let mut suite = SuiteFilter::All;
+            let mut suite_set = false;
             let mut json = false;
-            for arg in &items[1..] {
-                if arg == "--json" {
-                    json = true;
-                } else {
-                    return Err(format!("unexpected argument `{arg}`"));
+            let mut i = 1;
+            while i < items.len() {
+                match items[i].as_str() {
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    "--suite" => {
+                        if suite_set {
+                            return Err(String::from("duplicate `--suite` flag"));
+                        }
+                        let raw = items.get(i + 1).ok_or_else(|| {
+                            String::from("`--suite` requires `pilot-v0.1`, `hard-v0.2`, or `all`")
+                        })?;
+                        suite = SuiteFilter::parse(raw).ok_or_else(|| {
+                            format!("unknown --suite `{raw}` (expected `pilot-v0.1`, `hard-v0.2`, or `all`)")
+                        })?;
+                        suite_set = true;
+                        i += 2;
+                    }
+                    other => return Err(format!("unexpected argument `{other}`")),
                 }
             }
-            Ok(BenchCommand::List { json })
+            Ok(BenchCommand::List { suite, json })
         }
         "baseline" => {
+            let mut suite = SuiteFilter::All;
+            let mut suite_set = false;
             let mut json = false;
             let mut markdown = None;
             let mut i = 1;
@@ -113,6 +143,19 @@ where
                     "--json" => {
                         json = true;
                         i += 1;
+                    }
+                    "--suite" => {
+                        if suite_set {
+                            return Err(String::from("duplicate `--suite` flag"));
+                        }
+                        let raw = items.get(i + 1).ok_or_else(|| {
+                            String::from("`--suite` requires `pilot-v0.1`, `hard-v0.2`, or `all`")
+                        })?;
+                        suite = SuiteFilter::parse(raw).ok_or_else(|| {
+                            format!("unknown --suite `{raw}` (expected `pilot-v0.1`, `hard-v0.2`, or `all`)")
+                        })?;
+                        suite_set = true;
+                        i += 2;
                     }
                     "--markdown" => {
                         let p = items
@@ -124,7 +167,11 @@ where
                     other => return Err(format!("unexpected argument `{other}`")),
                 }
             }
-            Ok(BenchCommand::Baseline { json, markdown })
+            Ok(BenchCommand::Baseline {
+                suite,
+                json,
+                markdown,
+            })
         }
         "prompt" => {
             let mut task_id = None;
@@ -177,6 +224,9 @@ where
 fn parse_eval_args(args: &[String]) -> Result<BenchCommand, String> {
     let mut driver: Option<PathBuf> = None;
     let mut driver_args: Vec<String> = Vec::new();
+    let mut suite: Option<SuiteFilter> = None;
+    let mut prompt_version: Option<PromptVersion> = None;
+    let mut model_id_override: Option<String> = None;
     let mut arms: Option<Vec<EvalArm>> = None;
     let mut max_repairs: Option<usize> = None;
     let mut task_ids: Option<Vec<String>> = None;
@@ -195,6 +245,47 @@ fn parse_eval_args(args: &[String]) -> Result<BenchCommand, String> {
                     .get(i + 1)
                     .ok_or_else(|| String::from("`--driver` requires a command path"))?;
                 driver = Some(PathBuf::from(p));
+                i += 2;
+            }
+            "--suite" => {
+                if suite.is_some() {
+                    return Err(String::from("duplicate `--suite` flag"));
+                }
+                let raw = args.get(i + 1).ok_or_else(|| {
+                    String::from("`--suite` requires `pilot-v0.1`, `hard-v0.2`, or `all`")
+                })?;
+                let parsed = SuiteFilter::parse(raw).ok_or_else(|| {
+                    format!(
+                        "unknown --suite `{raw}` (expected `pilot-v0.1`, `hard-v0.2`, or `all`)"
+                    )
+                })?;
+                suite = Some(parsed);
+                i += 2;
+            }
+            "--prompt-version" => {
+                if prompt_version.is_some() {
+                    return Err(String::from("duplicate `--prompt-version` flag"));
+                }
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("`--prompt-version` requires `v0.1` or `v0.2`"))?;
+                let parsed = PromptVersion::parse(raw).ok_or_else(|| {
+                    format!("unknown --prompt-version `{raw}` (expected `v0.1` or `v0.2`)")
+                })?;
+                prompt_version = Some(parsed);
+                i += 2;
+            }
+            "--model-id" => {
+                if model_id_override.is_some() {
+                    return Err(String::from("duplicate `--model-id` flag"));
+                }
+                let m = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("`--model-id` requires a non-empty name"))?;
+                if m.trim().is_empty() {
+                    return Err(String::from("`--model-id` must not be empty"));
+                }
+                model_id_override = Some(m.clone());
                 i += 2;
             }
             "--driver-arg" => {
@@ -306,13 +397,23 @@ fn parse_eval_args(args: &[String]) -> Result<BenchCommand, String> {
     }
 
     let driver = driver.ok_or_else(|| String::from("missing required `--driver <cmd>`"))?;
+    let resolved_suite = suite.unwrap_or(SuiteFilter::All);
+    let resolved_prompt_version =
+        prompt_version.unwrap_or_else(|| PromptVersion::default_for_suite(resolved_suite));
+    let resolved_tasks = match task_ids {
+        Some(ids) => ids,
+        None => task_ids_for_suite(resolved_suite),
+    };
     Ok(BenchCommand::Eval {
         options: EvalOptions {
             driver,
             driver_args,
             arms: arms.unwrap_or_else(|| EvalArm::all_default().to_vec()),
             max_repairs: max_repairs.unwrap_or(DEFAULT_MAX_REPAIRS),
-            task_ids: task_ids.unwrap_or_else(all_task_ids),
+            suite: resolved_suite,
+            prompt_version: resolved_prompt_version,
+            model_id_override,
+            task_ids: resolved_tasks,
             attempt_timeout_secs: DEFAULT_ATTEMPT_TIMEOUT_SECS,
             test_timeout_secs: DEFAULT_TEST_TIMEOUT_SECS,
         },
@@ -413,24 +514,32 @@ where
             let _ = write!(stdout, "{}", usage_text());
             EXIT_OK
         }
-        BenchCommand::List { json } => {
+        BenchCommand::List { suite, json } => {
+            let selected = tasks_for_suite(suite);
             if json {
                 let mut arr = String::from("[");
-                for (i, t) in TASKS.iter().enumerate() {
+                for (i, t) in selected.iter().enumerate() {
                     if i > 0 {
                         arr.push(',');
                     }
                     arr.push_str(&format!(
-                        "{{\"id\":\"{}\",\"category\":\"{}\"}}",
+                        "{{\"id\":\"{}\",\"suite\":\"{}\",\"category\":\"{}\"}}",
                         t.id,
+                        t.suite.as_str(),
                         t.category.as_str()
                     ));
                 }
                 arr.push(']');
                 let _ = writeln!(stdout, "{arr}");
             } else {
-                for t in TASKS {
-                    let _ = writeln!(stdout, "{}  [{}]", t.id, t.category.as_str());
+                for t in selected {
+                    let _ = writeln!(
+                        stdout,
+                        "{}  [{}]  ({})",
+                        t.id,
+                        t.category.as_str(),
+                        t.suite.as_str()
+                    );
                 }
             }
             EXIT_OK
@@ -462,8 +571,12 @@ where
             }
             EXIT_OK
         }
-        BenchCommand::Baseline { json, markdown } => {
-            let report = run_baseline();
+        BenchCommand::Baseline {
+            suite,
+            json,
+            markdown,
+        } => {
+            let report = run_baseline_for_suite(suite);
             if let Some(md_path) = markdown
                 && let Err(e) = write_file_creating_parents(&md_path, &report.to_markdown())
             {
@@ -571,10 +684,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn baseline_passes_all_ten_paired_tasks_in_rs_and_vr() {
+    fn baseline_passes_all_twenty_paired_tasks_in_rs_and_vr() {
         let report = run_baseline();
-        assert_eq!(report.total_tasks, 10);
-        assert_eq!(report.results.len(), 20);
+        assert_eq!(report.total_tasks, 20);
+        assert_eq!(report.results.len(), 40);
         for r in &report.results {
             assert!(
                 r.initial_compiled

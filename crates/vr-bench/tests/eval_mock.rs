@@ -5,8 +5,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use vr_bench::{
-    EXIT_OK, EvalArm, EvalOptions, EvalPhase, EvalReceipt, FailureBucket, merge_receipts, run,
-    run_eval,
+    EXIT_OK, EvalArm, EvalOptions, EvalPhase, EvalReceipt, FailureBucket, PromptVersion,
+    SuiteFilter, merge_receipts, run, run_eval,
 };
 
 fn mock_driver_bin() -> PathBuf {
@@ -24,6 +24,9 @@ fn opts_for(mode: &str, model_id: &str, arms: Vec<EvalArm>, max_repairs: usize) 
         ],
         arms,
         max_repairs,
+        suite: SuiteFilter::PilotV01,
+        prompt_version: PromptVersion::V01,
+        model_id_override: None,
         task_ids: vec![String::from("gb_01_clamp_sum")],
         attempt_timeout_secs: 10,
         test_timeout_secs: 10,
@@ -54,7 +57,7 @@ fn mock_perfect_all_three_arms_and_merge_receipts_are_deterministic() {
         assert_eq!(s.edit_pass_within_k, 1);
         assert_eq!(s.edit_regressed, 0);
         assert!(s.tokens.total_inference_tokens > 0);
-        assert!(s.tokens.tokens_to_green > 0);
+        assert!(s.tokens.tokens_to_green.is_some_and(|v| v > 0));
     }
 
     let j1 = r1.to_json();
@@ -112,6 +115,9 @@ fn mock_repair_attempt_2_uses_fresh_processes_and_mapped_vr_feedback() {
         ],
         arms: vec![EvalArm::Vr0Shot],
         max_repairs: 3,
+        suite: SuiteFilter::PilotV01,
+        prompt_version: PromptVersion::V01,
+        model_id_override: None,
         task_ids: vec![String::from("gb_01_clamp_sum")],
         attempt_timeout_secs: 10,
         test_timeout_secs: 10,
@@ -329,4 +335,56 @@ fn cli_eval_subcommand_runs_offline_mock_driver_and_writes_receipt() {
     let _ = fs::remove_file(&rec_path);
     assert!(saved.is_ascii());
     assert!(EvalReceipt::from_json(&saved).is_ok());
+
+    // Verify --suite hard-v0.2 --prompt-version v0.2 --model-id override
+    let v02_path =
+        std::env::temp_dir().join(format!("vr_bench_cli_v02_{}.json", std::process::id()));
+    let _ = fs::remove_file(&v02_path);
+    out.clear();
+    err.clear();
+    let code2 = run(
+        [
+            "eval",
+            "--driver",
+            &mock_driver_bin().to_string_lossy(),
+            "--driver-arg",
+            "--mode",
+            "--driver-arg",
+            "perfect",
+            "--suite",
+            "hard-v0.2",
+            "--prompt-version",
+            "v0.2",
+            "--model-id",
+            "mock-v02-override",
+            "--arms",
+            "rs,vr-0shot",
+            "--max-repairs",
+            "1",
+            "--tasks",
+            "h01_scope_reborrow_conflict",
+            "--receipt",
+            &v02_path.to_string_lossy(),
+        ],
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(
+        code2,
+        EXIT_OK,
+        "v02 stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
+    let saved2 = fs::read_to_string(&v02_path).unwrap_or_default();
+    let _ = fs::remove_file(&v02_path);
+    assert!(saved2.is_ascii());
+    let parsed2 = EvalReceipt::from_json(&saved2);
+    assert!(parsed2.is_ok(), "v02 receipt invalid: {parsed2:?}");
+    if let Ok(r) = parsed2 {
+        assert_eq!(r.schema_version, 2);
+        assert_eq!(r.suite, "hard-v0.2");
+        assert_eq!(r.prompt_version, "v0.2");
+        assert_eq!(r.models, vec!["mock-v02-override"]);
+        assert_eq!(r.evaluations.len(), 4);
+    }
 }

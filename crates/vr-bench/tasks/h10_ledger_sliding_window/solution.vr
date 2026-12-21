@@ -1,0 +1,80 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+Public Struct Entry
+    Public account: usize
+    Public seq: u64
+    Public delta: i64
+End Struct
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+Public Enum LedgerError
+    InvalidAccount
+    Overflow
+    NonMonotonicSequence
+    InvalidWindow
+End Enum
+
+Public Function replay(
+    account_count: usize,
+    initial: Borrow [i64],
+    entries: Borrow [Entry]
+) Returns Result Of Vec Of i64, LedgerError
+    If initial.len() != account_count Then
+        Return Err(LedgerError::InvalidAccount)
+    End If
+    Dim Mutable balances: Vec Of i64 = initial.to_vec()
+    Dim Mutable prev_seq: Option Of u64 = None
+    For entry In entries.iter().copied()
+        Match prev_seq
+            Case Some(prev)
+                If entry.seq <= prev Then
+                    Return Err(LedgerError::NonMonotonicSequence)
+                End If
+            Case None
+                Dim _ = 0
+        End Match
+        prev_seq = Some(entry.seq)
+        If entry.account >= account_count Then
+            Return Err(LedgerError::InvalidAccount)
+        End If
+        Match balances[entry.account].checked_add(entry.delta)
+            Case Some(next)
+                balances[entry.account] = next
+            Case None
+                Return Err(LedgerError::Overflow)
+        End Match
+    End For
+    Return Ok(balances)
+End Function
+
+Public Function window_total(
+    entries: Borrow [Entry],
+    account: usize,
+    from_seq: u64,
+    to_seq: u64
+) Returns Result Of i64, LedgerError
+    If from_seq > to_seq Then
+        Return Err(LedgerError::InvalidWindow)
+    End If
+    Dim Mutable prev_seq: Option Of u64 = None
+    Dim Mutable total: i64 = 0
+    For entry In entries.iter().copied()
+        Match prev_seq
+            Case Some(prev)
+                If entry.seq <= prev Then
+                    Return Err(LedgerError::NonMonotonicSequence)
+                End If
+            Case None
+                Dim _ = 0
+        End Match
+        prev_seq = Some(entry.seq)
+        If entry.account == account && entry.seq >= from_seq && entry.seq <= to_seq Then
+            Match total.checked_add(entry.delta)
+                Case Some(next)
+                    total = next
+                Case None
+                    Return Err(LedgerError::Overflow)
+            End Match
+        End If
+    End For
+    Return Ok(total)
+End Function

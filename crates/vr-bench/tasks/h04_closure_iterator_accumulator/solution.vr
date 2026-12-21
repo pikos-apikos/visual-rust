@@ -1,0 +1,23 @@
+Public Function map_pairs(
+    pairs: Borrow [(i32, i32)],
+    mapper: Impl Fn(i32) Returns Result Of i32, String
+) Returns Result Of Vec Of (i32, i32), String
+    Dim Mutable out: Vec Of (i32, i32) = Vec::with_capacity(pairs.len())
+    For (a, b) In pairs.iter().copied()
+        Dim ma = mapper(a)?
+        Dim mb = mapper(b)?
+        out.push((ma, mb))
+    End For
+    Return Ok(out)
+End Function
+
+Public Function make_weighted_accumulator(
+    start: i64,
+    weight: i64
+) Returns Impl FnMut(i64) Returns i64
+    Dim Mutable total: i64 = start
+    Return Move Function(delta: i64) Returns i64
+        total += delta * weight
+        Return total
+    End Function
+End Function

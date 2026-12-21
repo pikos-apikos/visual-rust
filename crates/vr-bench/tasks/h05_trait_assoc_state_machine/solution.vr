@@ -1,0 +1,59 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+Public Enum Signal
+    Tick
+    Reset
+    Fault
+End Enum
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+Public Enum Light
+    Red
+    Green
+    Yellow
+End Enum
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+Public Struct LightMachine
+End Struct
+
+Public Trait Reducer
+    Type State
+    Type Input
+    Function step(Borrow self, state: Self.State, input: Borrow Self.Input) Returns Result Of Self.State, String
+End Trait
+
+Impl Reducer For LightMachine
+    Type State = Light
+    Type Input = Signal
+
+    Function step(Borrow self, state: Self.State, input: Borrow Self.Input) Returns Result Of Self.State, String
+        Match *input
+            Case Signal::Tick
+                Match state
+                    Case Light::Red
+                        Return Ok(Light::Green)
+                    Case Light::Green
+                        Return Ok(Light::Yellow)
+                    Case Light::Yellow
+                        Return Ok(Light::Red)
+                End Match
+            Case Signal::Reset
+                Return Ok(Light::Red)
+            Case Signal::Fault
+                Return Err(String::from("fault"))
+        End Match
+    End Function
+End Impl
+
+Public Function run_steps Of R(
+    reducer: Borrow R,
+    initial: R.State,
+    inputs: Borrow [R.Input]
+) Returns Result Of R.State, String
+    Where R Implements Reducer
+    Dim Mutable current = initial
+    For inp In inputs.iter()
+        current = reducer.step(current, inp)?
+    End For
+    Return Ok(current)
+End Function

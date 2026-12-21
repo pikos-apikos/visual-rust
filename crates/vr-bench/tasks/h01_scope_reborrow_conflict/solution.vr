@@ -1,0 +1,39 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+Public Enum PatchError
+    LengthMismatch
+    Overflow
+End Enum
+
+Public Function apply_deltas(
+    values: Borrow Mutable Vec Of i32,
+    deltas: Borrow [i32]
+) Returns Result Of (usize, i64), PatchError
+    If values.len() != deltas.len() Then
+        Return Err(PatchError::LengthMismatch)
+    End If
+    Dim Mutable planned: Vec Of i32 = Vec::with_capacity(values.len())
+    For i In 0..values.len()
+        Match values[i].checked_add(deltas[i])
+            Case Some(v)
+                planned.push(v)
+            Case None
+                Return Err(PatchError::Overflow)
+        End Match
+    End For
+    Using Borrow Mutable target = *values
+        For i In 0..planned.len()
+            target[i] = planned[i]
+        End For
+    End Using
+    Dim Mutable pos: usize = 0
+    Dim Mutable total: i64 = 0
+    Using Borrow view = *values
+        For x In view.iter()
+            If *x > 0 Then
+                pos += 1
+            End If
+            total += *x As i64
+        End For
+    End Using
+    Return Ok((pos, total))
+End Function

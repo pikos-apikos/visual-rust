@@ -338,7 +338,7 @@ impl VrFmt {
                                 if i > 0 {
                                     self.out.push_str(", ");
                                 }
-                                self.format_type(ty);
+                                self.format_type_arg(ty);
                             }
                             self.out.push(')');
                         }

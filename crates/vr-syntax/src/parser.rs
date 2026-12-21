@@ -1551,7 +1551,7 @@ impl<'a> Parser<'a> {
                     self.skip_newlines();
                     let mut tys = Vec::new();
                     while !matches!(self.peek(), TokenKind::RParen | TokenKind::Eof) {
-                        if let Some(ty) = self.parse_type() {
+                        if let Some(ty) = self.parse_type_arg() {
                             tys.push(ty);
                         } else {
                             break;

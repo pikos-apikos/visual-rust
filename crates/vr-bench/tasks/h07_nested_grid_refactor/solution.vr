@@ -1,0 +1,58 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+Public Enum Cell
+    Empty
+    Trap
+    Target
+    Wall
+End Enum
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+Public Struct Grid
+    Public rows: usize
+    Public cols: usize
+    Public cells: Vec Of Cell
+End Struct
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+Public Enum GridError
+    BadDimensions
+    TooManyTraps
+End Enum
+
+Public Function find_first_target(
+    grid: Borrow Grid,
+    trap_limit: usize
+) Returns Result Of Option Of (usize, usize), GridError
+    Match grid.rows.checked_mul(grid.cols)
+        Case Some(expected)
+            If expected != grid.cells.len() Then
+                Return Err(GridError::BadDimensions)
+            End If
+        Case None
+            Return Err(GridError::BadDimensions)
+    End Match
+
+    Dim Mutable traps: usize = 0
+    For r In 0..grid.rows
+        Dim Mutable c: usize = 0
+        Dim Mutable row_open: bool = true
+        While c < grid.cols && row_open
+            Dim cell = grid.cells[r * grid.cols + c]
+            Match cell
+                Case Cell::Wall
+                    row_open = false
+                Case Cell::Trap
+                    traps += 1
+                    If traps > trap_limit Then
+                        Return Err(GridError::TooManyTraps)
+                    End If
+                Case Cell::Target
+                    Return Ok(Some((r, c)))
+                Case Cell::Empty
+                    Dim _ = 0
+            End Match
+            c += 1
+        End While
+    End For
+    Return Ok(None)
+End Function

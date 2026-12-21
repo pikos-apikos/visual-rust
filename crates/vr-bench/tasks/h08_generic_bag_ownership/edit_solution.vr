@@ -1,0 +1,57 @@
+#[derive(Debug, Clone, PartialEq, Eq)]
+Public Struct Bag Of T
+    Public items: Vec Of T
+End Struct
+
+Impl Of T Bag Of T
+    Public Function new() Returns Self
+        Return Bag { items: Vec::new() }
+    End Function
+
+    Public Sub push(Borrow Mutable self, item: T)
+        self.items.push(item)
+    End Sub
+
+    Public Function len(Borrow self) Returns usize
+        Return self.items.len()
+    End Function
+
+    Public Function into_vec(self) Returns Vec Of T
+        Return self.items
+    End Function
+
+    Public Function count_where(Borrow self, predicate: Impl Fn(Borrow T) Returns bool) Returns usize
+        Dim Mutable count: usize = 0
+        For item In self.items.iter()
+            If predicate(item) Then
+                count += 1
+            End If
+        End For
+        Return count
+    End Function
+
+    Public Function map_into Of U(self, mapper: Impl Fn(T) Returns U) Returns Vec Of U
+        Dim Mutable out: Vec Of U = Vec::with_capacity(self.items.len())
+        For item In self.items.into_iter()
+            out.push(mapper(item))
+        End For
+        Return out
+    End Function
+
+    Public Function map_filter_into Of U(self, mapper: Impl Fn(T) Returns Option Of U) Returns Vec Of U
+        Dim Mutable out: Vec Of U = Vec::new()
+        For item In self.items.into_iter()
+            Match mapper(item)
+                Case Some(u)
+                    out.push(u)
+                Case None
+                    Dim _ = 0
+            End Match
+        End For
+        Return out
+    End Function
+
+    Public Function last(Borrow self) Returns Option Of Borrow T
+        Return self.items.last()
+    End Function
+End Impl

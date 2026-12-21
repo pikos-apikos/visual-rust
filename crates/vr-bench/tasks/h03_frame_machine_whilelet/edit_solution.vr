@@ -1,0 +1,75 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+Public Enum Op
+    Push(i32)
+    Pop
+    Add
+    Mul
+    `Sub`
+    Dup
+    Invalid(i32)
+End Enum
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+Public Enum MachineError
+    StackUnderflow
+    Overflow
+End Enum
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+Public Struct Outcome
+    Public stack: Vec Of i32
+    Public invalid_codes: Vec Of i32
+    Public executed: usize
+End Struct
+
+Public Function run_ops(ops: Borrow [Op]) Returns Result Of Outcome, MachineError
+    Dim Mutable pending: Vec Of Op = ops.iter().copied().rev().collect()
+    Dim Mutable stack: Vec Of i32 = Vec::new()
+    Dim Mutable invalid_codes: Vec Of i32 = Vec::new()
+    Dim Mutable executed: usize = 0
+
+    While Let Some(op) = pending.pop()
+        Match op
+            Case Op::Push(v)
+                stack.push(v)
+                executed += 1
+            Case Op::Pop
+                Match stack.pop()
+                    Case Some(_)
+                        executed += 1
+                    Case None
+                        Return Err(MachineError::StackUnderflow)
+                End Match
+            Case Op::Add
+                Dim rhs = stack.pop().ok_or(MachineError::StackUnderflow)?
+                Dim lhs = stack.pop().ok_or(MachineError::StackUnderflow)?
+                Dim sum = lhs.checked_add(rhs).ok_or(MachineError::Overflow)?
+                stack.push(sum)
+                executed += 1
+            Case Op::Mul
+                Dim rhs = stack.pop().ok_or(MachineError::StackUnderflow)?
+                Dim lhs = stack.pop().ok_or(MachineError::StackUnderflow)?
+                Dim prod = lhs.checked_mul(rhs).ok_or(MachineError::Overflow)?
+                stack.push(prod)
+                executed += 1
+            Case Op::`Sub`
+                Dim rhs = stack.pop().ok_or(MachineError::StackUnderflow)?
+                Dim lhs = stack.pop().ok_or(MachineError::StackUnderflow)?
+                Dim diff = lhs.checked_sub(rhs).ok_or(MachineError::Overflow)?
+                stack.push(diff)
+                executed += 1
+            Case Op::Dup
+                Match stack.last().copied()
+                    Case Some(top)
+                        stack.push(top)
+                        executed += 1
+                    Case None
+                        Return Err(MachineError::StackUnderflow)
+                End Match
+            Case Op::Invalid(code)
+                invalid_codes.push(code)
+        End Match
+    End While
+
+    Return Ok(Outcome { stack, invalid_codes, executed })
+End Function

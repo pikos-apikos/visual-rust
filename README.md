@@ -128,7 +128,7 @@ End Sub
 | `crates/vr-syntax` | Case-sensitive PascalCase `Keyword` table, deterministic `Lexer`, and Milestone 0 AST definitions. |
 | `crates/vr-lower` | Deterministic `.vr -> .rs` `Lowerer`, bidirectional `.rs -> .vr` `Unlowerer` with fail-closed `UnsupportedRust` (`VR3001`) diagnostics (including `unsafe`, raw pointers, inline assembly `asm!`/`global_asm!`/`naked_asm!`, `extern`, inline `mod`, const generics, `dyn`, nested `impl Trait`, HRTBs, `break`/`continue`), and canonical `Formatter`. |
 | `crates/vr-cli` | The `vr` CLI binary (`check`, `build`, `fmt`, `emit-rs`, `from-rs`, `--json`) with structured exit codes and `.vr` span-mapped `rustc` diagnostics. |
-| `crates/vr-bench` | Empirical `.rs` vs `.vr` LLM benchmark harness (`vr-bench`) with 10 curated paired tasks (5 categories x 2 tasks) and shared `rustc` test runner. |
+| `crates/vr-bench` | Empirical `.rs` vs `.vr` LLM benchmark harness (`vr-bench`) with 20 curated paired tasks (10 Pilot v0.1 + 10 Hard v0.2), versioned symmetric prompt suites (`v0.1`/`v0.2`), and shared `rustc` test runner. |
 | `crates/vr-conformance` | Adversarial differential conformance suite (`vr-conformance`) verifying 45 paired `.vr`/`.rs` edge cases across 13 categories as a fail-closed CI regression gate (strictly separate from `vr-bench`). |
 | `pilots/ts-rust-scanner` | Authoritative Visual Rust (`.vr`) TypeScript scanner pilot (`9` `.vr` modules under `src/*.vr` compiled directly via `build.rs -> $OUT_DIR/generated/*.rs` with zero opaque Rust attributes/macros, plus standalone `reference/*.rs` baseline and differential tests). |
 | `pilots/ts-rust-scanner-bench` | Reproducible upstream audit (`pingdotgg/ts-rust`) and isolated `-C opt-level=3` differential correctness + ABBA performance benchmark runner (`vr-pilot-ts`, strictly separate from `vr-bench`). |
@@ -159,12 +159,13 @@ cargo run -p vr-cli -- fmt path/to/file.vr --write
 cargo run -p vr-cli -- emit-rs path/to/file.vr [--json]
 cargo run -p vr-cli -- from-rs path/to/file.rs [--json]
 
-# Run the empirical benchmark baseline (10 paired tasks x {.rs, .vr})
-cargo run -p vr-bench -- baseline
-cargo run -p vr-bench -- list --json
+# Run the empirical benchmark baseline (20 paired tasks across pilot-v0.1 + hard-v0.2)
+cargo run -p vr-bench -- baseline --suite all
+cargo run -p vr-bench -- baseline --suite hard-v0.2
+cargo run -p vr-bench -- list --suite hard-v0.2 --json
 cargo run -p vr-bench -- prompt --task ac_01_channel_worker --lang vr
-cargo run -p vr-bench -- eval --driver /path/to/driver --arms rs,vr-0shot,vr-fewshot --max-repairs 3 --receipt out.json
-cargo run -p vr-bench -- merge-receipts --input a.json --input b.json --output combined.json --markdown report.md
+cargo run -p vr-bench -- eval --suite hard-v0.2 --prompt-version v0.2 --driver /path/to/driver --arms rs,vr-0shot,vr-fewshot --max-repairs 3 --receipt out.json
+cargo run -p vr-bench -- merge-receipts --input a.json --input b.json --output combined.json --markdown target/report.md
 ```
 
 ## Adversarial Differential Conformance Suite
@@ -234,6 +235,16 @@ Evaluated with `vr-bench eval` against `deepseek-v4.1-flash` and `gemini-4-neon-
 | `rs` | 20/20 (100.0%) | 18/20 (90.0%) | 20/20 (100.0%) | 0.10 / 0.10 | 20/20 (100.0%) | 0/20 (0.0%) | 566107 |
 | `vr-0shot` | 17/20 (85.0%) | 14/20 (70.0%) | 19/20 (95.0%) | 0.37 / 0.50 | 19/19 (100.0%) | 0/19 (0.0%) | 690231 |
 | `vr-fewshot` | 19/20 (95.0%) | 16/20 (80.0%) | 20/20 (100.0%) | 0.20 / 0.20 | 20/20 (100.0%) | 0/20 (0.0%) | 618006 |
+
+### Hard Suite v0.2 Empirical Results (180 Planned Cells: 10 Hard Tasks x 2 Phases x 3 Arms x 3 Models)
+
+Evaluated with `vr-bench eval --suite hard-v0.2 --prompt-version v0.2` against `deepseek-v4.1-flash`, `gemini-4-neon-medium`, and `gpt-6.3-astra` (`rustc 1.100.1`, `K = 3`, `205/206` attempts `provider_exact` token accounting, symmetric `5,164`-char `v0.2` prompts with byte-identical submission checklists). Native `.rs` still saturated at `100.0%` (`30/30` init, `30/30` edit) across all three model families; `vr-fewshot` reached `96.7%` Init Pass@3 (`29/30`) and `100.0%` Edit Pass@3 (`29/29`, `0.0%` regression) with `0` test assertion failures, isolating two concrete `.vr` surface-grammar friction points (multi-arg `Of` parenthesization / tuple confusion on `h04` `Impl Fn(i32) Returns (Result Of i32, String)` and `h02` `Borrow (Window Of Lifetime a, Lifetime b)`, and backtick-escaping keyword variant `Sub` on `h03`/`h09`). Full tables, per-model/category/task breakdown, failure taxonomy, and caveats are in [docs/benchmarks/hard-suite-eval-v0.2.md](docs/benchmarks/hard-suite-eval-v0.2.md) and [docs/benchmarks/hard-suite-eval-v0.2.json](docs/benchmarks/hard-suite-eval-v0.2.json).
+
+| Arm (Combined, 3 Models) | 1st-Pass Compile | 1st-Pass Conform | Init Pass@3 | Mean Repairs (Pass / Capped) | Edit Pass@3 | Post-Edit Regression | Total Tokens |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `rs` | 30/30 (100.0%) | 30/30 (100.0%) | 30/30 (100.0%) | 0.00 / 0.00 | 30/30 (100.0%) | 0/30 (0.0%) | 978580 |
+| `vr-0shot` | 24/30 (80.0%) | 24/30 (80.0%) | 29/30 (96.7%) | 0.28 / 0.37 | 28/29 (96.6%) | 1/29 (3.4%) | 1534150 |
+| `vr-fewshot` | 26/30 (86.7%) | 25/30 (83.3%) | 29/30 (96.7%) | 0.17 / 0.27 | 29/29 (100.0%) | 0/29 (0.0%) | 1301063 |
 
 See [docs/GRAMMAR.md](docs/GRAMMAR.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and [specs/visual-rust.allium](specs/visual-rust.allium) for the complete normative specification.
 

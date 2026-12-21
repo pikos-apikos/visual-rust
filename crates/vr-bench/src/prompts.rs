@@ -1,11 +1,72 @@
 use vr_spans::digest_bytes;
 
 use crate::eval::{EvalArm, EvalPhase};
-use crate::tasks::BenchTask;
+use crate::tasks::{BenchTask, SuiteFilter};
 
 pub const VR_GRAMMAR_CARD: &str = include_str!("../prompts/vr_grammar_card.md");
 pub const RS_REMINDER: &str = include_str!("../prompts/rs_reminder.md");
 pub const VR_FEWSHOT_EXAMPLES: &str = include_str!("../prompts/vr_fewshot_examples.md");
+
+pub const V02_VR_GRAMMAR_CARD: &str = include_str!("../prompts/v02/vr_grammar_card.md");
+pub const V02_RS_REMINDER: &str = include_str!("../prompts/v02/rs_reminder.md");
+pub const V02_VR_FEWSHOT_EXAMPLES: &str = include_str!("../prompts/v02/vr_fewshot_examples.md");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PromptVersion {
+    V01,
+    V02,
+}
+
+impl PromptVersion {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::V01 => "v0.1",
+            Self::V02 => "v0.2",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "v0.1" => Some(Self::V01),
+            "v0.2" => Some(Self::V02),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn default_for_suite(suite: SuiteFilter) -> Self {
+        match suite {
+            SuiteFilter::PilotV01 => Self::V01,
+            SuiteFilter::HardV02 | SuiteFilter::All => Self::V02,
+        }
+    }
+
+    #[must_use]
+    pub const fn vr_grammar_card(self) -> &'static str {
+        match self {
+            Self::V01 => VR_GRAMMAR_CARD,
+            Self::V02 => V02_VR_GRAMMAR_CARD,
+        }
+    }
+
+    #[must_use]
+    pub const fn rs_reminder(self) -> &'static str {
+        match self {
+            Self::V01 => RS_REMINDER,
+            Self::V02 => V02_RS_REMINDER,
+        }
+    }
+
+    #[must_use]
+    pub const fn vr_fewshot_examples(self) -> &'static str {
+        match self {
+            Self::V01 => VR_FEWSHOT_EXAMPLES,
+            Self::V02 => V02_VR_FEWSHOT_EXAMPLES,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptHashes {
@@ -16,10 +77,15 @@ pub struct PromptHashes {
 
 #[must_use]
 pub fn prompt_hashes() -> PromptHashes {
+    prompt_hashes_for(PromptVersion::V01)
+}
+
+#[must_use]
+pub fn prompt_hashes_for(version: PromptVersion) -> PromptHashes {
     PromptHashes {
-        vr_grammar_card: digest_bytes(VR_GRAMMAR_CARD.as_bytes()),
-        rs_reminder: digest_bytes(RS_REMINDER.as_bytes()),
-        vr_fewshot_examples: digest_bytes(VR_FEWSHOT_EXAMPLES.as_bytes()),
+        vr_grammar_card: digest_bytes(version.vr_grammar_card().as_bytes()),
+        rs_reminder: digest_bytes(version.rs_reminder().as_bytes()),
+        vr_fewshot_examples: digest_bytes(version.vr_fewshot_examples().as_bytes()),
     }
 }
 
@@ -38,7 +104,9 @@ pub struct BuiltPrompt {
 }
 
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn build_eval_prompt(
+    prompt_version: PromptVersion,
     arm: EvalArm,
     phase: EvalPhase,
     task: &BenchTask,
@@ -48,13 +116,13 @@ pub fn build_eval_prompt(
     feedback: Option<&str>,
 ) -> BuiltPrompt {
     let reference_block = match arm {
-        EvalArm::Rs => RS_REMINDER,
-        EvalArm::Vr0Shot | EvalArm::VrFewShot => VR_GRAMMAR_CARD,
+        EvalArm::Rs => prompt_version.rs_reminder(),
+        EvalArm::Vr0Shot | EvalArm::VrFewShot => prompt_version.vr_grammar_card(),
     };
     let grammar_card_overhead_est = char4_estimate(reference_block);
 
     let fewshot_block = match arm {
-        EvalArm::VrFewShot => VR_FEWSHOT_EXAMPLES,
+        EvalArm::VrFewShot => prompt_version.vr_fewshot_examples(),
         EvalArm::Rs | EvalArm::Vr0Shot => "",
     };
     let fewshot_overhead_est = if fewshot_block.is_empty() {
@@ -139,24 +207,17 @@ mod tests {
     use crate::tasks::TASKS;
 
     #[test]
+    fn v01_prompt_hashes_are_frozen() {
+        let h = prompt_hashes_for(PromptVersion::V01);
+        assert_eq!(h.vr_grammar_card, "fnv1a64:d2915af6cf24d6e3");
+        assert_eq!(h.rs_reminder, "fnv1a64:2dc8cb42411b38ab");
+        assert_eq!(h.vr_fewshot_examples, "fnv1a64:49e26894d63d577c");
+    }
+
+    #[test]
     fn prompt_artifacts_are_ascii_matched_and_strictly_disjoint_from_tasks() {
-        assert!(VR_GRAMMAR_CARD.is_ascii());
-        assert!(RS_REMINDER.is_ascii());
-        assert!(VR_FEWSHOT_EXAMPLES.is_ascii());
-
-        // Exact character-count parity between VR grammar card and RS reminder.
-        assert_eq!(
-            VR_GRAMMAR_CARD.chars().count(),
-            RS_REMINDER.chars().count(),
-            "vr_grammar_card.md and rs_reminder.md must have exact same char count"
-        );
-
-        // RS reminder must never mention `.vr` or `Visual Rust`.
-        assert!(!RS_REMINDER.contains(".vr"));
-        assert!(!RS_REMINDER.contains("Visual Rust"));
-
-        let combined_prompts = format!("{VR_GRAMMAR_CARD}\n{RS_REMINDER}\n{VR_FEWSHOT_EXAMPLES}");
         let forbidden_symbols = [
+            // Pilot v0.1 symbols
             "clamp_sum",
             "clamp_sum_positive",
             "Grade",
@@ -178,76 +239,151 @@ mod tests {
             "authorize_transfer",
             "collect_receipts",
             "count_receipts",
+            // Hard v0.2 symbols
+            "PatchError",
+            "apply_deltas",
+            "apply_deltas_clamped",
+            "sum_window",
+            "choose_larger_sum",
+            "choose_by_len",
+            "window_total",
+            "MachineError",
+            "run_ops",
+            "map_pairs",
+            "make_weighted_accumulator",
+            "map_pairs_recover",
+            "make_capped_accumulator",
+            "LightMachine",
+            "CounterMachine",
+            "Reducer",
+            "run_steps",
+            "run_and_finish",
+            "PipelineError",
+            "extract_amounts",
+            "error_label",
+            "GridError",
+            "find_first_target",
+            "find_unique_target",
+            "count_where",
+            "map_into",
+            "map_filter_into",
+            "EvalError",
+            "eval_all",
+            "LedgerError",
+            "window_total_exclusive",
         ];
 
-        for task in TASKS {
-            assert!(
-                !combined_prompts.contains(task.id),
-                "task id {} leaked into prompts",
-                task.id
+        for version in [PromptVersion::V01, PromptVersion::V02] {
+            let vr_card = version.vr_grammar_card();
+            let rs_rem = version.rs_reminder();
+            let fewshot = version.vr_fewshot_examples();
+
+            assert!(vr_card.is_ascii());
+            assert!(rs_rem.is_ascii());
+            assert!(fewshot.is_ascii());
+
+            assert_eq!(
+                vr_card.chars().count(),
+                rs_rem.chars().count(),
+                "{} vr_grammar_card.md and rs_reminder.md must have exact same char count",
+                version.as_str()
             );
-            // Zero >=32-char shingles from task spec or edit_spec leak into prompts.
-            for spec_text in [task.spec, task.edit_spec] {
-                let normalized: String = spec_text
-                    .split_whitespace()
-                    .collect::<Vec<&str>>()
-                    .join(" ");
-                let bytes = normalized.as_bytes();
-                let mut i = 0usize;
-                while i + 32 <= bytes.len() {
-                    if let Some(shingle) = normalized.get(i..i + 32) {
-                        assert!(
-                            !combined_prompts.contains(shingle),
-                            "32-char spec shingle `{shingle}` from {} leaked into prompts",
-                            task.id
-                        );
+
+            assert!(!rs_rem.contains(".vr"));
+            assert!(!rs_rem.contains("Visual Rust"));
+
+            if version == PromptVersion::V02 {
+                let marker = "## Submission Checklist\n";
+                let vr_chk = vr_card.split_once(marker).map(|(_, rest)| rest);
+                let rs_chk = rs_rem.split_once(marker).map(|(_, rest)| rest);
+                assert!(vr_chk.is_some(), "v0.2 vr_grammar_card missing checklist");
+                assert_eq!(
+                    vr_chk, rs_chk,
+                    "v0.2 Submission Checklist must be byte-identical across .vr and .rs"
+                );
+            }
+
+            let combined = format!("{vr_card}\n{rs_rem}\n{fewshot}");
+            for task in TASKS {
+                assert!(
+                    !combined.contains(task.id),
+                    "task id {} leaked into {} prompts",
+                    task.id,
+                    version.as_str()
+                );
+                for spec_text in [task.spec, task.edit_spec] {
+                    let normalized: String = spec_text
+                        .split_whitespace()
+                        .collect::<Vec<&str>>()
+                        .join(" ");
+                    let bytes = normalized.as_bytes();
+                    let mut i = 0usize;
+                    while i + 32 <= bytes.len() {
+                        if let Some(shingle) = normalized.get(i..i + 32) {
+                            assert!(
+                                !combined.contains(shingle),
+                                "32-char spec shingle `{shingle}` from {} leaked into {} prompts",
+                                task.id,
+                                version.as_str()
+                            );
+                        }
+                        i += 8;
                     }
-                    i += 8;
                 }
             }
-        }
 
-        for sym in forbidden_symbols {
-            assert!(
-                !VR_FEWSHOT_EXAMPLES.contains(sym),
-                "task symbol `{sym}` leaked into vr_fewshot_examples.md"
-            );
+            for sym in forbidden_symbols {
+                assert!(
+                    !fewshot.contains(sym),
+                    "task symbol `{sym}` leaked into {} vr_fewshot_examples.md",
+                    version.as_str()
+                );
+            }
         }
     }
 
     #[test]
     fn all_four_fewshot_examples_parse_and_lower_cleanly() {
-        let mut blocks = Vec::new();
-        let mut in_vr = false;
-        let mut current = String::new();
-        for line in VR_FEWSHOT_EXAMPLES.lines() {
-            if line.trim() == "```vr" {
-                in_vr = true;
-                current.clear();
-            } else if in_vr && line.trim() == "```" {
-                in_vr = false;
-                blocks.push(current.clone());
-            } else if in_vr {
-                current.push_str(line);
-                current.push('\n');
+        for version in [PromptVersion::V01, PromptVersion::V02] {
+            let mut blocks = Vec::new();
+            let mut in_vr = false;
+            let mut current = String::new();
+            for line in version.vr_fewshot_examples().lines() {
+                if line.trim() == "```vr" {
+                    in_vr = true;
+                    current.clear();
+                } else if in_vr && line.trim() == "```" {
+                    in_vr = false;
+                    blocks.push(current.clone());
+                } else if in_vr {
+                    current.push_str(line);
+                    current.push('\n');
+                }
             }
-        }
-        assert_eq!(blocks.len(), 4, "expected 4 .vr few-shot examples");
-        for (idx, code) in blocks.iter().enumerate() {
-            let parsed = vr_syntax::parse(code);
-            assert!(
-                parsed.diagnostics.is_empty(),
-                "few-shot example {} failed to parse: {:?}",
-                idx + 1,
-                parsed.diagnostics
+            assert_eq!(
+                blocks.len(),
+                4,
+                "expected 4 .vr few-shot examples in {}",
+                version.as_str()
             );
-            let lowered = Lowerer::new().lower_module(code, &parsed.module);
-            assert!(
-                lowered.is_ok(),
-                "few-shot example {} failed to lower: {:?}",
-                idx + 1,
-                lowered
-            );
+            for (idx, code) in blocks.iter().enumerate() {
+                let parsed = vr_syntax::parse(code);
+                assert!(
+                    parsed.diagnostics.is_empty(),
+                    "{} few-shot example {} failed to parse: {:?}",
+                    version.as_str(),
+                    idx + 1,
+                    parsed.diagnostics
+                );
+                let lowered = Lowerer::new().lower_module(code, &parsed.module);
+                assert!(
+                    lowered.is_ok(),
+                    "{} few-shot example {} failed to lower: {:?}",
+                    version.as_str(),
+                    idx + 1,
+                    lowered
+                );
+            }
         }
     }
 }

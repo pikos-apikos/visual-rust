@@ -1,0 +1,65 @@
+Use std::collections::BTreeSet
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+Public Struct Entry
+    Public label: Option Of String
+    Public raw: Option Of String
+End Struct
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+Public Enum PipelineError
+    MissingLabel
+    MissingAmount
+    NotANumber
+    Negative(i64)
+    TooLarge(i64)
+    DuplicateLabel(String)
+End Enum
+
+Public Function extract_amounts(entries: Borrow [Entry]) Returns Result Of Vec Of (String, i64), PipelineError
+    Dim Mutable out: Vec Of (String, i64) = Vec::with_capacity(entries.len())
+    Dim Mutable seen: BTreeSet Of String = BTreeSet::new()
+    For entry In entries.iter()
+        Dim lbl_src = entry.label.as_deref().ok_or(PipelineError::MissingLabel)?
+        Dim lbl_trimmed = lbl_src.trim()
+        If lbl_trimmed.is_empty() Then
+            Return Err(PipelineError::MissingLabel)
+        End If
+        Dim lbl = lbl_trimmed.to_string()
+        If !seen.insert(lbl.clone()) Then
+            Return Err(PipelineError::DuplicateLabel(lbl))
+        End If
+        Dim raw_src = entry.raw.as_deref().ok_or(PipelineError::MissingAmount)?
+        Dim raw_trimmed = raw_src.trim()
+        If raw_trimmed.is_empty() Then
+            Return Err(PipelineError::MissingAmount)
+        End If
+        Dim parsed: Result Of i64, std::num::ParseIntError = raw_trimmed.parse()
+        Dim val = parsed.map_err(Function(_) => PipelineError::NotANumber)?
+        If val < 0 Then
+            Return Err(PipelineError::Negative(val))
+        End If
+        If val > 1_000_000 Then
+            Return Err(PipelineError::TooLarge(val))
+        End If
+        out.push((lbl, val))
+    End For
+    Return Ok(out)
+End Function
+
+Public Function error_label(err: Borrow PipelineError) Returns String
+    Match err
+        Case PipelineError::MissingLabel
+            Return String::from("missing-label")
+        Case PipelineError::MissingAmount
+            Return String::from("missing-amount")
+        Case PipelineError::NotANumber
+            Return String::from("not-a-number")
+        Case PipelineError::Negative(v)
+            Return format!("negative:{}", v)
+        Case PipelineError::TooLarge(v)
+            Return format!("too-large:{}", v)
+        Case PipelineError::DuplicateLabel(lbl)
+            Return format!("duplicate-label:{}", lbl)
+    End Match
+End Function

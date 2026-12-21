@@ -1,0 +1,99 @@
+#[derive(Debug, Clone, PartialEq, Eq)]
+Public Enum Expr
+    Lit(i64)
+    Var(String)
+    Add(Box Of Expr, Box Of Expr)
+    `Sub`(Box Of Expr, Box Of Expr)
+    Mul(Box Of Expr, Box Of Expr)
+    Div(Box Of Expr, Box Of Expr)
+    Neg(Box Of Expr)
+    Rem(Box Of Expr, Box Of Expr)
+End Enum
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+Public Enum EvalError
+    DivisionByZero
+    MissingVariable(String)
+    Overflow
+End Enum
+
+Public Function eval(expr: Borrow Expr, vars: Borrow [(String, i64)]) Returns Result Of i64, EvalError
+    Match expr
+        Case Expr::Lit(v)
+            Return Ok(*v)
+        Case Expr::Var(name)
+            For (k, v) In vars.iter()
+                If k == name Then
+                    Return Ok(*v)
+                End If
+            End For
+            Return Err(EvalError::MissingVariable(name.clone()))
+        Case Expr::Add(l, r)
+            Dim lv = eval(l, vars)?
+            Dim rv = eval(r, vars)?
+            Match lv.checked_add(rv)
+                Case Some(v)
+                    Return Ok(v)
+                Case None
+                    Return Err(EvalError::Overflow)
+            End Match
+        Case Expr::`Sub`(l, r)
+            Dim lv = eval(l, vars)?
+            Dim rv = eval(r, vars)?
+            Match lv.checked_sub(rv)
+                Case Some(v)
+                    Return Ok(v)
+                Case None
+                    Return Err(EvalError::Overflow)
+            End Match
+        Case Expr::Mul(l, r)
+            Dim lv = eval(l, vars)?
+            Dim rv = eval(r, vars)?
+            Match lv.checked_mul(rv)
+                Case Some(v)
+                    Return Ok(v)
+                Case None
+                    Return Err(EvalError::Overflow)
+            End Match
+        Case Expr::Div(l, r)
+            Dim lv = eval(l, vars)?
+            Dim rv = eval(r, vars)?
+            If rv == 0 Then
+                Return Err(EvalError::DivisionByZero)
+            End If
+            Match lv.checked_div(rv)
+                Case Some(v)
+                    Return Ok(v)
+                Case None
+                    Return Err(EvalError::Overflow)
+            End Match
+        Case Expr::Neg(inner)
+            Dim v = eval(inner, vars)?
+            Match v.checked_neg()
+                Case Some(neg)
+                    Return Ok(neg)
+                Case None
+                    Return Err(EvalError::Overflow)
+            End Match
+        Case Expr::Rem(l, r)
+            Dim lv = eval(l, vars)?
+            Dim rv = eval(r, vars)?
+            If rv == 0 Then
+                Return Err(EvalError::DivisionByZero)
+            End If
+            Match lv.checked_rem(rv)
+                Case Some(rem)
+                    Return Ok(rem)
+                Case None
+                    Return Err(EvalError::Overflow)
+            End Match
+    End Match
+End Function
+
+Public Function eval_all(exprs: Borrow [Expr], vars: Borrow [(String, i64)]) Returns Result Of Vec Of i64, EvalError
+    Dim Mutable out: Vec Of i64 = Vec::with_capacity(exprs.len())
+    For e In exprs.iter()
+        out.push(eval(e, vars)?)
+    End For
+    Return Ok(out)
+End Function

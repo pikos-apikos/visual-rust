@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use vr_lower::{Formatter, Lowerer, Unlowerer};
 
-use crate::tasks::{BenchTask, TASKS};
+use crate::tasks::{BenchTask, SuiteFilter, tasks_for_suite};
 
 static BENCH_SEQ: AtomicU64 = AtomicU64::new(0);
 const TEST_EXEC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -200,22 +200,29 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-/// Runs the deterministic reference baseline across all 10 tasks in both `.rs` and `.vr`.
+/// Runs the deterministic reference baseline across all tasks in `suite` in both `.rs` and `.vr`.
 #[must_use]
-pub fn run_baseline() -> BaselineReport {
-    let mut results = Vec::with_capacity(TASKS.len() * 2);
-    for task in TASKS {
+pub fn run_baseline_for_suite(suite: SuiteFilter) -> BaselineReport {
+    let selected = tasks_for_suite(suite);
+    let mut results = Vec::with_capacity(selected.len() * 2);
+    for task in &selected {
         results.push(evaluate_task_arm(task, BenchLang::Rs));
         results.push(evaluate_task_arm(task, BenchLang::Vr));
     }
     let rs_metrics = compute_metrics(&results, BenchLang::Rs);
     let vr_metrics = compute_metrics(&results, BenchLang::Vr);
     BaselineReport {
-        total_tasks: TASKS.len(),
+        total_tasks: selected.len(),
         rs_metrics,
         vr_metrics,
         results,
     }
+}
+
+/// Runs the deterministic reference baseline across all curated tasks in both `.rs` and `.vr`.
+#[must_use]
+pub fn run_baseline() -> BaselineReport {
+    run_baseline_for_suite(SuiteFilter::All)
 }
 
 fn compute_metrics(results: &[TaskArmResult], lang: BenchLang) -> ManifestoMetrics {

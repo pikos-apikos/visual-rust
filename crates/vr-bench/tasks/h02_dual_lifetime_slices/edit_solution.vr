@@ -1,0 +1,44 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+Public Struct Window Of Lifetime a, Lifetime b
+    Public primary: Borrow Lifetime a [i64]
+    Public secondary: Borrow Lifetime b [i64]
+End Struct
+
+Public Function sum_window Of Lifetime a, Lifetime b(
+    w: Borrow Window Of Lifetime a, Lifetime b
+) Returns (i64, i64)
+    Dim s1: i64 = w.primary.iter().copied().sum()
+    Dim s2: i64 = w.secondary.iter().copied().sum()
+    Return (s1, s2)
+End Function
+
+Public Function choose_larger_sum Of Lifetime a, Lifetime b(
+    primary: Borrow Lifetime a [i64],
+    secondary: Borrow Lifetime b [i64]
+) Returns Borrow Lifetime b [i64]
+    Where Lifetime a Outlives Lifetime b
+    Dim s1: i64 = primary.iter().copied().sum()
+    Dim s2: i64 = secondary.iter().copied().sum()
+    If s1 >= s2 Then
+        Return primary
+    Else
+        Return secondary
+    End If
+End Function
+
+Public Function choose_by_len Of Lifetime a, Lifetime b(
+    primary: Borrow Lifetime a [i64],
+    secondary: Borrow Lifetime b [i64]
+) Returns Borrow Lifetime b [i64]
+    Where Lifetime a Outlives Lifetime b
+    If primary.len() > secondary.len() Then
+        Return primary
+    Else
+        Return secondary
+    End If
+End Function
+
+Public Function window_total(w: Borrow Window Of Lifetime _, Lifetime _) Returns i64
+    Dim (s1, s2) = sum_window(w)
+    Return s1 + s2
+End Function
