@@ -1,0 +1,13 @@
+Public Function apply_once(f: Impl FnOnce(i32) Returns i32 + Send + Lifetime static, x: i32) Returns i32
+    Return f(x)
+End Function
+
+Public Function make_adder(delta: i32) Returns Impl Fn(i32) Returns i32
+    Return Move Function(x) => x + delta
+End Function
+
+Sub main()
+    Dim a = apply_once(Function(v) => v * 3, 7)
+    Dim add = make_adder(5)
+    println!("p26:{}:{}", a, add(10))
+End Sub

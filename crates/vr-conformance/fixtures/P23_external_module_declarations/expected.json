@@ -1,0 +1,8 @@
+{
+  "id": "P23",
+  "category": "C13_real_world_ts_rust_fail_closed",
+  "description": "External Module declarations round-trip identically (real companion-file resolution is also verified by vr-lower companion-file test and upstream scanner/mod.rs)",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}

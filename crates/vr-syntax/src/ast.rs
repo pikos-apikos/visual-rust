@@ -48,6 +48,7 @@ pub struct OpaqueMacro {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item {
     Use(UseDecl),
+    Module(ModuleDecl),
     Const(ConstDecl),
     Static(StaticDecl),
     Function(FunctionDecl),
@@ -57,6 +58,17 @@ pub enum Item {
     Trait(TraitDecl),
     Impl(ImplDecl),
     OpaqueMacro(OpaqueMacro),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleDecl {
+    pub docs: Vec<String>,
+    pub attrs: Vec<OpaqueAttr>,
+    pub visibility: Visibility,
+    pub module_kw_span: Span,
+    pub name: String,
+    pub name_span: Span,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -451,6 +463,52 @@ pub struct CaseArm {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FnTraitKind {
+    Fn,
+    FnMut,
+    FnOnce,
+}
+
+impl FnTraitKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fn => "Fn",
+            Self::FnMut => "FnMut",
+            Self::FnOnce => "FnOnce",
+        }
+    }
+
+    #[must_use]
+    pub fn from_ident(name: &str) -> Option<Self> {
+        match name {
+            "Fn" => Some(Self::Fn),
+            "FnMut" => Some(Self::FnMut),
+            "FnOnce" => Some(Self::FnOnce),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImplBound {
+    Lifetime {
+        name: String,
+        span: Span,
+    },
+    TraitPath {
+        ty: TypeExpr,
+        span: Span,
+    },
+    FnTrait {
+        kind: FnTraitKind,
+        args: Vec<TypeExpr>,
+        return_type: Option<Box<TypeExpr>>,
+        span: Span,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeExpr {
     Unit {
@@ -485,6 +543,10 @@ pub enum TypeExpr {
         len: ArrayLength,
         span: Span,
     },
+    ImplTrait {
+        bounds: Vec<ImplBound>,
+        span: Span,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -495,6 +557,11 @@ pub enum Pattern {
     Ident {
         is_mutable: bool,
         name: String,
+        span: Span,
+    },
+    Ref {
+        is_mutable: bool,
+        inner: Box<Pattern>,
         span: Span,
     },
     Path {
@@ -544,7 +611,7 @@ pub enum UnaryOp {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClosureParam {
-    pub name: String,
+    pub pattern: Pattern,
     pub ty: Option<TypeExpr>,
     pub span: Span,
 }

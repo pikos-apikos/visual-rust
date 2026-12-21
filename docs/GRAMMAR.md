@@ -19,13 +19,13 @@ This document defines the normative lexical rules, grammar, and syntactic conven
 Keywords are **case-sensitive** and written in canonical PascalCase (except `self`):
 
 ```text
-Use        As         Public     Crate      Super      Async
-Function   Sub        Dim        Struct     Enum       Trait
-Impl       Type       Const      Static     Returns    Of
-Lifetime   Where      Implements Outlives   If         Then
-Else       Match      Case       While      Let        In
-For        Return     Mutable    Move       Borrow     Using
-Spawn      Channel    End        Self       self
+Use        As         Module     Public     Crate      Super
+Async      Function   Sub        Dim        Struct     Enum
+Trait      Impl       Type       Const      Static     Returns
+Of         Lifetime   Where      Implements Outlives   If
+Then       Else       Match      Case       While      Let
+In         For        Return     Mutable    Move       Borrow
+Using      Spawn      Channel    End        Self       self
 ```
 
 ### 1.4 Identifiers and Backtick Escaping
@@ -84,6 +84,7 @@ Visibility      := "Public" [ "(" ( "Crate" | "Super" | "In" VisPath ) ")" ] ;
 VisPath         := ( "crate::" | "super::" { "super::" } ) Ident { "::" Ident } ;
 
 Item            := UseDecl
+                 | ModuleDecl
                  | ConstDecl
                  | StaticDecl
                  | FunctionDecl
@@ -93,6 +94,9 @@ Item            := UseDecl
                  | TraitDecl
                  | ImplDecl
                  | OpaqueMacro ;
+
+ModuleDecl      := { OuterAttr } [ Visibility ] "Module" Ident NEWLINE ;
+(* Inline module blocks (`Module name { ... }`) are rejected. *)
 
 ConstDecl       := { OuterAttr } [ Visibility ] "Const" Ident ":" TypeExpr "=" Expr NEWLINE ;
 StaticDecl      := { OuterAttr } [ Visibility ] "Static" Ident ":" TypeExpr "=" Expr NEWLINE ;
@@ -211,17 +215,24 @@ CaseArm         := "Case" Pattern [ "If" Expr ] "=>" Expr NEWLINE
 AssignStmt      := Expr ( "=" | "+=" | "-=" | "*=" | "/=" | "%=" ) Expr NEWLINE ;
 ExprStmt        := Expr NEWLINE ;
 
-TypeExpr        := "Borrow" [ "Lifetime" ( Ident | "_" ) ] [ "Mutable" ] TypeExpr
+TypeExpr        := "Impl" ImplBound { "+" ImplBound }
+                 | "Borrow" [ "Lifetime" ( Ident | "_" ) ] [ "Mutable" ] TypeExpr
                  | "(" [ TypeExpr { "," TypeExpr } [ "," ] ] ")"
                  | "[" TypeExpr [ ";" ArrayLength ] "]"
+                 | TypePath [ "Of" TypeArg { "," TypeArg } ] ;
+ImplBound       := "Lifetime" Ident
+                 | ( "Fn" | "FnMut" | "FnOnce" ) "(" [ TypeExpr { "," TypeExpr } [ "," ] ] ")" [ "Returns" TypeExpr ]
                  | TypePath [ "Of" TypeArg { "," TypeArg } ] ;
 TypePath        := [ PathRoots ] ( "Self" | Ident ) { ( "::" | "." ) Ident } ;
 TypeArg         := "Lifetime" ( Ident | "_" ) | TypeExpr ;
 ArrayLength     := IntLit | Path ;
-(* Anonymous `Lifetime _` is permitted in Borrow types and TypeArgs, and rejected in GenericParams and WhereClause. *)
+(* Anonymous `Lifetime _` is permitted in Borrow types and TypeArgs, and rejected in GenericParams, WhereClause, and ImplBound.
+   `Impl` trait types are permitted ONLY as top-level Function/Sub parameter types or top-level Function return types,
+   must include at least one trait bound, and disallow duplicate lifetimes, `For`, `?Trait`, `dyn`, and qualified `Fn` bounds. *)
 
 Pattern         := "_"
                  | Literal
+                 | "Borrow" [ "Mutable" ] Pattern
                  | [ "Mutable" ] Ident
                  | Path [ "(" [ Pattern { "," Pattern } [ "," ] ] ")" ]
                  | "(" [ Pattern { "," Pattern } [ "," ] ] ")" ;
@@ -248,7 +259,11 @@ ClosureExpr     := [ "Move" ] "Function" "(" [ ClosureParams ] ")" "=>" Expr
                  | [ "Move" ] "Sub" "(" [ ClosureParams ] ")" NEWLINE
                    { Stmt } "End" "Sub" ;
 ClosureParams   := ClosureParam { "," ClosureParam } [ "," ] ;
-ClosureParam    := Ident [ ":" TypeExpr ] ;
+ClosureParam    := Pattern [ ":" TypeArg ] ;
+(* Zero-heuristic `Of` disambiguation: in comma-separated `TypeArg` positions (`Of` arguments,
+   `Impl Fn(...)` arguments, tuple elements, and `ClosureParam` type annotations), multi-arg `Of`
+   types are parenthesized `(Result Of i32, String)`, and tuples whose first element ends in `Of`
+   parenthesize their first element `((Option Of i32), String)`. *)
 
 SpawnExpr       := "Spawn" Expr ;
 ChannelExpr     := "Channel" "(" [ Expr ] ")" ;

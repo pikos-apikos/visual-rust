@@ -173,6 +173,11 @@ fn check_no_opaque_module(module: &AstModule, file: &str) -> Result<(), String> 
                     mac.path.join("::")
                 ));
             }
+            Item::Module(m) => {
+                if !m.attrs.is_empty() {
+                    return Err(format!("{file}: OpaqueAttr forbidden on Module {}", m.name));
+                }
+            }
             Item::Function(f) => {
                 if !f.attrs.is_empty() {
                     return Err(format!(

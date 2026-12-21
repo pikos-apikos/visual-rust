@@ -1,0 +1,52 @@
+Use std::cmp::Reverse
+
+Public Function lookup_alias(pairs: Borrow [(Borrow str, i32)], target: Borrow str) Returns i32
+    Return pairs
+        .iter()
+        .find(Function((alias, _)) => *alias == target)
+        .map_or(0, Function((_, val)) => *val)
+End Function
+
+Public Function sum_pairs(pairs: Borrow [(i32, i32)]) Returns i32
+    Dim a: i32 = pairs.iter().map(Function(Borrow (x, y)) => x + y).sum()
+    Dim b: i32 = pairs
+        .iter()
+        .map(Function(Borrow x) => x.0)
+        .sum()
+    Dim c: i32 = pairs
+        .iter()
+        .copied()
+        .map(Function((x, y): (i32, i32)) => x * y)
+        .sum()
+    Dim Mutable d: i32 = 0
+    pairs.iter().copied().for_each(Sub((x, y))
+        d += x + y
+    End Sub)
+    Dim Mutable nums: [i32; 2] = [1, 2]
+    Dim mut_ref_add = Function(Borrow Mutable n: Borrow Mutable i32) => n + 1
+    Dim e: i32 = mut_ref_add(Borrow Mutable nums[0])
+    Dim opt_ref = Function(x: Option Of i32, Borrow y: Borrow i32) => x.unwrap_or(0) + y
+    Dim opt_tup = Function(x: Option Of i32, (p, q): (i32, i32)) => x.unwrap_or(0) + p + q
+    Dim res_fn = Function(x: (Result Of i32, String)) => x.unwrap_or(0)
+    Dim res_tup_fn = Function(x: ((Result Of i32, String), bool)) => x.0.unwrap_or(0)
+    Dim opt_str_tup = Function(x: ((Option Of i32), String)) => x.0.unwrap_or(0)
+    Dim vec_bool_tup = Function(x: ((Vec Of i32), bool)) => x.0.len() As i32
+    Dim opt_rev = Function(x: Option Of i32, Reverse(y)) => x.unwrap_or(0) + y
+    Dim g: i32 = upper_binding_sum(Some(2), 9)
+    Dim f: i32 = opt_ref(Some(3), Borrow nums[1]) + opt_tup(Some(1), (2, 3)) + res_fn(Ok(4)) + res_tup_fn((Ok(5), true)) + opt_str_tup((Some(6), String::new())) + vec_bool_tup((vec![1, 2], true)) + opt_rev(Some(1), Reverse(8)) + g
+    Return a + b + c + d + e + f
+End Function
+
+#[allow(non_snake_case)]
+Public Function upper_binding_sum(a: Option Of i32, b: i32) Returns i32
+    Dim add_upper = Function(x: Option Of i32, Y) => x.unwrap_or(0) + Y
+    Return add_upper(a, b)
+End Function
+
+Sub main()
+    Dim aliases: [(Borrow str, i32); 2] = [("alpha", 7), ("beta", 11)]
+    Dim pairs: [(i32, i32); 2] = [(2, 3), (4, 5)]
+    Dim found = lookup_alias(Borrow aliases, "beta")
+    Dim total = sum_pairs(Borrow pairs)
+    println!("p24:{}:{}", found, total)
+End Sub

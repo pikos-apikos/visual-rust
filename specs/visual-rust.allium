@@ -98,6 +98,12 @@ contract DeterministicTranspiler {
         -- positions, Rust implicit tail normalization, and expression-bodied Match Case arms
         -- round-trip deterministically while keeping unsupported Rust constructs fail-closed.
 
+    @invariant Wave3SyntaxFidelity
+        -- External Module declarations, closure parameter patterns (including Borrow [Mutable]
+        -- reference patterns), value-position tail Match/If normalization into explicit Return
+        -- statements, and argument/return-position Impl Trait types round-trip deterministically
+        -- while keeping inline mod blocks, ref binding patterns, and unsupported Impl positions fail-closed.
+
     @invariant ZeroRuntimeSemantics
         -- Lowered Rust uses native rustc borrow checking with no custom runtime.
 }

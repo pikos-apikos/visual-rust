@@ -1,0 +1,8 @@
+{
+  "id": "P24",
+  "category": "C13_real_world_ts_rust_fail_closed",
+  "description": "Closure parameter patterns (tuple, wildcard, Borrow ref, typed tuple, Sub block) round-trip identically",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}

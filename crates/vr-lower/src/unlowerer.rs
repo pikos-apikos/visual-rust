@@ -169,12 +169,13 @@ pub fn demo() {
                 if diagnostics[0].code.as_deref() == Some("VR3001")
         ));
 
-        // Nested block tail, untyped closure tail, compound match arm tail, and value-position match tail remain fail-closed.
+        // Nested block tail, untyped closure tail, compound match arm tail, non-tail value match, and tail if without else remain fail-closed.
         for bad in [
             "fn f(c: bool) { if c { 42 } }\n",
             "fn f() { let g = |x: i32| { x }; }\n",
             "fn f(x: i32) { match x { _ => { let y = 1; y } }; }\n",
-            "fn f(x: i32) -> i32 { match x { 0 => 1, _ => 2 } }\n",
+            "fn f(x: i32) -> i32 { let y = match x { 0 => 1, _ => 2 }; return y; }\n",
+            "fn f(c: bool) -> i32 { if c { 1 } }\n",
         ] {
             assert!(
                 matches!(
@@ -583,6 +584,212 @@ End Function
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn round_trips_wave3_module_closure_patterns_tail_match_if_and_impl_trait() {
+        let rs = concat!(
+            "pub mod helper;\n",
+            "pub(crate) mod module;\n",
+            "pub fn classify(x: i32) -> i32 {\n",
+            "    match x {\n",
+            "        0 => 10,\n",
+            "        1 => { let y = 20; y }\n",
+            "        2 => return 30,\n",
+            "        _ => 40,\n",
+            "    }\n",
+            "}\n",
+            "pub fn branch_val(x: i32) -> i32 {\n",
+            "    if x < 0 {\n",
+            "        -1\n",
+            "    } else if x == 0 {\n",
+            "        let z = 0;\n",
+            "        z\n",
+            "    } else {\n",
+            "        1\n",
+            "    }\n",
+            "}\n",
+            "pub fn run_cb(f: impl FnOnce(&str) -> i32 + Send + 'static) -> impl Fn(i32) -> i32 {\n",
+            "    let pairs = [(1, 2), (3, 4)];\n",
+            "    let _ = pairs.iter().find(|(a, _)| *a == 1);\n",
+            "    let _ = pairs.iter().map(|&(a, b)| a + b);\n",
+            "    let _ = |x: Option<i32>, &y: &i32| x.unwrap_or(0) + y;\n",
+            "    let _ = |x: Option<i32>, &mut y: &mut i32| x.unwrap_or(0) + y;\n",
+            "    let _ = |x: Option<i32>, &y| x.unwrap_or(0) + y;\n",
+            "    let _ = |x: Option<i32>, (a, b): (i32, i32)| x.unwrap_or(0) + a + b;\n",
+            "    let _ = |x: Option<i32>, (a, b)| x.unwrap_or(0) + a + b;\n",
+            "    let _ = |x: Option<i32>, Reverse(y)| x.unwrap_or(0) + y;\n",
+            "    let _ = |x: Option<i32>, Y| x.unwrap_or(0) + Y;\n",
+            "    let _ = |x: Result<i32, String>| x.unwrap_or(0);\n",
+            "    let _ = |x: Option<Result<i32, String>>| x;\n",
+            "    let _ = |x: Option<(Option<i32>, String)>| x;\n",
+            "    let _ = |x: (Result<i32, String>, bool)| x.0.unwrap_or(0);\n",
+            "    let _ = |x: (Option<i32>, String)| x.0.unwrap_or(0);\n",
+            "    let _ = |x: (Vec<i32>, bool)| x.0.len();\n",
+            "    let _ = |x: Result<i32, &i32>| x.unwrap_or(0);\n",
+            "    let _ = f(\"hi\");\n",
+            "    move |v| v + 1\n",
+            "}\n",
+            "pub fn run(f: impl Fn(Vec<i32>, String) -> i32) -> i32 {\n",
+            "    return f(Vec::new(), String::new());\n",
+            "}\n",
+            "pub fn run2(f: impl Fn(Result<i32, String>, bool) -> i32) -> i32 {\n",
+            "    return f(Ok(1), true);\n",
+            "}\n",
+            "pub fn run3(f: impl Fn((Option<i32>, String), bool) -> i32) -> i32 {\n",
+            "    return f((Some(1), String::new()), true);\n",
+            "}\n",
+        );
+
+        let vr1 = Unlowerer::new().unlower(rs);
+        assert!(vr1.is_ok(), "wave3 unlower failed: {vr1:?}");
+        if let Ok(vr1) = vr1 {
+            assert!(vr1.contains("Public Module helper\n"), "vr:\n{vr1}");
+            assert!(
+                vr1.contains("Public(Crate) Module `module`\n"),
+                "vr:\n{vr1}"
+            );
+            assert!(
+                vr1.contains("Impl FnOnce(Borrow str) Returns i32 + Send + Lifetime static"),
+                "vr:\n{vr1}"
+            );
+            assert!(
+                vr1.contains("Returns Impl Fn(i32) Returns i32"),
+                "vr:\n{vr1}"
+            );
+
+            let parsed1 = vr_syntax::parse(&vr1);
+            assert!(
+                parsed1.diagnostics.is_empty(),
+                "wave3 re-parse failed: {:?}\nVR:\n{vr1}",
+                parsed1.diagnostics
+            );
+            let vr_fmt = crate::Formatter::new().format_module(&parsed1.module);
+            assert_eq!(vr1, vr_fmt, "R2 idempotence failed");
+
+            let lowered1 = Lowerer::new().lower_module(&vr1, &parsed1.module);
+            assert!(lowered1.is_ok(), "wave3 lower failed: {lowered1:?}");
+            if let Ok(out1) = lowered1 {
+                assert!(
+                    out1.rs_source.contains("|x: Result<i32, String>|"),
+                    "corrupted Result<i32, String> in closure:\n{}",
+                    out1.rs_source
+                );
+                assert!(
+                    out1.rs_source.contains("|x: Option<Result<i32, String>>|"),
+                    "corrupted Option<Result<i32, String>> in closure:\n{}",
+                    out1.rs_source
+                );
+                assert!(
+                    out1.rs_source.contains("|x: (Result<i32, String>, bool)|"),
+                    "corrupted (Result<i32, String>, bool) in closure:\n{}",
+                    out1.rs_source
+                );
+                assert!(
+                    out1.rs_source.contains("|x: (Option<i32>, String)|"),
+                    "corrupted (Option<i32>, String) in closure:\n{}",
+                    out1.rs_source
+                );
+                assert!(
+                    out1.rs_source.contains("|x: (Vec<i32>, bool)|"),
+                    "corrupted (Vec<i32>, bool) in closure:\n{}",
+                    out1.rs_source
+                );
+                assert!(
+                    out1.rs_source.contains("|x: Result<i32, &i32>|"),
+                    "corrupted Result<i32, &i32> in closure:\n{}",
+                    out1.rs_source
+                );
+                assert!(
+                    out1.rs_source
+                        .contains("pub fn run(f: impl Fn(Vec<i32>, String) -> i32) -> i32"),
+                    "corrupted impl Fn(Vec<i32>, String):\n{}",
+                    out1.rs_source
+                );
+                assert!(
+                    out1.rs_source.contains("|x: Option<i32>, Reverse(y)|"),
+                    "corrupted Reverse(y) in closure:\n{}",
+                    out1.rs_source
+                );
+                assert!(
+                    out1.rs_source.contains("|x: Option<i32>, Y|"),
+                    "corrupted uppercase Y in closure:\n{}",
+                    out1.rs_source
+                );
+                assert!(
+                    out1.rs_source
+                        .contains("|x: Option<(Option<i32>, String)>|"),
+                    "corrupted Option<(Option<i32>, String)> in closure:\n{}",
+                    out1.rs_source
+                );
+                assert!(
+                    out1.rs_source.contains(
+                        "pub fn run2(f: impl Fn(Result<i32, String>, bool) -> i32) -> i32"
+                    ),
+                    "corrupted impl Fn(Result<i32, String>, bool):\n{}",
+                    out1.rs_source
+                );
+                assert!(
+                    out1.rs_source.contains(
+                        "pub fn run3(f: impl Fn((Option<i32>, String), bool) -> i32) -> i32"
+                    ),
+                    "corrupted impl Fn((Option<i32>, String), bool):\n{}",
+                    out1.rs_source
+                );
+                assert!(
+                    !out1.rs_source.contains("(Result<i32>, String)"),
+                    "unexpected tuple corruption:\n{}",
+                    out1.rs_source
+                );
+                let vr2 = Unlowerer::new().unlower(&out1.rs_source);
+                assert!(vr2.is_ok(), "second wave3 unlower failed: {vr2:?}");
+                if let Ok(vr2) = vr2 {
+                    let parsed2 = vr_syntax::parse(&vr2);
+                    assert!(parsed2.diagnostics.is_empty());
+                    if let Ok(out2) = Lowerer::new().lower_module(&vr2, &parsed2.module) {
+                        assert_eq!(out2.rs_source, out1.rs_source, "R3 stability failed");
+                    }
+                }
+            }
+        }
+
+        // Fail-closed Wave 3 checks:
+        for (bad, expected_tok) in [
+            ("pub mod inner {}\n", "mod"),
+            ("fn f() { mod inner; }\n", "mod"),
+            ("fn f() { let _ = |ref x| x; }\n", "ref"),
+            ("fn f(x: i32) -> i32 { if x > 0 { 1 } }\n", "if x > 0 { 1 }"),
+            (
+                "fn f(x: i32) -> i32 { if x > 0 { if x > 1 { 1 } else { 2 } } else { 3 } }\n",
+                "1",
+            ),
+            (
+                "fn f(x: i32) -> i32 { match x { 0 => if x == 0 { 1 } else { 2 }, _ => 3 } }\n",
+                "if",
+            ),
+            ("pub struct S { pub f: impl Send }\n", "impl"),
+            ("pub fn f() -> Option<impl Send> { return None; }\n", "impl"),
+            ("pub fn f(x: impl 'static) {}\n", "impl 'static"),
+            ("pub fn f(x: impl Send + '_) {}\n", "'_"),
+            ("pub fn f(x: impl Send + 'static + 'static) {}\n", "'static"),
+            ("pub fn f(x: impl std::ops::FnOnce(i32)) {}\n", "("),
+            (
+                "pub fn bad<'static>(x: &'static str) -> &'static str { return x; }\n",
+                "'static",
+            ),
+        ] {
+            let err = Unlowerer::new().unlower(bad);
+            assert!(
+                matches!(
+                    err,
+                    Err(UnlowerError { ref diagnostics })
+                        if diagnostics[0].code.as_deref() == Some("VR3001")
+                            && diagnostics[0].spans.first().and_then(|s| bad.get(s.span.start..s.span.end))
+                                == Some(expected_tok)
+                ),
+                "expected VR3001 at `{expected_tok}` for `{bad}`, got: {err:?}"
+            );
         }
     }
 }

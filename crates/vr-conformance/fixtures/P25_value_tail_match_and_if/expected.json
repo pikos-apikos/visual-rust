@@ -1,0 +1,8 @@
+{
+  "id": "P25",
+  "category": "C13_real_world_ts_rust_fail_closed",
+  "description": "Value-position tail match and if/else chains normalize to explicit-Return Visual Rust and match identically",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}

@@ -1,0 +1,10 @@
+#[cfg(any())]
+Public Module helper
+
+Public Function run() Returns i32
+    Return 42
+End Function
+
+Sub main()
+    println!("p23:{}", run())
+End Sub

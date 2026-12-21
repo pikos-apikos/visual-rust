@@ -5,6 +5,7 @@ use vr_spans::Span;
 pub enum Keyword {
     Use,
     As,
+    Module,
     Public,
     Crate,
     Super,
@@ -53,6 +54,7 @@ impl Keyword {
         match ident {
             "Use" => Some(Self::Use),
             "As" => Some(Self::As),
+            "Module" => Some(Self::Module),
             "Public" => Some(Self::Public),
             "Crate" => Some(Self::Crate),
             "Super" => Some(Self::Super),
@@ -106,6 +108,7 @@ impl Keyword {
         match lower.as_str() {
             "use" => Some(Self::Use),
             "as" => Some(Self::As),
+            "module" => Some(Self::Module),
             "public" => Some(Self::Public),
             "crate" => Some(Self::Crate),
             "super" => Some(Self::Super),
@@ -153,6 +156,7 @@ impl Keyword {
         match self {
             Self::Use => "Use",
             Self::As => "As",
+            Self::Module => "Module",
             Self::Public => "Public",
             Self::Crate => "Crate",
             Self::Super => "Super",

@@ -1,0 +1,28 @@
+Public Function classify(x: i32) Returns i32
+    Match x
+        Case 0
+            Return 10
+        Case 1
+            Dim y = 20
+            Return y
+        Case 2
+            Return 30
+        Case _
+            Return 40
+    End Match
+End Function
+
+Public Function sign(x: i32) Returns i32
+    If x < 0 Then
+        Return -1
+    Else If x == 0 Then
+        Dim zero = 0
+        Return zero
+    Else
+        Return 1
+    End If
+End Function
+
+Sub main()
+    println!("p25:{}:{}:{}:{}", classify(0), classify(1), sign(-5), sign(0))
+End Sub

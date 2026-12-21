@@ -1,7 +1,7 @@
 {
   "id": "U08",
   "category": "C11_unsupported_rust_fail_closed",
-  "description": "Fail-closed VR3001 on impl std::fmt::Debug return type",
+  "description": "Fail-closed VR3001 on nested impl std::fmt::Debug inside return type",
   "kind": "negative_unlower",
   "expected_verdict": "fail_closed_unlower",
   "expected_code": "VR3001",

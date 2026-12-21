@@ -1,15 +1,20 @@
 use vr_syntax::{
     ArrayLength, AssignOp, AstModule, BinaryOp, CaseArmBody, ClosureExpr, ClosureKind,
     ClosureParam, ConstDecl, Expr, FunctionDecl, FunctionSig, GenericParam, GenericParams,
-    ImplItem, Item, MacroDelim, OpaqueAttr, OpaqueMacro, Param, PathRootKind, Pattern, SelfKind,
-    StaticDecl, Stmt, SubDecl, SubSig, TraitItem, TypeExpr, UnaryOp, UseDecl, UsePath, UseTree,
-    VariantPayload, Visibility, WhereClause, WherePredicate, canonical_vr_ident,
+    ImplBound, ImplItem, Item, MacroDelim, ModuleDecl, OpaqueAttr, OpaqueMacro, Param,
+    PathRootKind, Pattern, SelfKind, StaticDecl, Stmt, SubDecl, SubSig, TraitItem, TypeExpr,
+    UnaryOp, UseDecl, UsePath, UseTree, VariantPayload, Visibility, WhereClause, WherePredicate,
+    canonical_vr_ident,
 };
 
 use crate::lowerer::{
     binary_precedence, needs_binary_child_parens, needs_cast_operand_parens,
     needs_postfix_receiver_parens, needs_unary_operand_parens,
 };
+
+fn needs_vr_postfix_receiver_parens(receiver: &Expr) -> bool {
+    needs_postfix_receiver_parens(receiver) || matches!(receiver, Expr::Spawn { .. })
+}
 
 /// Canonical, deterministic `.vr` AST pretty-printer.
 #[derive(Debug, Default)]
@@ -235,17 +240,30 @@ impl VrFmt {
             if i > 0 {
                 self.out.push_str(", ");
             }
-            self.push_ident(&p.name);
+            self.format_pattern(&p.pattern);
             if let Some(ty) = &p.ty {
                 self.out.push_str(": ");
-                self.format_type(ty);
+                self.format_type_arg(ty);
             }
         }
+    }
+
+    fn format_module_decl(&mut self, m: &ModuleDecl) {
+        self.format_docs(&m.docs, 0);
+        for attr in &m.attrs {
+            self.format_attr(attr, 0);
+            self.out.push('\n');
+        }
+        self.format_visibility(&m.visibility);
+        self.out.push_str("Module ");
+        self.push_ident(&m.name);
+        self.out.push('\n');
     }
 
     fn format_item(&mut self, item: &Item) {
         match item {
             Item::Use(u) => self.format_use(u),
+            Item::Module(m) => self.format_module_decl(m),
             Item::Const(c) => self.format_const(c),
             Item::Static(s) => self.format_static(s),
             Item::Function(f) => self.format_function(f, 0),
@@ -804,11 +822,49 @@ impl VrFmt {
         }
     }
 
+    fn type_ends_in_of(ty: &TypeExpr) -> bool {
+        match ty {
+            TypeExpr::Path { args, .. } => !args.is_empty(),
+            TypeExpr::Borrow { inner, .. } => Self::type_ends_in_of(inner),
+            _ => false,
+        }
+    }
+
     fn format_type_arg(&mut self, ty: &TypeExpr) {
         if Self::type_needs_grouping_in_arg(ty) {
             self.out.push('(');
             self.format_type(ty);
             self.out.push(')');
+        } else if let TypeExpr::Tuple { elems, .. } = ty
+            && elems.len() >= 2
+            && Self::type_ends_in_of(&elems[0])
+        {
+            self.out.push('(');
+            self.out.push('(');
+            self.format_type(&elems[0]);
+            self.out.push(')');
+            for e in &elems[1..] {
+                self.out.push_str(", ");
+                self.format_type_arg(e);
+            }
+            self.out.push(')');
+        } else if let TypeExpr::Borrow {
+            lifetime,
+            is_mutable,
+            inner,
+            ..
+        } = ty
+        {
+            self.out.push_str("Borrow ");
+            if let Some(lt) = lifetime {
+                self.out.push_str("Lifetime ");
+                self.out.push_str(lt);
+                self.out.push(' ');
+            }
+            if *is_mutable {
+                self.out.push_str("Mutable ");
+            }
+            self.format_type_arg(inner);
         } else {
             self.format_type(ty);
         }
@@ -892,6 +948,43 @@ impl VrFmt {
                 self.format_array_length(len);
                 self.out.push(']');
             }
+            TypeExpr::ImplTrait { bounds, .. } => {
+                self.out.push_str("Impl ");
+                for (i, bound) in bounds.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(" + ");
+                    }
+                    match bound {
+                        ImplBound::Lifetime { name, .. } => {
+                            self.out.push_str("Lifetime ");
+                            self.out.push_str(name);
+                        }
+                        ImplBound::TraitPath { ty, .. } => {
+                            self.format_type(ty);
+                        }
+                        ImplBound::FnTrait {
+                            kind,
+                            args,
+                            return_type,
+                            ..
+                        } => {
+                            self.out.push_str(kind.as_str());
+                            self.out.push('(');
+                            for (j, arg) in args.iter().enumerate() {
+                                if j > 0 {
+                                    self.out.push_str(", ");
+                                }
+                                self.format_type_arg(arg);
+                            }
+                            self.out.push(')');
+                            if let Some(rt) = return_type {
+                                self.out.push_str(" Returns ");
+                                self.format_type(rt);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -905,6 +998,15 @@ impl VrFmt {
                     self.out.push_str("Mutable ");
                 }
                 self.push_ident(name);
+            }
+            Pattern::Ref {
+                is_mutable, inner, ..
+            } => {
+                self.out.push_str("Borrow ");
+                if *is_mutable {
+                    self.out.push_str("Mutable ");
+                }
+                self.format_pattern(inner);
             }
             Pattern::Path {
                 roots, segments, ..
@@ -1007,7 +1109,7 @@ impl VrFmt {
             Expr::Index {
                 receiver, index, ..
             } => {
-                let wrap = needs_postfix_receiver_parens(receiver);
+                let wrap = needs_vr_postfix_receiver_parens(receiver);
                 self.format_expr_with_parens(receiver, indent, wrap);
                 self.out.push('[');
                 self.format_expr(index, indent);
@@ -1064,23 +1166,23 @@ impl VrFmt {
                 self.out.push(')');
             }
             Expr::Await { inner, .. } => {
-                let wrap = needs_postfix_receiver_parens(inner);
+                let wrap = needs_vr_postfix_receiver_parens(inner);
                 self.format_expr_with_parens(inner, indent, wrap);
                 self.out.push_str(".await");
             }
             Expr::Try { inner, .. } => {
-                let wrap = needs_postfix_receiver_parens(inner);
+                let wrap = needs_vr_postfix_receiver_parens(inner);
                 self.format_expr_with_parens(inner, indent, wrap);
                 self.out.push('?');
             }
             Expr::Field { base, field, .. } => {
-                let wrap = needs_postfix_receiver_parens(base);
+                let wrap = needs_vr_postfix_receiver_parens(base);
                 self.format_expr_with_parens(base, indent, wrap);
                 self.out.push('.');
                 self.push_ident(field);
             }
             Expr::Call { callee, args, .. } => {
-                let wrap = needs_postfix_receiver_parens(callee);
+                let wrap = needs_vr_postfix_receiver_parens(callee);
                 self.format_expr_with_parens(callee, indent, wrap);
                 self.out.push('(');
                 for (i, a) in args.iter().enumerate() {
@@ -1097,7 +1199,7 @@ impl VrFmt {
                 args,
                 ..
             } => {
-                let wrap = needs_postfix_receiver_parens(receiver);
+                let wrap = needs_vr_postfix_receiver_parens(receiver);
                 self.format_expr_with_parens(receiver, indent, wrap);
                 self.out.push('.');
                 self.push_ident(method);
@@ -1488,7 +1590,11 @@ mod tests {
                                 expr: Expr::Closure(ClosureExpr {
                                     is_move: false,
                                     params: vec![ClosureParam {
-                                        name: String::from("n"),
+                                        pattern: Pattern::Ident {
+                                            is_mutable: false,
+                                            name: String::from("n"),
+                                            span: s,
+                                        },
                                         ty: Some(TypeExpr::Path {
                                             roots: vec![],
                                             segments: vec![String::from("i64")],
@@ -1600,7 +1706,11 @@ mod tests {
                             inner: Box::new(Expr::Closure(ClosureExpr {
                                 is_move: true,
                                 params: vec![ClosureParam {
-                                    name: String::from("x"),
+                                    pattern: Pattern::Ident {
+                                        is_mutable: false,
+                                        name: String::from("x"),
+                                        span: s,
+                                    },
                                     ty: None,
                                     span: s,
                                 }],

@@ -356,3 +356,60 @@ End Function
 ";
     compile_vr_warning_free("full_control_flow", vr)
 }
+
+#[test]
+fn compiles_external_module_companion_file_with_rustc() -> std::io::Result<()> {
+    let helper_vr = "\
+Public Function double_val(x: i32) Returns i32
+    Return x * 2
+End Function
+";
+    let main_vr = "\
+Module helper
+Use helper::double_val
+
+Sub main()
+    println!(\"{}\", double_val(21))
+End Sub
+";
+
+    let parsed_helper = parse(helper_vr);
+    assert!(parsed_helper.diagnostics.is_empty());
+    let lowered_helper = Lowerer::new()
+        .lower_module(helper_vr, &parsed_helper.module)
+        .map_err(|e| std::io::Error::other(format!("helper lower failed: {:?}", e.diagnostics)))?;
+
+    let parsed_main = parse(main_vr);
+    assert!(parsed_main.diagnostics.is_empty());
+    let lowered_main = Lowerer::new()
+        .lower_module(main_vr, &parsed_main.module)
+        .map_err(|e| std::io::Error::other(format!("main lower failed: {:?}", e.diagnostics)))?;
+
+    let temp = TempCompileDir::new("external_mod")?;
+    let helper_rs = temp.dir.join("helper.rs");
+    let main_rs = temp.dir.join("main.rs");
+    let bin_path = temp.dir.join("ext_mod_bin");
+
+    fs::write(&helper_rs, &lowered_helper.rs_source)?;
+    fs::write(&main_rs, &lowered_main.rs_source)?;
+
+    let compile = Command::new("rustc")
+        .arg("--edition=2021")
+        .arg("--crate-type=bin")
+        .arg("-D")
+        .arg("warnings")
+        .arg(&main_rs)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()?;
+    assert!(
+        compile.status.success(),
+        "rustc failed on external module companion file:\nstderr:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let run = Command::new(&bin_path).output()?;
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n");
+    Ok(())
+}

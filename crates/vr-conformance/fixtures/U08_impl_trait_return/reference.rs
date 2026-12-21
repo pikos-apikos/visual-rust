@@ -1,1 +1,1 @@
-pub fn make() -> impl std::fmt::Debug { return 1; }
+pub fn make() -> Option<impl std::fmt::Debug> { return Some(1); }
