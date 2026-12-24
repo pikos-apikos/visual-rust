@@ -1,0 +1,33 @@
+Type Callback = Box Of Dyn FnMut(i32) Returns i32
+
+Function format_display(d: Borrow Dyn std::fmt::Display) Returns String
+    Return format!("{}", d)
+End Function
+
+Function sum_items Of T, S(prefix: S, items: Impl IntoIterator Of Item = i32, seed: T) Returns String Where T Implements Clone + Default, S Implements AsRef Of str
+    Dim _copy = seed.clone()
+    Dim Mutable total = 0
+    For n In items
+        total += n
+    End For
+    Return format!("{}:{}", prefix.as_ref(), total)
+End Function
+
+Sub run_optional(cb: Option Of Borrow Mutable Dyn FnMut(i32))
+    If Let Some(f) = cb Then
+        f(10)
+    End If
+End Sub
+
+Sub main()
+    Dim Mutable boxed: Callback = Box::new(Function(x: i32) => x * 2)
+    Dim a = boxed(5)
+    Dim Mutable acc = 0
+    Dim Mutable add = Sub(n: i32)
+        acc += n
+    End Sub
+    run_optional(Some(Borrow Mutable add))
+    Dim disp = format_display(Borrow a)
+    Dim s = sum_items("sum", [1, 2, 3], 0i32)
+    println!("{} {} {} {}", disp, a, acc, s)
+End Sub

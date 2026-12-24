@@ -1,1 +1,1 @@
-pub fn show(d: &dyn std::fmt::Display) { let _ = d; }
+pub fn show(d: &dyn for<'a> Fn(&'a str)) { let _ = d; }

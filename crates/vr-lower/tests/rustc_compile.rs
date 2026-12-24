@@ -580,3 +580,62 @@ End Function
 ";
     compile_vr_warning_free("wave4b_demo", vr)
 }
+
+#[test]
+fn compiles_wave4c_types_local_items_inline_mod_and_assoc_binding() -> std::io::Result<()> {
+    let vr = "\
+Public Const BITS: usize = 2
+Public Const BASE: usize = 3
+
+Public Type Callback = Box Of Dyn FnMut(i32) Returns i32
+#[allow(type_alias_bounds)]
+Public Type Tagged Of T Where T Implements Clone = (T, usize)
+
+Public Struct Table
+    Public slots: [u8; 1 << BITS]
+    Public extra: [u8; BASE + 1]
+End Struct
+
+Impl Table
+    Public Const Function new() Returns Self
+        Return Self { slots: [0; 1 << BITS], extra: [1; BASE + 1] }
+    End Function
+
+    Public Const Sub noop()
+    End Sub
+End Impl
+
+Public Const Function table_size() Returns usize
+    Return 1 << BITS
+End Function
+
+Public Function diverge() Returns !
+    panic!(\"unreachable\")
+End Function
+
+Public Function collect_sum Of T, S(prefix: S, items: Impl IntoIterator Of Item = i32, seed: T, cb: Option Of Borrow Mutable Dyn FnMut(i32)) Returns Tagged Of String Where T Implements Clone + Default, S Implements AsRef Of str
+    Use std::string::String As StrBuf
+    Const OFFSET: i32 = 1
+    Static SEP: Borrow Lifetime static str = \":\"
+    Dim _ = seed.clone()
+    Dim Mutable acc = OFFSET
+    For n In items
+        acc += n
+    End For
+    If Let Some(f) = cb Then
+        f(acc)
+    End If
+    Dim pair = (acc, 99)
+    Dim (first, ..) = pair
+    Dim out: StrBuf = format!(\"{}{}{}\", prefix.as_ref(), SEP, first)
+    Return (out, table_size())
+End Function
+
+Public Module helpers Block
+    Public Function make_cb() Returns super::Callback
+        Return Box::new(Function(x: i32) => x + 1)
+    End Function
+End Module
+";
+    compile_vr_warning_free("wave4c_demo", vr)
+}

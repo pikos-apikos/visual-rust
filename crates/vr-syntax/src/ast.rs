@@ -49,6 +49,7 @@ pub struct OpaqueMacro {
 pub enum Item {
     Use(UseDecl),
     Module(ModuleDecl),
+    TypeAlias(TypeAliasDecl),
     Const(ConstDecl),
     Static(StaticDecl),
     Function(FunctionDecl),
@@ -68,6 +69,20 @@ pub struct ModuleDecl {
     pub module_kw_span: Span,
     pub name: String,
     pub name_span: Span,
+    pub items: Option<Vec<Item>>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeAliasDecl {
+    pub docs: Vec<String>,
+    pub attrs: Vec<OpaqueAttr>,
+    pub visibility: Visibility,
+    pub name: String,
+    pub name_span: Span,
+    pub generics: Option<GenericParams>,
+    pub where_clause: Option<WhereClause>,
+    pub ty: TypeExpr,
     pub span: Span,
 }
 
@@ -99,6 +114,7 @@ pub struct StaticDecl {
 pub enum ArrayLength {
     IntegerLit { raw: String, span: Span },
     Path { expr: Box<Expr>, span: Span },
+    Expr { expr: Box<Expr>, span: Span },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +218,7 @@ pub struct FunctionDecl {
     pub docs: Vec<String>,
     pub attrs: Vec<OpaqueAttr>,
     pub visibility: Visibility,
+    pub is_const: bool,
     pub is_async: bool,
     pub name: String,
     pub name_span: Span,
@@ -219,6 +236,7 @@ pub struct SubDecl {
     pub docs: Vec<String>,
     pub attrs: Vec<OpaqueAttr>,
     pub visibility: Visibility,
+    pub is_const: bool,
     pub is_async: bool,
     pub name: String,
     pub name_span: Span,
@@ -392,6 +410,9 @@ pub enum ConditionTerm {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stmt {
+    Use(UseDecl),
+    Const(ConstDecl),
+    Static(StaticDecl),
     Dim(DimStmt),
     Using(UsingStmt),
     Return {
@@ -584,6 +605,14 @@ pub enum TypeExpr {
     Unit {
         span: Span,
     },
+    Never {
+        span: Span,
+    },
+    AssocBinding {
+        name: String,
+        ty: Box<TypeExpr>,
+        span: Span,
+    },
     Path {
         roots: Vec<(PathRootKind, Span)>,
         segments: Vec<String>,
@@ -617,11 +646,18 @@ pub enum TypeExpr {
         bounds: Vec<ImplBound>,
         span: Span,
     },
+    DynTrait {
+        bounds: Vec<ImplBound>,
+        span: Span,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pattern {
     Wildcard {
+        span: Span,
+    },
+    Rest {
         span: Span,
     },
     Ident {

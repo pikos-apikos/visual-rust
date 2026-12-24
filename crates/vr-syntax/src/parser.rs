@@ -8,9 +8,9 @@ use crate::ast::{
     EnumVariant, Expr, FnTraitKind, ForStmt, FunctionDecl, FunctionSig, GenericParam,
     GenericParams, IfBranch, IfExpr, IfStmt, ImplBound, ImplDecl, ImplItem, Item, LoopStmt,
     MacroDelim, MatchStmt, ModuleDecl, OpaqueAttr, OpaqueMacro, Param, Pattern, SelfKind,
-    StaticDecl, Stmt, StructDecl, StructField, SubDecl, SubSig, TraitDecl, TraitItem, TypeExpr,
-    UnaryOp, UseDecl, UsePath, UseTree, UsingStmt, VariantPayload, Visibility, WhereClause,
-    WherePredicate, WhileStmt,
+    StaticDecl, Stmt, StructDecl, StructField, SubDecl, SubSig, TraitDecl, TraitItem,
+    TypeAliasDecl, TypeExpr, UnaryOp, UseDecl, UsePath, UseTree, UsingStmt, VariantPayload,
+    Visibility, WhereClause, WherePredicate, WhileStmt,
 };
 use crate::lexer::Lexer;
 use crate::token::{Keyword, PathRootKind, Token, TokenKind};
@@ -47,6 +47,7 @@ pub fn parse(source: &str) -> ParseOutput {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockKind {
+    Module,
     Function,
     Sub,
     Struct,
@@ -66,6 +67,7 @@ enum BlockKind {
 impl BlockKind {
     const fn keyword(self) -> Keyword {
         match self {
+            Self::Module => Keyword::Module,
             Self::Function => Keyword::Function,
             Self::Sub => Keyword::Sub,
             Self::Struct => Keyword::Struct,
@@ -703,6 +705,15 @@ impl<'a> Parser<'a> {
                 self.parse_module_decl(docs, attrs, visibility, start)
                     .map(Item::Module)
             }
+            TokenKind::Keyword(Keyword::Type) => {
+                let start = if visibility == Visibility::Private {
+                    self.peek_span()
+                } else {
+                    vis_start
+                };
+                self.parse_type_alias(docs, attrs, visibility, start)
+                    .map(Item::TypeAlias)
+            }
             TokenKind::Keyword(Keyword::Async) => {
                 let async_span = self.bump().span;
                 let start = if visibility == Visibility::Private {
@@ -712,10 +723,10 @@ impl<'a> Parser<'a> {
                 };
                 match self.peek() {
                     TokenKind::Keyword(Keyword::Function) => self
-                        .parse_function(docs, attrs, visibility, true, start)
+                        .parse_function(docs, attrs, visibility, false, true, start)
                         .map(Item::Function),
                     TokenKind::Keyword(Keyword::Sub) => self
-                        .parse_sub(docs, attrs, visibility, true, start)
+                        .parse_sub(docs, attrs, visibility, false, true, start)
                         .map(Item::Sub),
                     _ => {
                         self.error(
@@ -733,8 +744,29 @@ impl<'a> Parser<'a> {
                 } else {
                     vis_start
                 };
-                self.parse_const(docs, attrs, visibility, start)
-                    .map(Item::Const)
+                match self.peek_at(1) {
+                    TokenKind::Keyword(Keyword::Function) => {
+                        self.bump(); // `Const`
+                        self.parse_function(docs, attrs, visibility, true, false, start)
+                            .map(Item::Function)
+                    }
+                    TokenKind::Keyword(Keyword::Sub) => {
+                        self.bump(); // `Const`
+                        self.parse_sub(docs, attrs, visibility, true, false, start)
+                            .map(Item::Sub)
+                    }
+                    TokenKind::Keyword(Keyword::Async) => {
+                        self.error(
+                            "VR1004",
+                            "`Const Async` functions are not supported",
+                            start.merge(self.peek_span()),
+                        );
+                        None
+                    }
+                    _ => self
+                        .parse_const(docs, attrs, visibility, start)
+                        .map(Item::Const),
+                }
             }
             TokenKind::Keyword(Keyword::Static) => {
                 let start = if visibility == Visibility::Private {
@@ -751,7 +783,7 @@ impl<'a> Parser<'a> {
                 } else {
                     vis_start
                 };
-                self.parse_function(docs, attrs, visibility, false, start)
+                self.parse_function(docs, attrs, visibility, false, false, start)
                     .map(Item::Function)
             }
             TokenKind::Keyword(Keyword::Sub) => {
@@ -760,7 +792,7 @@ impl<'a> Parser<'a> {
                 } else {
                     vis_start
                 };
-                self.parse_sub(docs, attrs, visibility, false, start)
+                self.parse_sub(docs, attrs, visibility, false, false, start)
                     .map(Item::Sub)
             }
             TokenKind::Keyword(Keyword::Struct) => {
@@ -811,6 +843,36 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_type_alias(
+        &mut self,
+        docs: Vec<String>,
+        attrs: Vec<OpaqueAttr>,
+        visibility: Visibility,
+        start: Span,
+    ) -> Option<TypeAliasDecl> {
+        self.expect_kw(Keyword::Type)?;
+        let (name, name_span) = self.expect_ident("type alias name")?;
+        let generics = self.parse_generic_params();
+        let where_clause = self.parse_optional_where_clause_inner(true);
+        self.expect_token(&TokenKind::Eq, "=")?;
+        self.skip_newlines();
+        let ty = self.parse_type()?;
+        let end = self.prev_span();
+        self.expect_newline_or_eof();
+        self.skip_newlines();
+        Some(TypeAliasDecl {
+            docs,
+            attrs,
+            visibility,
+            name,
+            name_span,
+            generics,
+            where_clause,
+            ty,
+            span: start.merge(end),
+        })
+    }
+
     fn parse_const(
         &mut self,
         docs: Vec<String>,
@@ -830,7 +892,7 @@ impl<'a> Parser<'a> {
         }
         let (name, name_span) = self.expect_ident("const name")?;
         self.expect_token(&TokenKind::Colon, ":")?;
-        let ty = self.parse_type()?;
+        let ty = self.parse_type_before_eq()?;
         self.expect_token(&TokenKind::Eq, "=")?;
         self.skip_newlines();
         let value = self.parse_expr()?;
@@ -867,7 +929,7 @@ impl<'a> Parser<'a> {
         }
         let (name, name_span) = self.expect_ident("static name")?;
         self.expect_token(&TokenKind::Colon, ":")?;
-        let ty = self.parse_type()?;
+        let ty = self.parse_type_before_eq()?;
         self.expect_token(&TokenKind::Eq, "=")?;
         self.skip_newlines();
         let value = self.parse_expr()?;
@@ -1120,11 +1182,47 @@ impl<'a> Parser<'a> {
     ) -> Option<ModuleDecl> {
         let module_kw_span = self.expect_kw(Keyword::Module)?;
         let (name, name_span) = self.expect_ident("module name")?;
+        if self.eat_kw(Keyword::Block).is_some() {
+            if !self.enter_depth(module_kw_span) {
+                return None;
+            }
+            self.expect_newline_or_eof();
+            self.push_opener(BlockKind::Module, module_kw_span);
+            let mut items = Vec::new();
+            while !self.at_eof() && !self.at_kw(Keyword::End) {
+                self.skip_newlines();
+                if self.at_eof() || self.at_kw(Keyword::End) {
+                    break;
+                }
+                let before = self.pos;
+                if let Some(item) = self.parse_item() {
+                    items.push(item);
+                } else {
+                    self.sync_line();
+                }
+                if self.pos == before && !self.at_eof() {
+                    self.bump();
+                }
+            }
+            let end = self.expect_end(BlockKind::Module);
+            self.skip_newlines();
+            self.exit_depth();
+            return Some(ModuleDecl {
+                docs,
+                attrs,
+                visibility,
+                module_kw_span,
+                name,
+                name_span,
+                items: Some(items),
+                span: start.merge(end),
+            });
+        }
         if *self.peek() == TokenKind::LBrace {
             let brace_span = self.peek_span();
             self.error(
                 "VR1004",
-                "inline module blocks (`Module name { ... }`) are not supported; use external `Module name` declarations",
+                "inline module blocks use `Module name Block ... End Module`, not `{ ... }`",
                 brace_span,
             );
             let mut depth = 0usize;
@@ -1157,6 +1255,7 @@ impl<'a> Parser<'a> {
             module_kw_span,
             name,
             name_span,
+            items: None,
             span: start.merge(name_span),
         })
     }
@@ -1222,6 +1321,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_optional_where_clause(&mut self) -> Option<WhereClause> {
+        self.parse_optional_where_clause_inner(false)
+    }
+
+    fn parse_optional_where_clause_inner(&mut self, eq_terminates: bool) -> Option<WhereClause> {
         if *self.peek_past_newlines() != TokenKind::Keyword(Keyword::Where) {
             return None;
         }
@@ -1246,12 +1349,12 @@ impl<'a> Parser<'a> {
             } else if let Some((target, tspan)) = self.expect_ident("where target") {
                 if self.eat_kw(Keyword::Implements).is_some() {
                     let mut bounds = Vec::new();
-                    if let Some(first_bound) = self.parse_type() {
+                    if let Some(first_bound) = self.parse_trait_bound_type(eq_terminates) {
                         end = self.prev_span();
                         bounds.push(first_bound);
                         while self.eat(&TokenKind::Plus).is_some() {
                             self.skip_newlines();
-                            if let Some(b) = self.parse_type() {
+                            if let Some(b) = self.parse_trait_bound_type(eq_terminates) {
                                 end = self.prev_span();
                                 bounds.push(b);
                             } else {
@@ -1383,6 +1486,7 @@ impl<'a> Parser<'a> {
         docs: Vec<String>,
         attrs: Vec<OpaqueAttr>,
         visibility: Visibility,
+        is_const: bool,
         is_async: bool,
         start: Span,
     ) -> Option<FunctionDecl> {
@@ -1406,6 +1510,7 @@ impl<'a> Parser<'a> {
             docs,
             attrs,
             visibility,
+            is_const,
             is_async,
             name,
             name_span,
@@ -1424,6 +1529,7 @@ impl<'a> Parser<'a> {
         docs: Vec<String>,
         attrs: Vec<OpaqueAttr>,
         visibility: Visibility,
+        is_const: bool,
         is_async: bool,
         start: Span,
     ) -> Option<SubDecl> {
@@ -1454,6 +1560,7 @@ impl<'a> Parser<'a> {
             docs,
             attrs,
             visibility,
+            is_const,
             is_async,
             name,
             name_span,
@@ -1725,6 +1832,7 @@ impl<'a> Parser<'a> {
                                 docs: item_docs,
                                 attrs: item_attrs,
                                 visibility: Visibility::Private,
+                                is_const: false,
                                 is_async,
                                 name: fn_name,
                                 name_span,
@@ -1775,6 +1883,7 @@ impl<'a> Parser<'a> {
                             docs: item_docs,
                             attrs: item_attrs,
                             visibility: Visibility::Private,
+                            is_const: false,
                             is_async,
                             name: sub_name,
                             name_span,
@@ -1860,17 +1969,27 @@ impl<'a> Parser<'a> {
             }
             let item_docs: Vec<String> = item_docs_spanned.into_iter().map(|(t, _)| t).collect();
 
+            let is_const = self.eat_kw(Keyword::Const).is_some();
             let is_async = self.eat_kw(Keyword::Async).is_some();
+            if is_const && is_async {
+                self.error(
+                    "VR1004",
+                    "`Const Async` methods are not supported",
+                    item_start.merge(self.prev_span()),
+                );
+                self.sync_line();
+                continue;
+            }
             if self.at_kw(Keyword::Function) {
-                if let Some(f) =
-                    self.parse_function(item_docs, item_attrs, visibility, is_async, item_start)
-                {
+                if let Some(f) = self.parse_function(
+                    item_docs, item_attrs, visibility, is_const, is_async, item_start,
+                ) {
                     items.push(ImplItem::Function(f));
                 }
             } else if self.at_kw(Keyword::Sub) {
-                if let Some(s) =
-                    self.parse_sub(item_docs, item_attrs, visibility, is_async, item_start)
-                {
+                if let Some(s) = self.parse_sub(
+                    item_docs, item_attrs, visibility, is_const, is_async, item_start,
+                ) {
                     items.push(ImplItem::Sub(s));
                 }
             } else {
@@ -2026,6 +2145,25 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
+            TokenKind::Keyword(Keyword::Use) => self
+                .parse_use(Visibility::Private, self.peek_span())
+                .map(Stmt::Use),
+            TokenKind::Keyword(Keyword::Const) => self
+                .parse_const(
+                    Vec::new(),
+                    Vec::new(),
+                    Visibility::Private,
+                    self.peek_span(),
+                )
+                .map(Stmt::Const),
+            TokenKind::Keyword(Keyword::Static) => self
+                .parse_static(
+                    Vec::new(),
+                    Vec::new(),
+                    Visibility::Private,
+                    self.peek_span(),
+                )
+                .map(Stmt::Static),
             TokenKind::Keyword(Keyword::Dim) => self.parse_dim().map(Stmt::Dim),
             TokenKind::Keyword(Keyword::Using) => self.parse_using().map(Stmt::Using),
             TokenKind::Keyword(Keyword::Return) => self.parse_return(),
@@ -2058,7 +2196,7 @@ impl<'a> Parser<'a> {
         let pattern = self.parse_pattern()?;
         let ty = if self.eat(&TokenKind::Colon).is_some() {
             self.skip_newlines();
-            Some(self.parse_type()?)
+            Some(self.parse_type_before_eq()?)
         } else {
             None
         };
@@ -2588,7 +2726,25 @@ impl<'a> Parser<'a> {
         if !self.enter_depth(self.peek_span()) {
             return None;
         }
-        let res = self.parse_type_inner(true, false, false);
+        let res = self.parse_type_inner(true, false, false, false, false);
+        self.exit_depth();
+        res
+    }
+
+    fn parse_type_before_eq(&mut self) -> Option<TypeExpr> {
+        if !self.enter_depth(self.peek_span()) {
+            return None;
+        }
+        let res = self.parse_type_inner(true, false, false, false, true);
+        self.exit_depth();
+        res
+    }
+
+    fn parse_trait_bound_type(&mut self, eq_terminates: bool) -> Option<TypeExpr> {
+        if !self.enter_depth(self.peek_span()) {
+            return None;
+        }
+        let res = self.parse_type_inner(true, false, false, true, eq_terminates);
         self.exit_depth();
         res
     }
@@ -2597,16 +2753,46 @@ impl<'a> Parser<'a> {
         if !self.enter_depth(self.peek_span()) {
             return None;
         }
-        let res = self.parse_type_inner(true, false, true);
+        let res = self.parse_type_inner(true, false, true, false, false);
         self.exit_depth();
         res
     }
 
     fn parse_type_arg(&mut self) -> Option<TypeExpr> {
+        self.parse_type_arg_with_flags(false, false)
+    }
+
+    fn parse_type_arg_with_flags(
+        &mut self,
+        allow_assoc_binding: bool,
+        eq_terminates: bool,
+    ) -> Option<TypeExpr> {
         if !self.enter_depth(self.peek_span()) {
             return None;
         }
-        let res = self.parse_type_inner(false, false, false);
+        let start = self.peek_span();
+        if allow_assoc_binding
+            && !eq_terminates
+            && matches!(
+                self.peek(),
+                TokenKind::Ident(_) | TokenKind::EscapedIdent(_)
+            )
+            && *self.peek_at(1) == TokenKind::Eq
+        {
+            let (name, _) = self.expect_ident("associated type binding")?;
+            self.bump(); // `=`
+            self.skip_newlines();
+            let ty = self.parse_type_inner(false, false, false, false, false);
+            self.exit_depth();
+            let ty = ty?;
+            let end = self.prev_span();
+            return Some(TypeExpr::AssocBinding {
+                name,
+                ty: Box::new(ty),
+                span: start.merge(end),
+            });
+        }
+        let res = self.parse_type_inner(false, false, false, false, eq_terminates);
         self.exit_depth();
         res
     }
@@ -2615,70 +2801,39 @@ impl<'a> Parser<'a> {
         if !self.enter_depth(self.peek_span()) {
             return None;
         }
-        let res = self.parse_type_inner(false, true, false);
+        let res = self.parse_type_inner(false, true, false, false, false);
         self.exit_depth();
         res
     }
 
     fn parse_array_length(&mut self) -> Option<ArrayLength> {
         let start = self.peek_span();
-        if let TokenKind::IntLit(raw) = self.peek().clone() {
-            let sp = self.bump().span;
-            self.skip_newlines();
-            if *self.peek() != TokenKind::RBracket {
-                self.error(
-                    "VR1004",
-                    "array length must be an integer literal or simple constant path",
-                    self.peek_span(),
-                );
-                return None;
-            }
-            return Some(ArrayLength::IntegerLit { raw, span: sp });
-        }
-        let roots = self.parse_path_roots().ok()?;
-        let (first, first_span) =
-            if roots.is_empty() && *self.peek() == TokenKind::Keyword(Keyword::SelfType) {
-                (String::from("Self"), self.bump().span)
-            } else {
-                self.expect_ident("array length")?
-            };
-        let mut segments = vec![(first.clone(), first_span)];
-        let mut end = first_span;
-        while self.eat(&TokenKind::ColonColon).is_some() {
-            let (seg, seg_span) = self.expect_ident("array length path segment")?;
-            segments.push((seg, seg_span));
-            end = seg_span;
-        }
-        self.skip_newlines();
-        if *self.peek() != TokenKind::RBracket {
-            self.error(
-                "VR1004",
-                "array length must be an integer literal or simple constant path",
-                self.peek_span(),
-            );
-            return None;
-        }
+        let expr = self.parse_expr()?;
+        let end = self.prev_span();
         let full_span = start.merge(end);
-        let expr = if roots.is_empty() && segments.len() == 1 {
-            Expr::Ident {
-                name: first,
-                span: first_span,
-            }
-        } else {
-            Expr::Path {
-                roots,
-                segments,
-                turbofish: Vec::new(),
-                span: full_span,
-            }
-        };
-        Some(ArrayLength::Path {
+        self.skip_newlines();
+        if let Expr::Literal { raw, span } = &expr
+            && raw.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        {
+            return Some(ArrayLength::IntegerLit {
+                raw: raw.clone(),
+                span: *span,
+            });
+        }
+        Some(ArrayLength::Expr {
             expr: Box::new(expr),
             span: full_span,
         })
     }
 
-    fn parse_impl_trait_type(&mut self, start: Span) -> Option<TypeExpr> {
+    fn parse_trait_object_or_impl_bounds(
+        &mut self,
+        start: Span,
+        is_dyn: bool,
+        allow_multi_of: bool,
+        eq_terminates: bool,
+    ) -> Option<TypeExpr> {
+        let label = if is_dyn { "Dyn" } else { "Impl" };
         let mut bounds = Vec::new();
         let mut seen_lifetimes = BTreeSet::new();
 
@@ -2688,7 +2843,7 @@ impl<'a> Parser<'a> {
                 TokenKind::Plus => {
                     self.error(
                         "VR1004",
-                        "unexpected leading `+` in `Impl` trait bounds",
+                        format!("unexpected leading `+` in `{label}` trait bounds"),
                         bound_start,
                     );
                     return None;
@@ -2696,7 +2851,9 @@ impl<'a> Parser<'a> {
                 TokenKind::Keyword(Keyword::For) => {
                     self.error(
                         "VR1004",
-                        "higher-ranked trait bounds (`For ...`) are not supported in `Impl` trait types",
+                        format!(
+                            "higher-ranked trait bounds (`For ...`) are not supported in `{label}` trait types"
+                        ),
                         bound_start,
                     );
                     return None;
@@ -2704,15 +2861,15 @@ impl<'a> Parser<'a> {
                 TokenKind::Question => {
                     self.error(
                         "VR1004",
-                        "relaxed trait bounds (`?Trait`) are not supported in `Impl` trait types",
+                        format!("relaxed trait bounds (`?Trait`) are not supported in `{label}` trait types"),
                         bound_start,
                     );
                     return None;
                 }
-                TokenKind::Ident(s) if s == "dyn" => {
+                TokenKind::Keyword(Keyword::Dyn) => {
                     self.error(
                         "VR1004",
-                        "`dyn` trait objects are not supported in `Impl` trait types",
+                        format!("nested `Dyn` is not supported in `{label}` trait types"),
                         bound_start,
                     );
                     return None;
@@ -2722,7 +2879,9 @@ impl<'a> Parser<'a> {
                     if let Some(us_span) = self.eat(&TokenKind::Underscore) {
                         self.error(
                             "VR1004",
-                            "anonymous `Lifetime _` is not supported in `Impl` trait bounds",
+                            format!(
+                                "anonymous `Lifetime _` is not supported in `{label}` trait bounds"
+                            ),
                             bound_start.merge(us_span),
                         );
                         return None;
@@ -2733,7 +2892,7 @@ impl<'a> Parser<'a> {
                         self.error(
                             "VR1004",
                             format!(
-                                "duplicate lifetime bound `Lifetime {name}` in `Impl` trait type"
+                                "duplicate lifetime bound `Lifetime {name}` in `{label}` trait type"
                             ),
                             bspan,
                         );
@@ -2763,7 +2922,13 @@ impl<'a> Parser<'a> {
                     let rp = self.expect_token(&TokenKind::RParen, ")")?;
                     let mut end = rp;
                     let return_type = if self.eat_kw(Keyword::Returns).is_some() {
-                        let rt = self.parse_type()?;
+                        let rt = self.parse_type_inner(
+                            allow_multi_of,
+                            false,
+                            false,
+                            false,
+                            eq_terminates,
+                        )?;
                         end = self.prev_span();
                         Some(Box::new(rt))
                     } else {
@@ -2777,11 +2942,12 @@ impl<'a> Parser<'a> {
                     });
                 }
                 _ => {
-                    let ty = self.parse_type_inner(true, false, false)?;
+                    let ty =
+                        self.parse_type_inner(allow_multi_of, false, false, true, eq_terminates)?;
                     if !matches!(ty, TypeExpr::Path { .. }) {
                         self.error(
                             "VR1004",
-                            "expected trait path bound in `Impl` trait type",
+                            format!("expected trait path bound in `{label}` trait type"),
                             bound_start,
                         );
                         return None;
@@ -2814,7 +2980,7 @@ impl<'a> Parser<'a> {
                 ) {
                     self.error(
                         "VR1004",
-                        "trailing `+` in `Impl` trait bounds is not allowed",
+                        format!("trailing `+` in `{label}` trait bounds is not allowed"),
                         self.prev_span(),
                     );
                     return None;
@@ -2830,17 +2996,24 @@ impl<'a> Parser<'a> {
         {
             self.error(
                 "VR1004",
-                "`Impl` trait type requires at least one trait bound",
+                format!("`{label}` trait type requires at least one trait bound"),
                 start.merge(self.prev_span()),
             );
             return None;
         }
 
         let end = self.prev_span();
-        Some(TypeExpr::ImplTrait {
-            bounds,
-            span: start.merge(end),
-        })
+        if is_dyn {
+            Some(TypeExpr::DynTrait {
+                bounds,
+                span: start.merge(end),
+            })
+        } else {
+            Some(TypeExpr::ImplTrait {
+                bounds,
+                span: start.merge(end),
+            })
+        }
     }
 
     fn parse_type_inner(
@@ -2848,8 +3021,25 @@ impl<'a> Parser<'a> {
         allow_multi_of: bool,
         allow_lt_termination: bool,
         allow_impl_trait: bool,
+        allow_assoc_binding: bool,
+        eq_terminates: bool,
     ) -> Option<TypeExpr> {
         let start = self.peek_span();
+
+        // Never type: `!`
+        if let Some(bang_span) = self.eat(&TokenKind::Bang) {
+            return Some(TypeExpr::Never { span: bang_span });
+        }
+
+        // Trait object: `Dyn Trait [+ ...]` (allowed in any type position)
+        if self.eat_kw(Keyword::Dyn).is_some() {
+            return self.parse_trait_object_or_impl_bounds(
+                start,
+                true,
+                allow_multi_of,
+                eq_terminates,
+            );
+        }
 
         // Argument/return-position `Impl Trait` type
         if self.eat_kw(Keyword::Impl).is_some() {
@@ -2861,7 +3051,12 @@ impl<'a> Parser<'a> {
                 );
                 return None;
             }
-            return self.parse_impl_trait_type(start);
+            return self.parse_trait_object_or_impl_bounds(
+                start,
+                false,
+                allow_multi_of,
+                eq_terminates,
+            );
         }
 
         if matches!(self.peek(), TokenKind::Label(_)) {
@@ -2908,11 +3103,15 @@ impl<'a> Parser<'a> {
             };
             let is_mutable = self.eat_kw(Keyword::Mutable).is_some();
             let inner = if allow_multi_of {
-                self.parse_type()?
+                if eq_terminates {
+                    self.parse_type_before_eq()?
+                } else {
+                    self.parse_type()?
+                }
             } else if allow_lt_termination {
                 self.parse_cast_type()?
             } else {
-                self.parse_type_arg()?
+                self.parse_type_arg_with_flags(false, eq_terminates)?
             };
             let end = self.prev_span();
             return Some(TypeExpr::Borrow {
@@ -2935,7 +3134,9 @@ impl<'a> Parser<'a> {
                     span: start.merge(rp),
                 });
             }
-            let first = if allow_multi_of || *self.peek() == TokenKind::LParen {
+            let first = if allow_assoc_binding {
+                self.parse_trait_bound_type(false)?
+            } else if allow_multi_of || *self.peek() == TokenKind::LParen {
                 self.parse_type_arg()?
             } else {
                 self.parse_type()?
@@ -3033,7 +3234,7 @@ impl<'a> Parser<'a> {
             let first_arg = if allow_lt_termination {
                 self.parse_cast_type()?
             } else {
-                self.parse_type_arg()?
+                self.parse_type_arg_with_flags(allow_assoc_binding, eq_terminates)?
             };
             end = self.prev_span();
             args.push(first_arg);
@@ -3042,7 +3243,8 @@ impl<'a> Parser<'a> {
                 while *self.peek() == TokenKind::Comma && !self.comma_stops_of_list() {
                     self.bump(); // ','
                     self.skip_newlines();
-                    let next_arg = self.parse_type_arg()?;
+                    let next_arg =
+                        self.parse_type_arg_with_flags(allow_assoc_binding, eq_terminates)?;
                     end = self.prev_span();
                     args.push(next_arg);
                 }
@@ -3286,7 +3488,9 @@ impl<'a> Parser<'a> {
                 self.skip_newlines();
                 let mut elems = Vec::new();
                 while !matches!(self.peek(), TokenKind::RParen | TokenKind::Eof) {
-                    if let Some(p) = self.parse_pattern() {
+                    if let Some(dd_span) = self.eat(&TokenKind::DotDot) {
+                        elems.push(Pattern::Rest { span: dd_span });
+                    } else if let Some(p) = self.parse_pattern() {
                         elems.push(p);
                     } else {
                         break;
@@ -3346,7 +3550,9 @@ impl<'a> Parser<'a> {
                     self.skip_newlines();
                     let mut elems = Vec::new();
                     while !matches!(self.peek(), TokenKind::RParen | TokenKind::Eof) {
-                        if let Some(p) = self.parse_pattern() {
+                        if let Some(dd_span) = self.eat(&TokenKind::DotDot) {
+                            elems.push(Pattern::Rest { span: dd_span });
+                        } else if let Some(p) = self.parse_pattern() {
                             elems.push(p);
                         } else {
                             break;
@@ -4729,9 +4935,8 @@ End Function
         // Fail-closed Wave 2 syntax checks:
         for bad in [
             "Static Mutable BAD: i32 = 1\n",
-            "Const Function bad() Returns i32\n    Return 1\nEnd Function\n",
+            "Const Async Function bad() Returns i32\n    Return 1\nEnd Function\n",
             "Function bad Of Lifetime _(x: Borrow Lifetime _ i32) Returns i32\n    Return *x\nEnd Function\n",
-            "Static BAD: [u8; 1 + 2] = [0; 3]\n",
             "Sub bad(x: i32)\n    Match x\n        Case _ => Return\n    End Match\nEnd Sub\n",
         ] {
             let res = parse(bad);
@@ -4970,5 +5175,103 @@ End Function
                 "expected parser diagnostic for:\n{bad}"
             );
         }
+    }
+
+    #[test]
+    fn parses_wave4c_features_and_rejects_invalid_forms() {
+        let src = "\
+Const BITS: usize = 3
+Public Type Callback = Box Of Dyn FnMut(Borrow Lifetime static str, i32) Returns i32
+Public Type Bounded Of T Where T Implements Clone = Vec Of T
+
+Public Const Function shift_len() Returns usize
+    Return 1 << BITS
+End Function
+
+Public Const Sub noop()
+End Sub
+
+Function diverge() Returns !
+    panic!(\"never\")
+End Function
+
+Function iter_sum Of T(items: Impl IntoIterator Of Item = T, cb: Option Of Borrow Mutable Dyn FnMut(i32)) Returns [u8; 1 << BITS] Where T Implements Clone
+    Use std::vec::Vec As V
+    Const STEP: usize = 1
+    Static TAG: Borrow Lifetime static str = \"ok\"
+    Dim _ = (V::new(), STEP, TAG, items, cb)
+    Dim (first, ..) = (1, 2, 3)
+    Dim _ = first
+    Return [0; 1 << BITS]
+End Function
+
+Public Module inline_mod Block
+    Public Function ping() Returns i32
+        Return 1
+    End Function
+End Module
+";
+        let out = parse(src);
+        assert!(
+            out.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            out.diagnostics
+        );
+
+        for bad in [
+            // Const Async Function rejected
+            "Const Async Function bad() Returns i32\n    Return 1\nEnd Function\n",
+            // Angle brackets in inline generic bounds remain banned in .vr
+            "Function bad<T: Clone>(x: T) Returns T\n    Return x\nEnd Function\n",
+            // Bare Dyn without trait bound rejected
+            "Type Bad = Dyn Lifetime static\n",
+        ] {
+            let res = parse(bad);
+            assert!(
+                !res.diagnostics.is_empty(),
+                "expected parser diagnostic for:\n{bad}"
+            );
+        }
+
+        // Deeply nested inline modules must hit recursion depth limit cleanly (R1 #1)
+        let mut deep_mods = String::new();
+        for i in 0..80 {
+            deep_mods.push_str(&format!("Module m{i} Block\n"));
+        }
+        for _ in 0..80 {
+            deep_mods.push_str("End Module\n");
+        }
+        let deep_res = parse(&deep_mods);
+        assert!(
+            deep_res
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("VR1001")),
+            "expected recursion depth diagnostic for deeply nested modules, got: {:?}",
+            deep_res.diagnostics
+        );
+
+        // TupleVariant rest patterns (R1 #4 / R2 #1)
+        let rest_src = "\
+Sub check_rest(e: E, p: crate::Pair, o: Option Of i32)
+    Match e
+        Case E::V(a, ..)
+            Dim _ = a
+    End Match
+    Match p
+        Case crate::Pair::Two(a, ..)
+            Dim _ = a
+    End Match
+    If Let Some(..) = o Then
+        Dim _ = 1
+    End If
+End Sub
+";
+        let rest_out = parse(rest_src);
+        assert!(
+            rest_out.diagnostics.is_empty(),
+            "unexpected diagnostics on TupleVariant rest patterns: {:?}",
+            rest_out.diagnostics
+        );
     }
 }

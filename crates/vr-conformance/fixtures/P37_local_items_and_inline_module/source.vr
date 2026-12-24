@@ -1,0 +1,24 @@
+Module inner Block
+    Public Enum Kind
+        Alpha
+        Beta
+    End Enum
+
+    Public Function label(k: Kind) Returns Borrow Lifetime static str
+        Return Match k
+            Case Kind::Alpha => "alpha"
+            Case Kind::Beta => "beta"
+        End Match
+    End Function
+End Module
+
+Sub main()
+    Use inner::Kind As K
+    Const OFFSET: usize = 4
+    Static TAG: Borrow Lifetime static str = "ok"
+    Dim res = Block
+        Const STEP: usize = 2
+        Yield OFFSET + STEP
+    End Block
+    println!("{} {} {} {}", TAG, inner::label(K::Alpha), inner::label(K::Beta), res)
+End Sub

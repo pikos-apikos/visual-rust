@@ -168,6 +168,9 @@ fn check_no_opaque_if_branch(branch: &IfBranch, file: &str) -> Result<(), String
 fn check_no_opaque_stmts(stmts: &[Stmt], file: &str) -> Result<(), String> {
     for stmt in stmts {
         match stmt {
+            Stmt::Use(_) => {}
+            Stmt::Const(c) => check_no_opaque_expr(&c.value, file)?,
+            Stmt::Static(s) => check_no_opaque_expr(&s.value, file)?,
             Stmt::Dim(d) => {
                 if let Some(v) = &d.value {
                     check_no_opaque_expr(v, file)?;
@@ -246,152 +249,167 @@ fn check_no_opaque_module(module: &AstModule, file: &str) -> Result<(), String> 
         ));
     }
     for item in &module.items {
-        match item {
-            Item::OpaqueMacro(mac) => {
-                return Err(format!(
+        check_no_opaque_item(item, file)?;
+    }
+    Ok(())
+}
+
+fn check_no_opaque_item(item: &Item, file: &str) -> Result<(), String> {
+    match item {
+        Item::OpaqueMacro(mac) => {
+            return Err(format!(
                     "{file}: top-level opaque macro `{}` is forbidden in authoritative .vr pilot modules",
                     mac.path.join("::")
                 ));
-            }
-            Item::Module(m) => {
-                if !m.attrs.is_empty() {
-                    return Err(format!("{file}: OpaqueAttr forbidden on Module {}", m.name));
-                }
-            }
-            Item::Function(f) => {
-                if !f.attrs.is_empty() {
-                    return Err(format!(
-                        "{file}: OpaqueAttr forbidden on Function {}",
-                        f.name
-                    ));
-                }
-                check_no_opaque_stmts(&f.body, file)?;
-            }
-            Item::Sub(s) => {
-                if !s.attrs.is_empty() {
-                    return Err(format!("{file}: OpaqueAttr forbidden on Sub {}", s.name));
-                }
-                check_no_opaque_stmts(&s.body, file)?;
-            }
-            Item::Struct(st) => {
-                if !st.attrs.is_empty() {
-                    return Err(format!(
-                        "{file}: OpaqueAttr forbidden on Struct {}",
-                        st.name
-                    ));
-                }
-                for fld in &st.fields {
-                    if !fld.attrs.is_empty() {
-                        return Err(format!(
-                            "{file}: OpaqueAttr forbidden on field {}.{}",
-                            st.name, fld.name
-                        ));
-                    }
-                }
-            }
-            Item::Enum(en) => {
-                if !en.attrs.is_empty() {
-                    return Err(format!("{file}: OpaqueAttr forbidden on Enum {}", en.name));
-                }
-                for v in &en.variants {
-                    if !v.attrs.is_empty() {
-                        return Err(format!(
-                            "{file}: OpaqueAttr forbidden on variant {}::{}",
-                            en.name, v.name
-                        ));
-                    }
-                    if let VariantPayload::Struct(fields) = &v.payload {
-                        for fld in fields {
-                            if !fld.attrs.is_empty() {
-                                return Err(format!(
-                                    "{file}: OpaqueAttr forbidden on variant field {}::{}.{}",
-                                    en.name, v.name, fld.name
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-            Item::Trait(tr) => {
-                if !tr.attrs.is_empty() {
-                    return Err(format!("{file}: OpaqueAttr forbidden on Trait {}", tr.name));
-                }
-                for ti in &tr.items {
-                    match ti {
-                        TraitItem::Function(f) => {
-                            if !f.attrs.is_empty() {
-                                return Err(format!(
-                                    "{file}: OpaqueAttr forbidden in Trait {}",
-                                    tr.name
-                                ));
-                            }
-                            check_no_opaque_stmts(&f.body, file)?;
-                        }
-                        TraitItem::Sub(s) => {
-                            if !s.attrs.is_empty() {
-                                return Err(format!(
-                                    "{file}: OpaqueAttr forbidden in Trait {}",
-                                    tr.name
-                                ));
-                            }
-                            check_no_opaque_stmts(&s.body, file)?;
-                        }
-                        TraitItem::FunctionSig(s) => {
-                            if !s.attrs.is_empty() {
-                                return Err(format!(
-                                    "{file}: OpaqueAttr forbidden in Trait {}",
-                                    tr.name
-                                ));
-                            }
-                        }
-                        TraitItem::SubSig(s) => {
-                            if !s.attrs.is_empty() {
-                                return Err(format!(
-                                    "{file}: OpaqueAttr forbidden in Trait {}",
-                                    tr.name
-                                ));
-                            }
-                        }
-                        TraitItem::AssocType { .. } => {}
-                    }
-                }
-            }
-            Item::Impl(im) => {
-                if !im.attrs.is_empty() {
-                    return Err(format!("{file}: OpaqueAttr forbidden on Impl"));
-                }
-                for ii in &im.items {
-                    match ii {
-                        ImplItem::Function(f) => {
-                            if !f.attrs.is_empty() {
-                                return Err(format!("{file}: OpaqueAttr forbidden in Impl"));
-                            }
-                            check_no_opaque_stmts(&f.body, file)?;
-                        }
-                        ImplItem::Sub(s) => {
-                            if !s.attrs.is_empty() {
-                                return Err(format!("{file}: OpaqueAttr forbidden in Impl"));
-                            }
-                            check_no_opaque_stmts(&s.body, file)?;
-                        }
-                        ImplItem::AssocType { .. } => {}
-                    }
-                }
-            }
-            Item::Const(c) => {
-                if !c.attrs.is_empty() {
-                    return Err(format!("{file}: OpaqueAttr forbidden on Const {}", c.name));
-                }
-                check_no_opaque_expr(&c.value, file)?;
-            }
-            Item::Static(s) => {
-                if !s.attrs.is_empty() {
-                    return Err(format!("{file}: OpaqueAttr forbidden on Static {}", s.name));
-                }
-                check_no_opaque_expr(&s.value, file)?;
-            }
-            Item::Use(_) => {}
         }
+        Item::Module(m) => {
+            if !m.attrs.is_empty() {
+                return Err(format!("{file}: OpaqueAttr forbidden on Module {}", m.name));
+            }
+            if let Some(sub_items) = &m.items {
+                for sub in sub_items {
+                    check_no_opaque_item(sub, file)?;
+                }
+            }
+        }
+        Item::TypeAlias(t) => {
+            if !t.attrs.is_empty() {
+                return Err(format!("{file}: OpaqueAttr forbidden on Type {}", t.name));
+            }
+        }
+        Item::Function(f) => {
+            if !f.attrs.is_empty() {
+                return Err(format!(
+                    "{file}: OpaqueAttr forbidden on Function {}",
+                    f.name
+                ));
+            }
+            check_no_opaque_stmts(&f.body, file)?;
+        }
+        Item::Sub(s) => {
+            if !s.attrs.is_empty() {
+                return Err(format!("{file}: OpaqueAttr forbidden on Sub {}", s.name));
+            }
+            check_no_opaque_stmts(&s.body, file)?;
+        }
+        Item::Struct(st) => {
+            if !st.attrs.is_empty() {
+                return Err(format!(
+                    "{file}: OpaqueAttr forbidden on Struct {}",
+                    st.name
+                ));
+            }
+            for fld in &st.fields {
+                if !fld.attrs.is_empty() {
+                    return Err(format!(
+                        "{file}: OpaqueAttr forbidden on field {}.{}",
+                        st.name, fld.name
+                    ));
+                }
+            }
+        }
+        Item::Enum(en) => {
+            if !en.attrs.is_empty() {
+                return Err(format!("{file}: OpaqueAttr forbidden on Enum {}", en.name));
+            }
+            for v in &en.variants {
+                if !v.attrs.is_empty() {
+                    return Err(format!(
+                        "{file}: OpaqueAttr forbidden on variant {}::{}",
+                        en.name, v.name
+                    ));
+                }
+                if let VariantPayload::Struct(fields) = &v.payload {
+                    for fld in fields {
+                        if !fld.attrs.is_empty() {
+                            return Err(format!(
+                                "{file}: OpaqueAttr forbidden on variant field {}::{}.{}",
+                                en.name, v.name, fld.name
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Item::Trait(tr) => {
+            if !tr.attrs.is_empty() {
+                return Err(format!("{file}: OpaqueAttr forbidden on Trait {}", tr.name));
+            }
+            for ti in &tr.items {
+                match ti {
+                    TraitItem::Function(f) => {
+                        if !f.attrs.is_empty() {
+                            return Err(format!(
+                                "{file}: OpaqueAttr forbidden in Trait {}",
+                                tr.name
+                            ));
+                        }
+                        check_no_opaque_stmts(&f.body, file)?;
+                    }
+                    TraitItem::Sub(s) => {
+                        if !s.attrs.is_empty() {
+                            return Err(format!(
+                                "{file}: OpaqueAttr forbidden in Trait {}",
+                                tr.name
+                            ));
+                        }
+                        check_no_opaque_stmts(&s.body, file)?;
+                    }
+                    TraitItem::FunctionSig(s) => {
+                        if !s.attrs.is_empty() {
+                            return Err(format!(
+                                "{file}: OpaqueAttr forbidden in Trait {}",
+                                tr.name
+                            ));
+                        }
+                    }
+                    TraitItem::SubSig(s) => {
+                        if !s.attrs.is_empty() {
+                            return Err(format!(
+                                "{file}: OpaqueAttr forbidden in Trait {}",
+                                tr.name
+                            ));
+                        }
+                    }
+                    TraitItem::AssocType { .. } => {}
+                }
+            }
+        }
+        Item::Impl(im) => {
+            if !im.attrs.is_empty() {
+                return Err(format!("{file}: OpaqueAttr forbidden on Impl"));
+            }
+            for ii in &im.items {
+                match ii {
+                    ImplItem::Function(f) => {
+                        if !f.attrs.is_empty() {
+                            return Err(format!("{file}: OpaqueAttr forbidden in Impl"));
+                        }
+                        check_no_opaque_stmts(&f.body, file)?;
+                    }
+                    ImplItem::Sub(s) => {
+                        if !s.attrs.is_empty() {
+                            return Err(format!("{file}: OpaqueAttr forbidden in Impl"));
+                        }
+                        check_no_opaque_stmts(&s.body, file)?;
+                    }
+                    ImplItem::AssocType { .. } => {}
+                }
+            }
+        }
+        Item::Const(c) => {
+            if !c.attrs.is_empty() {
+                return Err(format!("{file}: OpaqueAttr forbidden on Const {}", c.name));
+            }
+            check_no_opaque_expr(&c.value, file)?;
+        }
+        Item::Static(s) => {
+            if !s.attrs.is_empty() {
+                return Err(format!("{file}: OpaqueAttr forbidden on Static {}", s.name));
+            }
+            check_no_opaque_expr(&s.value, file)?;
+        }
+        Item::Use(_) => {}
     }
     Ok(())
 }

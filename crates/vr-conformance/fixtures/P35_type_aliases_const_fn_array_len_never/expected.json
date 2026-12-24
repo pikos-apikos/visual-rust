@@ -1,0 +1,8 @@
+{
+  "id": "P35",
+  "category": "C02_generics_lifetimes_traits",
+  "description": "Top-level Type aliases, Const Function/Sub, const expr array lengths, never type, and tuple rest pattern",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}

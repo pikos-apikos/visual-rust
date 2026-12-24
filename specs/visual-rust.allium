@@ -120,6 +120,15 @@ contract DeterministicTranspiler {
         -- round-trip deterministically while keeping value-position loop expressions and
         -- non-identifier uninitialized Dim bindings fail-closed.
 
+    @invariant Wave4cSyntaxFidelity
+        -- Top-level Type aliases, Const Function and Const Sub items, constant arithmetic and
+        -- shift array length expressions, Dyn trait objects, the never type (!), Rust inline
+        -- generic bounds normalized to Where clauses on unlower, function-local Use/Const/Static
+        -- statements, inline Module blocks, associated-type bindings in trait bounds, and tuple
+        -- rest patterns round-trip deterministically while keeping function-local mod blocks,
+        -- higher-ranked dyn/generic bounds (for<...>), relaxed bounds (?Trait), and const
+        -- async/unsafe/extern functions fail-closed.
+
     @invariant ZeroRuntimeSemantics
         -- Lowered Rust uses native rustc borrow checking with no custom runtime.
 }

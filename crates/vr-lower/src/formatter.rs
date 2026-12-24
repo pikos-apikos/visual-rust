@@ -3,8 +3,8 @@ use vr_syntax::{
     ClosureParam, Condition, ConditionTerm, ConstDecl, Expr, FunctionDecl, FunctionSig,
     GenericParam, GenericParams, IfBranch, IfExpr, ImplBound, ImplItem, Item, MacroDelim,
     MatchStmt, ModuleDecl, OpaqueAttr, OpaqueMacro, Param, PathRootKind, Pattern, SelfKind,
-    StaticDecl, Stmt, SubDecl, SubSig, TraitItem, TypeExpr, UnaryOp, UseDecl, UsePath, UseTree,
-    VariantPayload, Visibility, WhereClause, WherePredicate, canonical_vr_ident,
+    StaticDecl, Stmt, SubDecl, SubSig, TraitItem, TypeAliasDecl, TypeExpr, UnaryOp, UseDecl,
+    UsePath, UseTree, VariantPayload, Visibility, WhereClause, WherePredicate, canonical_vr_ident,
 };
 
 use crate::lowerer::{
@@ -177,6 +177,14 @@ impl VrFmt {
     }
 
     fn format_where(&mut self, wc: &WhereClause) {
+        self.format_where_inner(wc, false);
+    }
+
+    fn format_where_before_eq(&mut self, wc: &WhereClause) {
+        self.format_where_inner(wc, true);
+    }
+
+    fn format_where_inner(&mut self, wc: &WhereClause, eq_terminates: bool) {
         self.out.push_str(" Where ");
         for (i, pred) in wc.predicates.iter().enumerate() {
             if i > 0 {
@@ -190,7 +198,13 @@ impl VrFmt {
                         if bi > 0 {
                             self.out.push_str(" + ");
                         }
-                        self.format_type(bound);
+                        if eq_terminates && Self::type_contains_assoc_binding(bound) {
+                            self.out.push('(');
+                            self.format_type(bound);
+                            self.out.push(')');
+                        } else {
+                            self.format_type(bound);
+                        }
                     }
                 }
                 WherePredicate::TypeOutlives {
@@ -248,37 +262,80 @@ impl VrFmt {
         }
     }
 
-    fn format_module_decl(&mut self, m: &ModuleDecl) {
-        self.format_docs(&m.docs, 0);
+    fn format_module_decl(&mut self, m: &ModuleDecl, indent: usize) {
+        self.format_docs(&m.docs, indent);
         for attr in &m.attrs {
-            self.format_attr(attr, 0);
+            self.format_attr(attr, indent);
             self.out.push('\n');
         }
+        self.push_indent(indent);
         self.format_visibility(&m.visibility);
         self.out.push_str("Module ");
         self.push_ident(&m.name);
+        if let Some(items) = &m.items {
+            self.out.push_str(" Block\n");
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    self.out.push('\n');
+                }
+                self.format_item_indented(item, indent + 1);
+            }
+            self.push_indent(indent);
+            self.out.push_str("End Module\n");
+        } else {
+            self.out.push('\n');
+        }
+    }
+
+    fn format_type_alias(&mut self, t: &TypeAliasDecl, indent: usize) {
+        let saved = self.push_generics_scope(t.generics.as_ref());
+        self.format_docs(&t.docs, indent);
+        for attr in &t.attrs {
+            self.format_attr(attr, indent);
+            self.out.push('\n');
+        }
+        self.push_indent(indent);
+        self.format_visibility(&t.visibility);
+        self.out.push_str("Type ");
+        self.push_ident(&t.name);
+        if let Some(g) = &t.generics {
+            self.format_generics(g);
+        }
+        if let Some(w) = &t.where_clause {
+            self.format_where_before_eq(w);
+        }
+        self.out.push_str(" = ");
+        self.format_type(&t.ty);
         self.out.push('\n');
+        self.pop_generics_scope(saved);
     }
 
     fn format_item(&mut self, item: &Item) {
+        self.format_item_indented(item, 0);
+    }
+
+    fn format_item_indented(&mut self, item: &Item, indent: usize) {
         match item {
-            Item::Use(u) => self.format_use(u),
-            Item::Module(m) => self.format_module_decl(m),
-            Item::Const(c) => self.format_const(c),
-            Item::Static(s) => self.format_static(s),
-            Item::Function(f) => self.format_function(f, 0),
-            Item::Sub(s) => self.format_sub(s, 0),
+            Item::Use(u) => self.format_use(u, indent),
+            Item::Module(m) => self.format_module_decl(m, indent),
+            Item::TypeAlias(t) => self.format_type_alias(t, indent),
+            Item::Const(c) => self.format_const(c, indent),
+            Item::Static(s) => self.format_static(s, indent),
+            Item::Function(f) => self.format_function(f, indent),
+            Item::Sub(s) => self.format_sub(s, indent),
             Item::OpaqueMacro(m) => {
+                self.push_indent(indent);
                 self.format_macro(m);
                 self.out.push('\n');
             }
             Item::Struct(st) => {
                 let saved = self.push_generics_scope(st.generics.as_ref());
-                self.format_docs(&st.docs, 0);
+                self.format_docs(&st.docs, indent);
                 for attr in &st.attrs {
-                    self.format_attr(attr, 0);
+                    self.format_attr(attr, indent);
                     self.out.push('\n');
                 }
+                self.push_indent(indent);
                 self.format_visibility(&st.visibility);
                 self.out.push_str("Struct ");
                 self.push_ident(&st.name);
@@ -290,28 +347,30 @@ impl VrFmt {
                 }
                 self.out.push('\n');
                 for f in &st.fields {
-                    self.format_spanned_docs(&f.docs, 1);
+                    self.format_spanned_docs(&f.docs, indent + 1);
                     for attr in &f.attrs {
-                        self.format_attr(attr, 1);
+                        self.format_attr(attr, indent + 1);
                         self.out.push('\n');
                     }
-                    self.push_indent(1);
+                    self.push_indent(indent + 1);
                     self.format_visibility(&f.visibility);
                     self.push_ident(&f.name);
                     self.out.push_str(": ");
                     self.format_type(&f.ty);
                     self.out.push('\n');
                 }
+                self.push_indent(indent);
                 self.out.push_str("End Struct\n");
                 self.pop_generics_scope(saved);
             }
             Item::Enum(en) => {
                 let saved = self.push_generics_scope(en.generics.as_ref());
-                self.format_docs(&en.docs, 0);
+                self.format_docs(&en.docs, indent);
                 for attr in &en.attrs {
-                    self.format_attr(attr, 0);
+                    self.format_attr(attr, indent);
                     self.out.push('\n');
                 }
+                self.push_indent(indent);
                 self.format_visibility(&en.visibility);
                 self.out.push_str("Enum ");
                 self.push_ident(&en.name);
@@ -323,12 +382,12 @@ impl VrFmt {
                 }
                 self.out.push('\n');
                 for v in &en.variants {
-                    self.format_spanned_docs(&v.docs, 1);
+                    self.format_spanned_docs(&v.docs, indent + 1);
                     for attr in &v.attrs {
-                        self.format_attr(attr, 1);
+                        self.format_attr(attr, indent + 1);
                         self.out.push('\n');
                     }
-                    self.push_indent(1);
+                    self.push_indent(indent + 1);
                     self.push_ident(&v.name);
                     match &v.payload {
                         VariantPayload::Unit => {}
@@ -357,16 +416,18 @@ impl VrFmt {
                     }
                     self.out.push('\n');
                 }
+                self.push_indent(indent);
                 self.out.push_str("End Enum\n");
                 self.pop_generics_scope(saved);
             }
             Item::Trait(tr) => {
                 let saved = self.push_generics_scope(tr.generics.as_ref());
-                self.format_docs(&tr.docs, 0);
+                self.format_docs(&tr.docs, indent);
                 for attr in &tr.attrs {
-                    self.format_attr(attr, 0);
+                    self.format_attr(attr, indent);
                     self.out.push('\n');
                 }
+                self.push_indent(indent);
                 self.format_visibility(&tr.visibility);
                 self.out.push_str("Trait ");
                 self.push_ident(&tr.name);
@@ -380,28 +441,30 @@ impl VrFmt {
                 for trait_item in &tr.items {
                     match trait_item {
                         TraitItem::AssocType { docs, name, .. } => {
-                            self.format_spanned_docs(docs, 1);
-                            self.push_indent(1);
+                            self.format_spanned_docs(docs, indent + 1);
+                            self.push_indent(indent + 1);
                             self.out.push_str("Type ");
                             self.push_ident(name);
                             self.out.push('\n');
                         }
-                        TraitItem::FunctionSig(sig) => self.format_function_sig(sig, 1),
-                        TraitItem::SubSig(sig) => self.format_sub_sig(sig, 1),
-                        TraitItem::Function(f) => self.format_function(f, 1),
-                        TraitItem::Sub(s) => self.format_sub(s, 1),
+                        TraitItem::FunctionSig(sig) => self.format_function_sig(sig, indent + 1),
+                        TraitItem::SubSig(sig) => self.format_sub_sig(sig, indent + 1),
+                        TraitItem::Function(f) => self.format_function(f, indent + 1),
+                        TraitItem::Sub(s) => self.format_sub(s, indent + 1),
                     }
                 }
+                self.push_indent(indent);
                 self.out.push_str("End Trait\n");
                 self.pop_generics_scope(saved);
             }
             Item::Impl(im) => {
                 let saved = self.push_generics_scope(im.generics.as_ref());
-                self.format_docs(&im.docs, 0);
+                self.format_docs(&im.docs, indent);
                 for attr in &im.attrs {
-                    self.format_attr(attr, 0);
+                    self.format_attr(attr, indent);
                     self.out.push('\n');
                 }
+                self.push_indent(indent);
                 self.out.push_str("Impl");
                 if let Some(g) = &im.generics {
                     self.format_generics(g);
@@ -419,67 +482,73 @@ impl VrFmt {
                 for impl_item in &im.items {
                     match impl_item {
                         ImplItem::AssocType { docs, name, ty, .. } => {
-                            self.format_spanned_docs(docs, 1);
-                            self.push_indent(1);
+                            self.format_spanned_docs(docs, indent + 1);
+                            self.push_indent(indent + 1);
                             self.out.push_str("Type ");
                             self.push_ident(name);
                             self.out.push_str(" = ");
                             self.format_type(ty);
                             self.out.push('\n');
                         }
-                        ImplItem::Function(f) => self.format_function(f, 1),
-                        ImplItem::Sub(s) => self.format_sub(s, 1),
+                        ImplItem::Function(f) => self.format_function(f, indent + 1),
+                        ImplItem::Sub(s) => self.format_sub(s, indent + 1),
                     }
                 }
+                self.push_indent(indent);
                 self.out.push_str("End Impl\n");
                 self.pop_generics_scope(saved);
             }
         }
     }
 
-    fn format_use(&mut self, u: &UseDecl) {
+    fn format_use(&mut self, u: &UseDecl, indent: usize) {
+        self.push_indent(indent);
         self.format_visibility(&u.visibility);
         self.out.push_str("Use ");
         self.format_use_tree(&u.tree);
         self.out.push('\n');
     }
 
-    fn format_const(&mut self, c: &ConstDecl) {
-        self.format_docs(&c.docs, 0);
+    fn format_const(&mut self, c: &ConstDecl, indent: usize) {
+        self.format_docs(&c.docs, indent);
         for attr in &c.attrs {
-            self.format_attr(attr, 0);
+            self.format_attr(attr, indent);
             self.out.push('\n');
         }
+        self.push_indent(indent);
         self.format_visibility(&c.visibility);
         self.out.push_str("Const ");
         self.push_ident(&c.name);
         self.out.push_str(": ");
-        self.format_type(&c.ty);
+        self.format_type_before_eq(&c.ty);
         self.out.push_str(" = ");
-        self.format_expr(&c.value, 0);
+        self.format_expr(&c.value, indent);
         self.out.push('\n');
     }
 
-    fn format_static(&mut self, s: &StaticDecl) {
-        self.format_docs(&s.docs, 0);
+    fn format_static(&mut self, s: &StaticDecl, indent: usize) {
+        self.format_docs(&s.docs, indent);
         for attr in &s.attrs {
-            self.format_attr(attr, 0);
+            self.format_attr(attr, indent);
             self.out.push('\n');
         }
+        self.push_indent(indent);
         self.format_visibility(&s.visibility);
         self.out.push_str("Static ");
         self.push_ident(&s.name);
         self.out.push_str(": ");
-        self.format_type(&s.ty);
+        self.format_type_before_eq(&s.ty);
         self.out.push_str(" = ");
-        self.format_expr(&s.value, 0);
+        self.format_expr(&s.value, indent);
         self.out.push('\n');
     }
 
     fn format_array_length(&mut self, len: &ArrayLength) {
         match len {
             ArrayLength::IntegerLit { raw, .. } => self.out.push_str(raw),
-            ArrayLength::Path { expr, .. } => self.format_expr(expr, 0),
+            ArrayLength::Path { expr, .. } | ArrayLength::Expr { expr, .. } => {
+                self.format_expr(expr, 0);
+            }
         }
     }
 
@@ -593,6 +662,9 @@ impl VrFmt {
         }
         self.push_indent(indent);
         self.format_visibility(&f.visibility);
+        if f.is_const {
+            self.out.push_str("Const ");
+        }
         if f.is_async {
             self.out.push_str("Async ");
         }
@@ -625,6 +697,9 @@ impl VrFmt {
         }
         self.push_indent(indent);
         self.format_visibility(&s.visibility);
+        if s.is_const {
+            self.out.push_str("Const ");
+        }
         if s.is_async {
             self.out.push_str("Async ");
         }
@@ -648,6 +723,9 @@ impl VrFmt {
 
     fn format_stmt(&mut self, stmt: &Stmt, indent: usize) {
         match stmt {
+            Stmt::Use(u) => self.format_use(u, indent),
+            Stmt::Const(c) => self.format_const(c, indent),
+            Stmt::Static(s) => self.format_static(s, indent),
             Stmt::Dim(d) => {
                 self.push_indent(indent);
                 self.out
@@ -655,7 +733,7 @@ impl VrFmt {
                 self.format_pattern(&d.pattern);
                 if let Some(ty) = &d.ty {
                     self.out.push_str(": ");
-                    self.format_type(ty);
+                    self.format_type_before_eq(ty);
                 }
                 if let Some(val) = &d.value {
                     self.out.push_str(" = ");
@@ -830,10 +908,49 @@ impl VrFmt {
         }
     }
 
+    fn type_contains_assoc_binding(ty: &TypeExpr) -> bool {
+        match ty {
+            TypeExpr::AssocBinding { .. } => true,
+            TypeExpr::Path { args, .. } => args.iter().any(Self::type_contains_assoc_binding),
+            TypeExpr::Borrow { inner, .. } => Self::type_contains_assoc_binding(inner),
+            TypeExpr::DynTrait { bounds, .. } | TypeExpr::ImplTrait { bounds, .. } => {
+                bounds.iter().any(|b| match b {
+                    ImplBound::TraitPath { ty, .. } => Self::type_contains_assoc_binding(ty),
+                    ImplBound::FnTrait {
+                        args, return_type, ..
+                    } => {
+                        args.iter().any(Self::type_contains_assoc_binding)
+                            || return_type
+                                .as_deref()
+                                .is_some_and(Self::type_contains_assoc_binding)
+                    }
+                    ImplBound::Lifetime { .. } => false,
+                })
+            }
+            _ => false,
+        }
+    }
+
     fn type_needs_grouping_in_arg(ty: &TypeExpr) -> bool {
         match ty {
             TypeExpr::Path { args, .. } => args.len() > 1,
             TypeExpr::Borrow { inner, .. } => Self::type_needs_grouping_in_arg(inner),
+            TypeExpr::DynTrait { bounds, .. } => {
+                bounds.len() > 1
+                    || bounds.iter().any(|b| match b {
+                        ImplBound::TraitPath { ty, .. } => {
+                            Self::type_needs_grouping_in_arg(ty)
+                                || Self::type_contains_assoc_binding(ty)
+                        }
+                        ImplBound::FnTrait { return_type, .. } => {
+                            return_type.as_deref().is_some_and(|rt| {
+                                Self::type_needs_grouping_in_arg(rt)
+                                    || Self::type_contains_assoc_binding(rt)
+                            })
+                        }
+                        ImplBound::Lifetime { .. } => false,
+                    })
+            }
             _ => false,
         }
     }
@@ -842,7 +959,42 @@ impl VrFmt {
         match ty {
             TypeExpr::Path { args, .. } => !args.is_empty(),
             TypeExpr::Borrow { inner, .. } => Self::type_ends_in_of(inner),
+            TypeExpr::DynTrait { bounds, .. } => bounds.last().is_some_and(|b| match b {
+                ImplBound::TraitPath { ty, .. } => Self::type_ends_in_of(ty),
+                ImplBound::FnTrait { return_type, .. } => {
+                    return_type.as_deref().is_some_and(Self::type_ends_in_of)
+                }
+                ImplBound::Lifetime { .. } => false,
+            }),
             _ => false,
+        }
+    }
+
+    fn format_type_before_eq(&mut self, ty: &TypeExpr) {
+        match ty {
+            TypeExpr::DynTrait { .. } if Self::type_contains_assoc_binding(ty) => {
+                self.out.push('(');
+                self.format_type(ty);
+                self.out.push(')');
+            }
+            TypeExpr::Borrow {
+                lifetime,
+                is_mutable,
+                inner,
+                ..
+            } if Self::type_contains_assoc_binding(inner) => {
+                self.out.push_str("Borrow ");
+                if let Some(lt) = lifetime {
+                    self.out.push_str("Lifetime ");
+                    self.out.push_str(lt);
+                    self.out.push(' ');
+                }
+                if *is_mutable {
+                    self.out.push_str("Mutable ");
+                }
+                self.format_type_before_eq(inner);
+            }
+            _ => self.format_type(ty),
         }
     }
 
@@ -889,6 +1041,12 @@ impl VrFmt {
     fn format_type(&mut self, ty: &TypeExpr) {
         match ty {
             TypeExpr::Unit { .. } => self.out.push_str("()"),
+            TypeExpr::Never { .. } => self.out.push('!'),
+            TypeExpr::AssocBinding { name, ty, .. } => {
+                self.push_ident(name);
+                self.out.push_str(" = ");
+                self.format_type_arg(ty);
+            }
             TypeExpr::Path {
                 roots,
                 segments,
@@ -966,38 +1124,46 @@ impl VrFmt {
             }
             TypeExpr::ImplTrait { bounds, .. } => {
                 self.out.push_str("Impl ");
-                for (i, bound) in bounds.iter().enumerate() {
-                    if i > 0 {
-                        self.out.push_str(" + ");
+                self.format_trait_bounds(bounds);
+            }
+            TypeExpr::DynTrait { bounds, .. } => {
+                self.out.push_str("Dyn ");
+                self.format_trait_bounds(bounds);
+            }
+        }
+    }
+
+    fn format_trait_bounds(&mut self, bounds: &[ImplBound]) {
+        for (i, bound) in bounds.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(" + ");
+            }
+            match bound {
+                ImplBound::Lifetime { name, .. } => {
+                    self.out.push_str("Lifetime ");
+                    self.out.push_str(name);
+                }
+                ImplBound::TraitPath { ty, .. } => {
+                    self.format_type(ty);
+                }
+                ImplBound::FnTrait {
+                    kind,
+                    args,
+                    return_type,
+                    ..
+                } => {
+                    self.out.push_str(kind.as_str());
+                    self.out.push('(');
+                    for (j, arg) in args.iter().enumerate() {
+                        if j > 0 {
+                            self.out.push_str(", ");
+                        }
+                        self.format_type_arg(arg);
                     }
-                    match bound {
-                        ImplBound::Lifetime { name, .. } => {
-                            self.out.push_str("Lifetime ");
-                            self.out.push_str(name);
-                        }
-                        ImplBound::TraitPath { ty, .. } => {
-                            self.format_type(ty);
-                        }
-                        ImplBound::FnTrait {
-                            kind,
-                            args,
-                            return_type,
-                            ..
-                        } => {
-                            self.out.push_str(kind.as_str());
-                            self.out.push('(');
-                            for (j, arg) in args.iter().enumerate() {
-                                if j > 0 {
-                                    self.out.push_str(", ");
-                                }
-                                self.format_type_arg(arg);
-                            }
-                            self.out.push(')');
-                            if let Some(rt) = return_type {
-                                self.out.push_str(" Returns ");
-                                self.format_type(rt);
-                            }
-                        }
+                    self.out.push(')');
+                    if let Some(rt) = return_type {
+                        self.out.push_str(" Returns ");
+                        self.format_type(rt);
                     }
                 }
             }
@@ -1007,6 +1173,7 @@ impl VrFmt {
     fn format_pattern(&mut self, pat: &Pattern) {
         match pat {
             Pattern::Wildcard { .. } => self.out.push('_'),
+            Pattern::Rest { .. } => self.out.push_str(".."),
             Pattern::Ident {
                 is_mutable, name, ..
             } => {
@@ -1591,6 +1758,7 @@ mod tests {
                 docs: vec![],
                 attrs: vec![],
                 visibility: Visibility::Public,
+                is_const: false,
                 is_async: false,
                 name: String::from("touch"),
                 name_span: s,
@@ -1818,6 +1986,7 @@ mod tests {
                             docs: vec![],
                             attrs: vec![],
                             visibility: Visibility::Private,
+                            is_const: false,
                             is_async: false,
                             name: String::from("apply"),
                             name_span: s,
@@ -1887,6 +2056,7 @@ mod tests {
                 docs: vec![],
                 attrs: vec![],
                 visibility: Visibility::Public,
+                is_const: false,
                 is_async: false,
                 name: String::from("take_first"),
                 name_span: s,

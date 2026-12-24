@@ -8,8 +8,8 @@ use vr_syntax::{
     ForStmt, FunctionDecl, FunctionSig, GenericParam, GenericParams, IfBranch, IfExpr, IfStmt,
     ImplBound, ImplDecl, ImplItem, Item, LoopStmt, MacroDelim, MatchStmt, ModuleDecl, OpaqueAttr,
     OpaqueMacro, Param, PathRootKind, Pattern, SelfKind, StaticDecl, Stmt, StructDecl, SubDecl,
-    SubSig, TraitDecl, TraitItem, TypeExpr, UnaryOp, UseDecl, UsePath, UseTree, UsingStmt,
-    VariantPayload, Visibility, WhereClause, WherePredicate, WhileStmt, lower_ident,
+    SubSig, TraitDecl, TraitItem, TypeAliasDecl, TypeExpr, UnaryOp, UseDecl, UsePath, UseTree,
+    UsingStmt, VariantPayload, Visibility, WhereClause, WherePredicate, WhileStmt, lower_ident,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,6 +244,7 @@ impl<'a> RsEmitter<'a> {
         match item {
             Item::Use(u) => self.emit_use(u),
             Item::Module(m) => self.emit_module_decl(m),
+            Item::TypeAlias(t) => self.emit_type_alias(t),
             Item::Const(c) => self.emit_const(c),
             Item::Static(s) => self.emit_static(s),
             Item::Function(f) => self.emit_function(f),
@@ -285,7 +286,42 @@ impl<'a> RsEmitter<'a> {
         self.emit_visibility(&m.visibility, m.span);
         self.push_seg("mod ", m.module_kw_span, SegmentKind::Rewritten);
         self.emit_ident(&m.name, m.name_span);
-        self.push_synth(";\n", m.span.end);
+        if let Some(items) = &m.items {
+            self.push_synth(" {\n", m.name_span.end);
+            self.indent += 1;
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    self.push_synth("\n", item_span(item).start);
+                }
+                self.emit_item(item);
+            }
+            self.indent = self.indent.saturating_sub(1);
+            self.push_indent(m.span.end);
+            self.push_synth("}\n", m.span.end);
+        } else {
+            self.push_synth(";\n", m.span.end);
+        }
+    }
+
+    fn emit_type_alias(&mut self, t: &TypeAliasDecl) {
+        self.emit_docs(&t.docs, t.span.start);
+        for attr in &t.attrs {
+            self.emit_attr(attr);
+            self.push_synth("\n", attr.span.end);
+        }
+        self.push_indent(t.span.start);
+        self.emit_visibility(&t.visibility, t.span);
+        self.push_seg("type ", t.span, SegmentKind::Rewritten);
+        self.emit_ident(&t.name, t.name_span);
+        if let Some(generics) = &t.generics {
+            self.emit_generics(generics);
+        }
+        if let Some(wc) = &t.where_clause {
+            self.emit_where(wc);
+        }
+        self.push_synth(" = ", t.span.start);
+        self.emit_type(&t.ty);
+        self.push_synth(";\n", t.span.end);
     }
 
     fn emit_const(&mut self, c: &ConstDecl) {
@@ -327,7 +363,7 @@ impl<'a> RsEmitter<'a> {
             ArrayLength::IntegerLit { raw, span } => {
                 self.push_seg(raw, *span, SegmentKind::Copied);
             }
-            ArrayLength::Path { expr, .. } => self.emit_expr(expr),
+            ArrayLength::Path { expr, .. } | ArrayLength::Expr { expr, .. } => self.emit_expr(expr),
         }
     }
 
@@ -496,6 +532,9 @@ impl<'a> RsEmitter<'a> {
         }
         self.push_indent(f.span.start);
         self.emit_visibility(&f.visibility, f.span);
+        if f.is_const {
+            self.push_seg("const ", f.span, SegmentKind::Rewritten);
+        }
         if f.is_async {
             self.push_seg("async ", f.span, SegmentKind::Rewritten);
         }
@@ -552,6 +591,9 @@ impl<'a> RsEmitter<'a> {
         }
         self.push_indent(s.span.start);
         self.emit_visibility(&s.visibility, s.span);
+        if s.is_const {
+            self.push_seg("const ", s.span, SegmentKind::Rewritten);
+        }
         if s.is_async {
             self.push_seg("async ", s.span, SegmentKind::Rewritten);
         }
@@ -805,6 +847,9 @@ impl<'a> RsEmitter<'a> {
 
     fn emit_stmt(&mut self, stmt: &Stmt) {
         match stmt {
+            Stmt::Use(u) => self.emit_use(u),
+            Stmt::Const(c) => self.emit_const(c),
+            Stmt::Static(s) => self.emit_static(s),
             Stmt::Dim(d) => self.emit_dim(d),
             Stmt::Using(u) => self.emit_using(u),
             Stmt::Return { value, span } => {
@@ -1108,6 +1153,14 @@ impl<'a> RsEmitter<'a> {
             TypeExpr::Unit { span } => {
                 self.push_seg("()", *span, SegmentKind::Copied);
             }
+            TypeExpr::Never { span } => {
+                self.push_seg("!", *span, SegmentKind::Copied);
+            }
+            TypeExpr::AssocBinding { name, ty, span } => {
+                self.emit_ident(name, *span);
+                self.push_synth(" = ", span.start);
+                self.emit_type(ty);
+            }
             TypeExpr::Path {
                 roots,
                 segments,
@@ -1147,7 +1200,17 @@ impl<'a> RsEmitter<'a> {
                     prefix.push_str("mut ");
                 }
                 self.push_seg(&prefix, *span, SegmentKind::Rewritten);
-                self.emit_type(inner);
+                let wrap_dyn = matches!(
+                    inner.as_ref(),
+                    TypeExpr::DynTrait { bounds, .. } if bounds.len() > 1
+                );
+                if wrap_dyn {
+                    self.push_synth("(", span.start);
+                    self.emit_type(inner);
+                    self.push_synth(")", span.end);
+                } else {
+                    self.emit_type(inner);
+                }
             }
             TypeExpr::Tuple { elems, span } => {
                 self.push_synth("(", span.start);
@@ -1176,37 +1239,45 @@ impl<'a> RsEmitter<'a> {
             }
             TypeExpr::ImplTrait { bounds, span } => {
                 self.push_seg("impl ", *span, SegmentKind::Rewritten);
-                for (i, bound) in bounds.iter().enumerate() {
-                    if i > 0 {
-                        self.push_synth(" + ", span.start);
+                self.emit_trait_bounds(bounds, *span);
+            }
+            TypeExpr::DynTrait { bounds, span } => {
+                self.push_seg("dyn ", *span, SegmentKind::Rewritten);
+                self.emit_trait_bounds(bounds, *span);
+            }
+        }
+    }
+
+    fn emit_trait_bounds(&mut self, bounds: &[ImplBound], span: Span) {
+        for (i, bound) in bounds.iter().enumerate() {
+            if i > 0 {
+                self.push_synth(" + ", span.start);
+            }
+            match bound {
+                ImplBound::Lifetime { name, span: bspan } => {
+                    self.push_seg(&format!("'{name}"), *bspan, SegmentKind::Rewritten);
+                }
+                ImplBound::TraitPath { ty, .. } => {
+                    self.emit_type(ty);
+                }
+                ImplBound::FnTrait {
+                    kind,
+                    args,
+                    return_type,
+                    span: bspan,
+                } => {
+                    self.push_seg(kind.as_str(), *bspan, SegmentKind::Rewritten);
+                    self.push_synth("(", bspan.start);
+                    for (j, arg) in args.iter().enumerate() {
+                        if j > 0 {
+                            self.push_synth(", ", bspan.start);
+                        }
+                        self.emit_type(arg);
                     }
-                    match bound {
-                        ImplBound::Lifetime { name, span: bspan } => {
-                            self.push_seg(&format!("'{name}"), *bspan, SegmentKind::Rewritten);
-                        }
-                        ImplBound::TraitPath { ty, .. } => {
-                            self.emit_type(ty);
-                        }
-                        ImplBound::FnTrait {
-                            kind,
-                            args,
-                            return_type,
-                            span: bspan,
-                        } => {
-                            self.push_seg(kind.as_str(), *bspan, SegmentKind::Rewritten);
-                            self.push_synth("(", bspan.start);
-                            for (j, arg) in args.iter().enumerate() {
-                                if j > 0 {
-                                    self.push_synth(", ", bspan.start);
-                                }
-                                self.emit_type(arg);
-                            }
-                            self.push_synth(")", bspan.end);
-                            if let Some(rt) = return_type {
-                                self.push_synth(" -> ", bspan.end);
-                                self.emit_type(rt);
-                            }
-                        }
+                    self.push_synth(")", bspan.end);
+                    if let Some(rt) = return_type {
+                        self.push_synth(" -> ", bspan.end);
+                        self.emit_type(rt);
                     }
                 }
             }
@@ -1216,6 +1287,7 @@ impl<'a> RsEmitter<'a> {
     fn emit_pattern(&mut self, pat: &Pattern) {
         match pat {
             Pattern::Wildcard { span } => self.push_seg("_", *span, SegmentKind::Copied),
+            Pattern::Rest { span } => self.push_seg("..", *span, SegmentKind::Copied),
             Pattern::Ident {
                 is_mutable,
                 name,
@@ -1911,6 +1983,7 @@ fn item_span(item: &Item) -> Span {
     match item {
         Item::Use(u) => u.span,
         Item::Module(m) => m.span,
+        Item::TypeAlias(t) => t.span,
         Item::Const(c) => c.span,
         Item::Static(s) => s.span,
         Item::Function(f) => f.span,
@@ -1940,6 +2013,7 @@ mod tests {
                 docs: vec![],
                 attrs: vec![],
                 visibility: Visibility::Private,
+                is_const: false,
                 is_async: false,
                 name: String::from("append_entry"),
                 name_span: Span::new(4, 16),
@@ -2215,6 +2289,7 @@ mod tests {
                 docs: vec![],
                 attrs: vec![],
                 visibility: Visibility::Private,
+                is_const: false,
                 is_async: false,
                 name: String::from("demo"),
                 name_span: s,
@@ -2267,6 +2342,7 @@ mod tests {
                 docs: vec![],
                 attrs: vec![],
                 visibility: Visibility::Private,
+                is_const: false,
                 is_async: false,
                 name: String::from("ok_move"),
                 name_span: s,
@@ -2313,6 +2389,7 @@ mod tests {
                 docs: vec![],
                 attrs: vec![],
                 visibility: Visibility::Private,
+                is_const: false,
                 is_async: false,
                 name: String::from("bad_move"),
                 name_span: s,
@@ -2354,6 +2431,7 @@ mod tests {
                 docs: vec![],
                 attrs: vec![],
                 visibility: Visibility::Private,
+                is_const: false,
                 is_async: false,
                 name: String::from("run"),
                 name_span: s,
@@ -2450,6 +2528,7 @@ mod tests {
                 docs: vec![],
                 attrs: vec![],
                 visibility: Visibility::Private,
+                is_const: false,
                 is_async: false,
                 name: String::from("show"),
                 name_span: Span::new(4, 8),

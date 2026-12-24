@@ -1,0 +1,8 @@
+{
+  "id": "P37",
+  "category": "C02_generics_lifetimes_traits",
+  "description": "Inline Module blocks and function-local Use/Const/Static statements",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}

@@ -1,0 +1,8 @@
+{
+  "id": "P36",
+  "category": "C02_generics_lifetimes_traits",
+  "description": "Dyn trait objects, inline generic bounds normalized to Where, and associated-type bindings",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}

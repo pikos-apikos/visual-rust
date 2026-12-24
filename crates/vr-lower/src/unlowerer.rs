@@ -407,15 +407,13 @@ End Function
             }
         }
 
-        // Fail-closed Wave 2 checks: static mut, const fn, complex array len
+        // Fail-closed Wave 2 checks: static mut, const async fn, invalid return/closure forms
         for bad in [
             "static mut BAD: i32 = 1;\n",
-            "const fn bad() -> i32 { return 1; }\n",
-            "static BAD: [u8; 1 + 2] = [0; 3];\n",
+            "const async fn bad() -> i32 { return 1; }\n",
             "fn bad_bare_ret() -> i32 { return; }\n",
             "fn bad_mixed_closure(c: bool) { let g = |x: i32| { if c { return; } return x; }; }\n",
             "fn bad_sub_ret() { return 1; }\n",
-            "fn bad_nested_match(x: i32, c: bool) { if c { match x { _ => 1 } } }\n",
         ] {
             assert!(
                 Unlowerer::new().unlower(bad).is_err(),
@@ -761,7 +759,7 @@ End Function
 
         // Fail-closed Wave 3 checks:
         for (bad, expected_tok) in [
-            ("pub mod inner {}\n", "mod"),
+            ("fn f() { mod inner {} }\n", "mod"),
             ("fn f() { mod inner; }\n", "mod"),
             ("fn f() { let _ = |ref x| x; }\n", "ref"),
             ("fn f(x: i32) -> i32 { if x > 0 { 1 } }\n", "if x > 0 { 1 }"),
@@ -1078,6 +1076,238 @@ End Function
                     assert!(p2.diagnostics.is_empty());
                     if let Ok(out2) = Lowerer::new().lower_module(&reg_vr2, &p2.module) {
                         assert_eq!(out1.rs_source, out2.rs_source, "R3 mismatch");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wave4c_types_local_items_inline_mod_and_assoc_binding_r2_r3() {
+        let rs = concat!(
+            "pub const BITS: usize = 3;\n",
+            "pub const BASE: usize = 4;\n",
+            "pub type ErrorCallback = Box<dyn FnMut(&'static str, i32, Vec<String>)>;\n",
+            "pub type Pair<T: Clone> = (T, T);\n",
+            "pub struct Slots { pub data: [u8; 1 << BITS], pub extra: [u8; BASE + 1] }\n",
+            "impl Slots {\n",
+            "    pub const fn new() -> Self {\n",
+            "        return Self { data: [0; 1 << BITS], extra: [1; BASE + 1] };\n",
+            "    }\n",
+            "    pub const fn touch() {}\n",
+            "}\n",
+            "pub const fn shift_len() -> usize { return 1 << BITS; }\n",
+            "pub fn diverge() -> ! { panic!(\"boom\"); }\n",
+            "pub fn collect<T: Clone + Default, S: AsRef<str>>(\n",
+            "    name: S,\n",
+            "    items: impl IntoIterator<Item = T>,\n",
+            "    cb: Option<&mut dyn FnMut(i32)>,\n",
+            ") -> Vec<T> {\n",
+            "    use std::vec::Vec as V;\n",
+            "    const LIMIT: usize = 4;\n",
+            "    static TAG: &'static str = \"ok\";\n",
+            "    let _ = (name.as_ref(), LIMIT, TAG);\n",
+            "    if let Some(f) = cb {\n",
+            "        f(1);\n",
+            "    }\n",
+            "    let mut out = V::new();\n",
+            "    for item in items {\n",
+            "        out.push(item.clone());\n",
+            "    }\n",
+            "    let tuple = (1, 2, 3);\n",
+            "    let (first, ..) = tuple;\n",
+            "    let _ = first;\n",
+            "    return out;\n",
+            "}\n",
+            "pub mod inner {\n",
+            "    pub fn ping() -> i32 { return 42; }\n",
+            "}\n",
+        );
+        let vr1 = Unlowerer::new().unlower(rs);
+        assert!(vr1.is_ok(), "wave4c unlower failed: {vr1:?}");
+        if let Ok(vr1) = vr1 {
+            assert!(
+                vr1.contains("Public Type ErrorCallback = Box Of Dyn FnMut("),
+                "{vr1}"
+            );
+            assert!(
+                vr1.contains("Public Const Function new() Returns Self"),
+                "{vr1}"
+            );
+            assert!(vr1.contains("Public Const Sub touch()"), "{vr1}");
+            assert!(vr1.contains("Returns !"), "{vr1}");
+            assert!(
+                vr1.contains("Where T Implements Clone + Default, S Implements AsRef Of str"),
+                "{vr1}"
+            );
+            assert!(
+                vr1.contains("items: Impl IntoIterator Of Item = T"),
+                "{vr1}"
+            );
+            assert!(vr1.contains("Public Module inner Block"), "{vr1}");
+            assert!(vr1.contains("End Module"), "{vr1}");
+
+            let p1 = vr_syntax::parse(&vr1);
+            assert!(
+                p1.diagnostics.is_empty(),
+                "wave4c re-parse failed: {:?}",
+                p1.diagnostics
+            );
+            assert_eq!(
+                vr1,
+                Formatter::new().format_module(&p1.module),
+                "wave4c R2 failed"
+            );
+            let l1 = Lowerer::new().lower_module(&vr1, &p1.module);
+            assert!(l1.is_ok(), "wave4c lower1 failed: {l1:?}");
+            if let Ok(out1) = l1 {
+                let vr2 = Unlowerer::new().unlower(&out1.rs_source);
+                assert!(vr2.is_ok(), "wave4c re-unlower failed: {vr2:?}");
+                if let Ok(vr2) = vr2 {
+                    let p2 = vr_syntax::parse(&vr2);
+                    assert!(p2.diagnostics.is_empty());
+                    if let Ok(out2) = Lowerer::new().lower_module(&vr2, &p2.module) {
+                        assert_eq!(out1.rs_source, out2.rs_source, "wave4c R3 mismatch");
+                    }
+                }
+            }
+        }
+
+        // Fail-closed checks for Wave 4c boundaries
+        for (bad, tok) in [
+            (
+                "pub fn f(d: &dyn for<'a> Fn(&'a str)) { let _ = d; }\n",
+                "for",
+            ),
+            ("pub fn f(d: &dyn Send + ?Sized) { let _ = d; }\n", "?"),
+            ("pub fn f<T: ?Sized>() {}\n", "?"),
+            ("pub fn f<T: for<'a> Fn(&'a str)>() {}\n", "for"),
+            ("pub const async fn f() {}\n", "const"),
+            ("pub fn outer() { mod inner {} }\n", "mod"),
+        ] {
+            let err = Unlowerer::new().unlower(bad);
+            assert!(
+                matches!(
+                    err,
+                    Err(UnlowerError { ref diagnostics })
+                        if diagnostics[0].code.as_deref() == Some("VR3001")
+                            && diagnostics[0].spans.first().and_then(|s| bad.get(s.span.start..s.span.end))
+                                == Some(tok)
+                ),
+                "expected VR3001 at `{tok}` for `{bad}`, got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave4c_review_regressions_r2_and_r3() {
+        let rs = concat!(
+            "#[allow(type_alias_bounds)]\n",
+            "pub type Foo<T: AsRef<str>> = Vec<T>;\n",
+            "#[allow(type_alias_bounds)]\n",
+            "pub type IterAlias<T: Iterator<Item = i32>> = Vec<T>;\n",
+            "pub static X: &'static dyn AsRef<str> = &\"hi\";\n",
+            "pub fn eq_and_dyn_commas(\n",
+            "    a: (Box<dyn Iterator<Item = i32>>, i32),\n",
+            "    b: Result<Box<dyn Iterator<Item = i32>>, String>,\n",
+            "    c: (Box<dyn FnMut(i32) -> Option<i32>>, i32),\n",
+            ") {\n",
+            "    let _x: Box<dyn AsRef<str>> = Box::new(String::new());\n",
+            "    let _y: Box<dyn Iterator<Item = i32>> = a.0;\n",
+            "    let _ = (a.1, b, c);\n",
+            "}\n",
+            "pub fn rest_patterns(e: E, p: crate::Pair, o: Option<i32>) {\n",
+            "    match e {\n",
+            "        E::V(a, ..) => { let _ = a; }\n",
+            "    }\n",
+            "    match p {\n",
+            "        crate::Pair::Two(a, ..) => { let _ = a; }\n",
+            "    }\n",
+            "    if let Some(..) = o {\n",
+            "        let _ = 1;\n",
+            "    }\n",
+            "}\n",
+            "pub fn unit_match_in_non_tail_if(x: i32) -> i32 {\n",
+            "    if x > 0 {\n",
+            "        match x {\n",
+            "            1 => (),\n",
+            "            _ => (),\n",
+            "        }\n",
+            "    }\n",
+            "    if x > 1 {\n",
+            "        match x {\n",
+            "            2 => (),\n",
+            "            _ => (),\n",
+            "        }\n",
+            "    } else {\n",
+            "        match x {\n",
+            "            _ => (),\n",
+            "        }\n",
+            "    }\n",
+            "    return x;\n",
+            "}\n",
+            "pub mod nested {\n",
+            "    pub enum Kind {\n",
+            "        A,\n",
+            "    }\n",
+            "    pub trait Ping {\n",
+            "        fn ping(&self);\n",
+            "    }\n",
+            "    impl Ping for Kind {\n",
+            "        fn ping(&self) {}\n",
+            "    }\n",
+            "}\n",
+        );
+
+        let vr1 = Unlowerer::new().unlower(rs);
+        assert!(vr1.is_ok(), "wave4c regressions unlower failed: {vr1:?}");
+        if let Ok(vr1) = vr1 {
+            // Verify indentation inside inline Module (R1 #5)
+            assert!(
+                vr1.contains("    Public Enum Kind\n        A\n    End Enum\n"),
+                "enum inside inline mod must be indented:\n{vr1}"
+            );
+            assert!(
+                vr1.contains(
+                    "    Public Trait Ping\n        Sub ping(Borrow self)\n    End Trait\n"
+                ),
+                "trait inside inline mod must be indented:\n{vr1}"
+            );
+            assert!(
+                vr1.contains(
+                    "    Impl Ping For Kind\n        Sub ping(Borrow self)\n        End Sub\n    End Impl\n"
+                ),
+                "impl inside inline mod must be indented:\n{vr1}"
+            );
+
+            let p1 = vr_syntax::parse(&vr1);
+            assert!(
+                p1.diagnostics.is_empty(),
+                "wave4c regressions re-parse failed: {:?}\n--- VR ---\n{vr1}",
+                p1.diagnostics
+            );
+            assert_eq!(
+                vr1,
+                Formatter::new().format_module(&p1.module),
+                "wave4c regressions R2 failed"
+            );
+            let l1 = Lowerer::new().lower_module(&vr1, &p1.module);
+            assert!(l1.is_ok(), "wave4c regressions lower1 failed: {l1:?}");
+            if let Ok(out1) = l1 {
+                let vr2 = Unlowerer::new().unlower(&out1.rs_source);
+                assert!(vr2.is_ok(), "wave4c regressions re-unlower failed: {vr2:?}");
+                if let Ok(vr2) = vr2 {
+                    let p2 = vr_syntax::parse(&vr2);
+                    assert!(
+                        p2.diagnostics.is_empty(),
+                        "re-parse2 failed: {:?}",
+                        p2.diagnostics
+                    );
+                    if let Ok(out2) = Lowerer::new().lower_module(&vr2, &p2.module) {
+                        assert_eq!(
+                            out1.rs_source, out2.rs_source,
+                            "wave4c regressions R3 mismatch"
+                        );
                     }
                 }
             }

@@ -1,1 +1,1 @@
-pub mod inner {}
+pub fn outer() { mod inner {} }

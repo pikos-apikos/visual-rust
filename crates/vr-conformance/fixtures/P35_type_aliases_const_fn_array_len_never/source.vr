@@ -1,0 +1,37 @@
+Const BITS: usize = 2
+Const BASE: usize = 3
+
+Type IntPair = (i32, i32)
+
+Struct Counter
+    value: i32
+End Struct
+
+Impl Counter
+    Const Function new(v: i32) Returns Self
+        Return Self { value: v }
+    End Function
+
+    Const Sub noop()
+    End Sub
+End Impl
+
+Const Function double_val(x: i32) Returns i32
+    Return x + x
+End Function
+
+Function diverge() Returns !
+    panic!("unreachable")
+End Function
+
+Sub main()
+    Dim shifted: [u8; 1 << BITS] = [7; 1 << BITS]
+    Dim added: [u8; BASE + 1] = [2; BASE + 1]
+    Dim pair: IntPair = (Counter::new(double_val(3)).value, 99)
+    Dim (first, ..) = pair
+    Counter::noop()
+    If first < 0 Then
+        diverge()
+    End If
+    println!("{} {} {}", shifted.len(), added.len(), first)
+End Sub
