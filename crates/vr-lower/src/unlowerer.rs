@@ -59,13 +59,13 @@ mod tests {
             assert_eq!(rs.get(span.start..span.end), Some("unsafe"));
         }
 
-        let rs_if_let = "fn bad2() {\n    if let Some(x) = opt {}\n}\n";
-        let res2 = Unlowerer::new().unlower(rs_if_let);
+        let rs_loop_expr = "fn bad2() {\n    let x = loop { break 1; };\n}\n";
+        let res2 = Unlowerer::new().unlower(rs_loop_expr);
         assert!(matches!(
             res2,
             Err(UnlowerError { ref diagnostics })
                 if diagnostics[0].code.as_deref() == Some("VR3001")
-                    && diagnostics[0].message.contains("if let")
+                    && diagnostics[0].message.contains("loop")
         ));
     }
 
@@ -161,18 +161,25 @@ pub fn demo() {
     }
 
     #[test]
-    fn rejects_non_borrow_bare_blocks_and_nested_or_untyped_tail_expressions() {
-        let bare = "fn f() { { let x = 1; } }\n";
-        assert!(matches!(
-            Unlowerer::new().unlower(bare),
-            Err(UnlowerError { ref diagnostics })
-                if diagnostics[0].code.as_deref() == Some("VR3001")
-        ));
+    fn unlowers_unlabeled_block_and_rejects_nested_or_untyped_tail_expressions() {
+        let bare = "fn f() {\n    {\n        let x = 1;\n    }\n}\n";
+        let vr = Unlowerer::new().unlower(bare);
+        assert!(vr.is_ok(), "unlabeled block should unlower: {vr:?}");
+        if let Ok(vr) = vr {
+            assert!(
+                vr.contains("Block\n        Dim x = 1\n    End Block"),
+                "{vr}"
+            );
+            let parsed = vr_syntax::parse(&vr);
+            assert!(parsed.diagnostics.is_empty());
+            let lowered = Lowerer::new().lower_module(&vr, &parsed.module);
+            assert!(lowered.is_ok());
+        }
 
-        // Nested block tail, untyped closure tail, compound match arm tail, non-tail value match, and tail if without else remain fail-closed.
+        // Value-position bare block, nested block tail, compound match arm tail, non-tail value match, and tail if without else remain fail-closed.
         for bad in [
+            "fn f() -> i32 { let x = { 1 }; return x; }\n",
             "fn f(c: bool) { if c { 42 } }\n",
-            "fn f() { let g = |x: i32| { x }; }\n",
             "fn f(x: i32) { match x { _ => { let y = 1; y } }; }\n",
             "fn f(x: i32) -> i32 { let y = match x { 0 => 1, _ => 2 }; return y; }\n",
             "fn f(c: bool) -> i32 { if c { 1 } }\n",
@@ -408,7 +415,7 @@ End Function
             "const fn bad() -> i32 { return 1; }\n",
             "static BAD: [u8; 1 + 2] = [0; 3];\n",
             "fn bad_bare_ret() -> i32 { return; }\n",
-            "fn bad_untyped_closure() { let g = |x: i32| { return x; }; }\n",
+            "fn bad_mixed_closure(c: bool) { let g = |x: i32| { if c { return; } return x; }; }\n",
             "fn bad_sub_ret() { return 1; }\n",
             "fn bad_nested_match(x: i32, c: bool) { if c { match x { _ => 1 } } }\n",
         ] {
@@ -765,8 +772,8 @@ End Function
                 "1",
             ),
             (
-                "fn f(x: i32) -> i32 { match x { 0 => if x == 0 { 1 } else { 2 }, _ => 3 } }\n",
-                "if",
+                "fn f(x: i32) -> i32 { match x { 0 => loop { break 1; }, _ => 3 } }\n",
+                "loop",
             ),
             ("pub struct S { pub f: impl Send }\n", "impl"),
             ("pub fn f() -> Option<impl Send> { return None; }\n", "impl"),
@@ -790,6 +797,106 @@ End Function
                 ),
                 "expected VR3001 at `{expected_tok}` for `{bad}`, got: {err:?}"
             );
+        }
+    }
+
+    #[test]
+    fn wave4a_review_regressions_r2_and_r3_roundtrip() {
+        let rs = concat!(
+            "pub struct S { pub ok: bool }\n",
+            "pub fn regressions(\n",
+            "    opt: Option<u32>,\n",
+            "    mut acc: u32,\n",
+            "    a: bool,\n",
+            "    b: bool,\n",
+            "    _: i32,\n",
+            "    &r: &i32,\n",
+            "    (p, q): (i32, i32),\n",
+            ") -> i32 {\n",
+            "    let nested_if = if a { if b { 1 } else { 2 } } else { 3 };\n",
+            "    let else_nested = if a { 1 } else { if b { 2 } else { 3 } };\n",
+            "    let f_if = |x: bool| -> i32 { if x { 1 } else { 2 } };\n",
+            "    let f_match = |v: i32| -> i32 { match v { 0 => 1, _ => 2 } };\n",
+            "    let f_inferred_if_ret = |c: bool| {\n",
+            "        let _ = if c { return 1; } else { 2 };\n",
+            "        return 0;\n",
+            "    };\n",
+            "    let f_sub_with_inner_closure = || {\n",
+            "        let _ = |x: i32| { return x; };\n",
+            "    };\n",
+            "    match r {\n",
+            "        0 => {\n",
+            "            acc &= 0xFF;\n",
+            "            acc |= 0x01;\n",
+            "            acc ^= 0x02;\n",
+            "            acc <<= 1;\n",
+            "            acc >>= 1;\n",
+            "        }\n",
+            "        _ => {}\n",
+            "    };\n",
+            "    let Some(v) = (if a { Some(1) } else { None }) else {\n",
+            "        return 0;\n",
+            "    };\n",
+            "    if (S { ok: true }.ok || false) && let Some(u) = opt {\n",
+            "        let _ = u;\n",
+            "    }\n",
+            "    {\n",
+            "        let scoped = acc;\n",
+            "        let _ = scoped;\n",
+            "    }\n",
+            "    f_sub_with_inner_closure();\n",
+            "    return nested_if + else_nested + f_if(a) + f_match(p + q) + f_inferred_if_ret(b) + v;\n",
+            "}\n",
+        );
+
+        let vr1 = Unlowerer::new().unlower(rs);
+        assert!(vr1.is_ok(), "unlower failed: {vr1:?}");
+        let Ok(vr1) = vr1 else {
+            return;
+        };
+        // Verify R2 formatter idempotence
+        let parsed1 = vr_syntax::parse(&vr1);
+        assert!(
+            parsed1.diagnostics.is_empty(),
+            "re-parse failed: {:?}\nvr:\n{vr1}",
+            parsed1.diagnostics
+        );
+        let vr2 = Formatter::new().format_module(&parsed1.module);
+        assert_eq!(vr1, vr2, "R2 formatter idempotence failed");
+
+        // Verify inferred closure classification (R1 #4):
+        assert!(
+            vr1.contains("Dim f_inferred_if_ret = Function(c: bool)"),
+            "expected Function closure for return inside value If:\n{vr1}"
+        );
+        assert!(
+            vr1.contains("Dim f_sub_with_inner_closure = Sub()"),
+            "expected Sub closure when only inner closure returns value:\n{vr1}"
+        );
+
+        // Verify R3 byte-exact lowering round-trip
+        let lowered1 = Lowerer::new().lower_module(&vr1, &parsed1.module);
+        assert!(lowered1.is_ok(), "lower1 failed: {lowered1:?}");
+        let Ok(out1) = lowered1 else {
+            return;
+        };
+        assert!(
+            out1.rs_source
+                .contains("let Some(v) = (if a { Some(1) } else { None }) else {"),
+            "expected parenthesized if initializer in let-else:\n{}",
+            out1.rs_source
+        );
+        let vr3 = Unlowerer::new().unlower(&out1.rs_source);
+        assert!(vr3.is_ok(), "re-unlower failed: {vr3:?}");
+        let Ok(vr3) = vr3 else {
+            return;
+        };
+        let parsed3 = vr_syntax::parse(&vr3);
+        assert!(parsed3.diagnostics.is_empty());
+        let lowered2 = Lowerer::new().lower_module(&vr3, &parsed3.module);
+        assert!(lowered2.is_ok());
+        if let Ok(out2) = lowered2 {
+            assert_eq!(out1.rs_source, out2.rs_source, "R3 round-trip mismatch");
         }
     }
 }

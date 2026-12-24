@@ -1,0 +1,31 @@
+Function classify_byte(b: Option Of u8) Returns i32
+    Match b
+        Case Some(b'0'..=b'9')
+            Return 1
+        Case Some(b'a'..=b'f' | b'A'..=b'F')
+            Return 2
+        Case Some(0x0D | 0x0A)
+            Return 3
+        Case _
+            Return 0
+    End Match
+End Function
+
+Function add_pair((a, b): (i32, i32), Mutable bonus: i32) Returns i32
+    bonus += a + b
+    Return bonus
+End Function
+
+Function count_matching(items: Borrow [u8]) Returns usize
+    Return items.iter().filter(Function(Borrow Borrow b) => b >= b'0' && b <= b'9').count()
+End Function
+
+Sub main()
+    println!("{}", classify_byte(Some(b'5')))
+    println!("{}", classify_byte(Some(b'E')))
+    println!("{}", classify_byte(Some(0x0A)))
+    println!("{}", add_pair((3, 4), 10))
+    Dim data = [b'1', b'x', b'9']
+    Dim matched = count_matching(Borrow data)
+    println!("{}", matched)
+End Sub

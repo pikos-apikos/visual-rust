@@ -149,7 +149,7 @@ fn compile_vr_warning_free(tag: &str, vr_source: &str) -> std::io::Result<()> {
         .arg("--crate-type")
         .arg("lib")
         .arg("--edition")
-        .arg("2021")
+        .arg("2024")
         .arg("-D")
         .arg("warnings")
         .arg("--emit=metadata")
@@ -394,7 +394,7 @@ End Sub
     fs::write(&main_rs, &lowered_main.rs_source)?;
 
     let compile = Command::new("rustc")
-        .arg("--edition=2021")
+        .arg("--edition=2024")
         .arg("--crate-type=bin")
         .arg("-D")
         .arg("warnings")
@@ -412,4 +412,108 @@ End Sub
     assert!(run.status.success());
     assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n");
     Ok(())
+}
+
+#[test]
+fn compiles_wave4a_bitwise_labels_let_chains_patterns_value_if_and_closures() -> std::io::Result<()>
+{
+    let vr = "\
+Public Function wave4a_demo(
+    (a, b): (u32, u32),
+    Mutable acc: u32,
+    opt: Option Of u32,
+    bytes: Borrow [u8],
+    Mutable cb: Impl FnMut(u32) Returns bool
+) Returns u32
+    acc |= (a << 2) & 0xFF
+    acc ^= b >> 1
+    acc &= 0xFFFF
+    acc <<= 1
+    acc >>= 1
+
+    Dim Some(base) = opt Else
+        Return 0
+    End Dim
+
+    'scan: Loop
+        If base > 0 && Let Some(first) = bytes.first() && *first >= b'0' Then
+            Match *first
+                Case b'0'..=b'9' | b'a'..=b'f'
+                    acc += 1
+                Case _
+                    Break 'scan
+            End Match
+        End If
+        Dim step = If acc > 0 Then
+            Dim doubled = acc * 2
+            Yield doubled
+        Else
+            Yield 1
+        End If
+        If !cb(step) Then
+            Break 'scan
+        End If
+        Continue 'scan
+    End Loop
+
+    Dim count = bytes.iter().filter(Function(Borrow Borrow ch) => ch >= b'0' && ch <= b'9').count() As u32
+    Dim mapped = (Function(x: u32)
+        Dim y = x + count
+        Yield y
+    End Function)(acc)
+    Return mapped + (If count > 0 Then 1 Else 2 End If)
+End Function
+";
+    compile_vr_warning_free("wave4a_demo", vr)
+}
+
+#[test]
+fn compiles_wave4a_review_regressions_with_rustc() -> std::io::Result<()> {
+    let vr = "\
+Public Struct Flag
+    Public ok: bool
+End Struct
+
+Public Function review_regressions(
+    opt: Option Of u32,
+    Mutable acc: u32,
+    a: bool,
+    b: bool,
+    _: i32,
+    Borrow r: Borrow i32,
+    (p, q): (i32, i32)
+) Returns i32
+    Dim nested_if = If a Then
+        Yield If b Then 1 Else 2 End If
+    Else
+        Yield 3
+    End If
+    Dim else_nested = If a Then
+        Yield 1
+    Else
+        Yield If b Then 2 Else 3 End If
+    End If
+    Dim Some(v) = If a Then Some(1) Else None End If Else
+        Return 0
+    End Dim
+    If (Flag { ok: true }.ok || false) && Let Some(u) = opt Then
+        acc |= u
+    End If
+    Match r
+        Case 0
+            acc &= 0xFF
+            acc |= 0x01
+            acc ^= 0x02
+            acc <<= 1
+            acc >>= 1
+        Case _
+            Dim _ = 0
+    End Match
+    Block
+        Dim _ = acc
+    End Block
+    Return nested_if + else_nested + v + p + q
+End Function
+";
+    compile_vr_warning_free("wave4a_review_regressions", vr)
 }

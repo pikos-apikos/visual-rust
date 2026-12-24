@@ -1,0 +1,8 @@
+{
+  "id": "P27",
+  "category": "C13_real_world_ts_rust_fail_closed",
+  "description": "Bitwise binary operators, compound assignments, precedence, and keyword-before-bang round-trip identically",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}

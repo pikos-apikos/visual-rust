@@ -1,0 +1,8 @@
+{
+  "id": "P29",
+  "category": "C13_real_world_ts_rust_fail_closed",
+  "description": "If Let, Else If Let, Rust 2024 let-chains, While Let chains, and let-else round-trip identically",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}

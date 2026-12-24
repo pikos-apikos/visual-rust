@@ -8,8 +8,8 @@ use std::process;
 
 use vr_lower::Lowerer;
 use vr_syntax::ast::{
-    AstModule, CaseArmBody, ClosureKind, Expr, ImplItem, Item, Stmt, TraitItem, VariantPayload,
-    WhileStmt,
+    AstModule, CaseArmBody, ClosureKind, Condition, ConditionTerm, Expr, IfBranch, ImplItem, Item,
+    Stmt, TraitItem, VariantPayload,
 };
 use vr_syntax::{Lexer, Parser};
 
@@ -89,18 +89,63 @@ fn check_no_opaque_expr(expr: &Expr, file: &str) -> Result<(), String> {
         }
         Expr::Closure(cl) => match &cl.kind {
             ClosureKind::ExprFunction(e) => check_no_opaque_expr(e, file),
-            ClosureKind::BlockFunction { body, .. } | ClosureKind::Sub(body) => {
-                check_no_opaque_stmts(body, file)
+            ClosureKind::BlockFunction {
+                body, yield_expr, ..
+            } => {
+                check_no_opaque_stmts(body, file)?;
+                if let Some(y) = yield_expr {
+                    check_no_opaque_expr(y, file)?;
+                }
+                Ok(())
             }
+            ClosureKind::Sub(body) => check_no_opaque_stmts(body, file),
         },
+        Expr::If(if_expr) => {
+            check_no_opaque_condition(&if_expr.condition, file)?;
+            check_no_opaque_if_branch(&if_expr.then_branch, file)?;
+            for (c, b) in &if_expr.else_if_branches {
+                check_no_opaque_condition(c, file)?;
+                check_no_opaque_if_branch(b, file)?;
+            }
+            check_no_opaque_if_branch(&if_expr.else_branch, file)
+        }
         Expr::Ident { .. } | Expr::Path { .. } | Expr::Literal { .. } => Ok(()),
     }
+}
+
+fn check_no_opaque_condition(cond: &Condition, file: &str) -> Result<(), String> {
+    match cond {
+        Condition::Expr(e) => check_no_opaque_expr(e, file),
+        Condition::Chain { terms, .. } => {
+            for t in terms {
+                match t {
+                    ConditionTerm::Let { expr, .. } | ConditionTerm::Expr(expr) => {
+                        check_no_opaque_expr(expr, file)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn check_no_opaque_if_branch(branch: &IfBranch, file: &str) -> Result<(), String> {
+    check_no_opaque_stmts(&branch.stmts, file)?;
+    if let Some(y) = &branch.yield_expr {
+        check_no_opaque_expr(y, file)?;
+    }
+    Ok(())
 }
 
 fn check_no_opaque_stmts(stmts: &[Stmt], file: &str) -> Result<(), String> {
     for stmt in stmts {
         match stmt {
-            Stmt::Dim(d) => check_no_opaque_expr(&d.value, file)?,
+            Stmt::Dim(d) => {
+                check_no_opaque_expr(&d.value, file)?;
+                if let Some(eb) = &d.else_body {
+                    check_no_opaque_stmts(eb, file)?;
+                }
+            }
             Stmt::Assign { target, value, .. } => {
                 check_no_opaque_expr(target, file)?;
                 check_no_opaque_expr(value, file)?;
@@ -110,10 +155,10 @@ fn check_no_opaque_stmts(stmts: &[Stmt], file: &str) -> Result<(), String> {
                 check_no_opaque_stmts(&u.body, file)?;
             }
             Stmt::If(if_stmt) => {
-                check_no_opaque_expr(&if_stmt.condition, file)?;
+                check_no_opaque_condition(&if_stmt.condition, file)?;
                 check_no_opaque_stmts(&if_stmt.then_body, file)?;
                 for (c, b) in &if_stmt.else_if_branches {
-                    check_no_opaque_expr(c, file)?;
+                    check_no_opaque_condition(c, file)?;
                     check_no_opaque_stmts(b, file)?;
                 }
                 if let Some(eb) = &if_stmt.else_body {
@@ -132,22 +177,22 @@ fn check_no_opaque_stmts(stmts: &[Stmt], file: &str) -> Result<(), String> {
                     }
                 }
             }
-            Stmt::While(w) => match w {
-                WhileStmt::Condition {
-                    condition, body, ..
-                } => {
-                    check_no_opaque_expr(condition, file)?;
-                    check_no_opaque_stmts(body, file)?;
-                }
-                WhileStmt::WhileLet { expr, body, .. } => {
-                    check_no_opaque_expr(expr, file)?;
-                    check_no_opaque_stmts(body, file)?;
-                }
-            },
+            Stmt::Loop(l) => check_no_opaque_stmts(&l.body, file)?,
+            Stmt::Block(b) => check_no_opaque_stmts(&b.body, file)?,
+            Stmt::While(w) => {
+                check_no_opaque_condition(&w.condition, file)?;
+                check_no_opaque_stmts(&w.body, file)?;
+            }
             Stmt::For(f) => {
                 check_no_opaque_expr(&f.iter, file)?;
                 check_no_opaque_stmts(&f.body, file)?;
             }
+            Stmt::Break { value, .. } => {
+                if let Some(v) = value {
+                    check_no_opaque_expr(v, file)?;
+                }
+            }
+            Stmt::Continue { .. } => {}
             Stmt::Return { value, .. } => {
                 if let Some(v) = value {
                     check_no_opaque_expr(v, file)?;

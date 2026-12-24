@@ -400,7 +400,7 @@ fn compile_and_test_solution(solution_rs: &str, tests_rs: &str) -> (bool, bool, 
         .arg("--crate-type")
         .arg("lib")
         .arg("--edition")
-        .arg("2021")
+        .arg("2024")
         .arg("--crate-name")
         .arg("solution")
         .arg("-D")
@@ -423,7 +423,7 @@ fn compile_and_test_solution(solution_rs: &str, tests_rs: &str) -> (bool, bool, 
 
     let comp_tests = match Command::new("rustc")
         .arg("--edition")
-        .arg("2021")
+        .arg("2024")
         .arg("--test")
         .arg("--extern")
         .arg(format!("solution={}", rlib_path.display()))

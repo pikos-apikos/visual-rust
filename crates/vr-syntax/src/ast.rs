@@ -191,8 +191,7 @@ pub enum Param {
         span: Span,
     },
     Typed {
-        name: String,
-        name_span: Span,
+        pattern: Pattern,
         ty: TypeExpr,
         span: Span,
     },
@@ -365,6 +364,30 @@ pub enum AssignOp {
     MulAssign,
     DivAssign,
     RemAssign,
+    BitAndAssign,
+    BitOrAssign,
+    BitXorAssign,
+    ShlAssign,
+    ShrAssign,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Condition {
+    Expr(Expr),
+    Chain {
+        terms: Vec<ConditionTerm>,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConditionTerm {
+    Let {
+        pattern: Pattern,
+        expr: Expr,
+        span: Span,
+    },
+    Expr(Expr),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -375,7 +398,18 @@ pub enum Stmt {
         value: Option<Expr>,
         span: Span,
     },
+    Break {
+        label: Option<(String, Span)>,
+        value: Option<Expr>,
+        span: Span,
+    },
+    Continue {
+        label: Option<(String, Span)>,
+        span: Span,
+    },
     If(IfStmt),
+    Loop(LoopStmt),
+    Block(BlockStmt),
     While(WhileStmt),
     For(ForStmt),
     Match(MatchStmt),
@@ -397,6 +431,7 @@ pub struct DimStmt {
     pub pattern: Pattern,
     pub ty: Option<TypeExpr>,
     pub value: Expr,
+    pub else_body: Option<Vec<Stmt>>,
     pub span: Span,
 }
 
@@ -412,30 +447,54 @@ pub struct UsingStmt {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IfStmt {
-    pub condition: Expr,
+    pub condition: Condition,
     pub then_body: Vec<Stmt>,
-    pub else_if_branches: Vec<(Expr, Vec<Stmt>)>,
+    pub else_if_branches: Vec<(Condition, Vec<Stmt>)>,
     pub else_body: Option<Vec<Stmt>>,
     pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WhileStmt {
-    Condition {
-        condition: Expr,
-        body: Vec<Stmt>,
-        span: Span,
-    },
-    WhileLet {
-        pattern: Pattern,
-        expr: Expr,
-        body: Vec<Stmt>,
-        span: Span,
-    },
+pub struct IfBranch {
+    pub stmts: Vec<Stmt>,
+    pub yield_expr: Option<Box<Expr>>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IfExpr {
+    pub condition: Condition,
+    pub then_branch: IfBranch,
+    pub else_if_branches: Vec<(Condition, IfBranch)>,
+    pub else_branch: IfBranch,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopStmt {
+    pub label: Option<(String, Span)>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockStmt {
+    pub label: Option<(String, Span)>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhileStmt {
+    pub label: Option<(String, Span)>,
+    pub condition: Condition,
+    pub body: Vec<Stmt>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForStmt {
+    pub label: Option<(String, Span)>,
     pub pattern: Pattern,
     pub iter: Expr,
     pub body: Vec<Stmt>,
@@ -573,6 +632,16 @@ pub enum Pattern {
         raw: String,
         span: Span,
     },
+    Range {
+        start: String,
+        end: String,
+        inclusive: bool,
+        span: Span,
+    },
+    Or {
+        pats: Vec<Pattern>,
+        span: Span,
+    },
     Tuple {
         elems: Vec<Pattern>,
         span: Span,
@@ -592,6 +661,11 @@ pub enum BinaryOp {
     Mul,
     Div,
     Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
     Eq,
     NotEq,
     Lt,
@@ -620,8 +694,9 @@ pub struct ClosureParam {
 pub enum ClosureKind {
     ExprFunction(Box<Expr>),
     BlockFunction {
-        return_type: TypeExpr,
+        return_type: Option<Box<TypeExpr>>,
         body: Vec<Stmt>,
+        yield_expr: Option<Box<Expr>>,
     },
     Sub(Vec<Stmt>),
 }
@@ -746,5 +821,6 @@ pub enum Expr {
         span: Span,
     },
     Closure(ClosureExpr),
+    If(Box<IfExpr>),
     OpaqueMacro(OpaqueMacro),
 }

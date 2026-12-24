@@ -3,13 +3,13 @@ use std::collections::BTreeSet;
 use vr_spans::{Diagnostic, DiagnosticOrigin, LineIndex, Span};
 
 use crate::ast::{
-    ArrayLength, AssignOp, AstModule, BinaryOp, CaseArm, CaseArmBody, ClosureExpr, ClosureKind,
-    ClosureParam, ConstDecl, DimStmt, EnumDecl, EnumVariant, Expr, FnTraitKind, ForStmt,
-    FunctionDecl, FunctionSig, GenericParam, GenericParams, IfStmt, ImplBound, ImplDecl, ImplItem,
-    Item, MacroDelim, MatchStmt, ModuleDecl, OpaqueAttr, OpaqueMacro, Param, Pattern, SelfKind,
-    StaticDecl, Stmt, StructDecl, StructField, SubDecl, SubSig, TraitDecl, TraitItem, TypeExpr,
-    UnaryOp, UseDecl, UsePath, UseTree, UsingStmt, VariantPayload, Visibility, WhereClause,
-    WherePredicate, WhileStmt,
+    ArrayLength, AssignOp, AstModule, BinaryOp, BlockStmt, CaseArm, CaseArmBody, ClosureExpr,
+    ClosureKind, ClosureParam, Condition, ConditionTerm, ConstDecl, DimStmt, EnumDecl, EnumVariant,
+    Expr, FnTraitKind, ForStmt, FunctionDecl, FunctionSig, GenericParam, GenericParams, IfBranch,
+    IfExpr, IfStmt, ImplBound, ImplDecl, ImplItem, Item, LoopStmt, MacroDelim, MatchStmt,
+    ModuleDecl, OpaqueAttr, OpaqueMacro, Param, Pattern, SelfKind, StaticDecl, Stmt, StructDecl,
+    StructField, SubDecl, SubSig, TraitDecl, TraitItem, TypeExpr, UnaryOp, UseDecl, UsePath,
+    UseTree, UsingStmt, VariantPayload, Visibility, WhereClause, WherePredicate, WhileStmt,
 };
 use crate::lexer::Lexer;
 use crate::token::{Keyword, PathRootKind, Token, TokenKind};
@@ -52,7 +52,10 @@ enum BlockKind {
     Enum,
     Trait,
     Impl,
+    Dim,
     If,
+    Loop,
+    Block,
     While,
     For,
     Match,
@@ -68,7 +71,10 @@ impl BlockKind {
             Self::Enum => Keyword::Enum,
             Self::Trait => Keyword::Trait,
             Self::Impl => Keyword::Impl,
+            Self::Dim => Keyword::Dim,
             Self::If => Keyword::If,
+            Self::Loop => Keyword::Loop,
+            Self::Block => Keyword::Block,
             Self::While => Keyword::While,
             Self::For => Keyword::For,
             Self::Match => Keyword::Match,
@@ -1359,16 +1365,15 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let (name, name_span) = self.expect_ident("parameter name")?;
+        let pattern = self.parse_pattern()?;
         self.expect_token(&TokenKind::Colon, ":")?;
         self.skip_newlines();
         let ty = self.parse_param_or_return_type()?;
         let end = self.prev_span();
         Some(Param::Typed {
-            name,
-            name_span,
+            pattern,
             ty,
-            span: name_span.merge(end),
+            span: start.merge(end),
         })
     }
 
@@ -1929,17 +1934,116 @@ impl<'a> Parser<'a> {
         stmts
     }
 
+    fn parse_block_with_optional_yield(
+        &mut self,
+        _stop_blocks: &[BlockKind],
+    ) -> (Vec<Stmt>, Option<Box<Expr>>) {
+        let mut stmts = Vec::new();
+        let mut yield_expr = None;
+        while !self.at_eof() {
+            while matches!(
+                self.peek(),
+                TokenKind::Newline | TokenKind::DocComment { .. }
+            ) {
+                self.pos += 1;
+            }
+            if self.at_eof()
+                || matches!(
+                    self.peek(),
+                    TokenKind::Keyword(Keyword::End | Keyword::Else | Keyword::Case)
+                )
+            {
+                break;
+            }
+            if self.at_kw(Keyword::Yield) {
+                let ystart = self.bump().span;
+                if let Some(expr) = self.parse_expr() {
+                    self.expect_newline_or_eof();
+                    yield_expr = Some(Box::new(expr));
+                } else {
+                    self.sync_line();
+                }
+                while matches!(
+                    self.peek(),
+                    TokenKind::Newline | TokenKind::DocComment { .. }
+                ) {
+                    self.pos += 1;
+                }
+                if !self.at_eof()
+                    && !matches!(
+                        self.peek(),
+                        TokenKind::Keyword(Keyword::End | Keyword::Else | Keyword::Case)
+                    )
+                {
+                    self.error(
+                        "VR1004",
+                        "`Yield` must be the final statement in a block",
+                        ystart,
+                    );
+                }
+                break;
+            }
+            let before = self.pos;
+            if let Some(stmt) = self.parse_stmt() {
+                stmts.push(stmt);
+            } else {
+                self.sync_line();
+            }
+            if self.pos == before && !self.at_eof() {
+                self.bump();
+            }
+        }
+        (stmts, yield_expr)
+    }
+
     fn parse_stmt(&mut self) -> Option<Stmt> {
         if !self.enter_depth(self.peek_span()) {
             return None;
         }
-        let result = match self.peek() {
+        let result = match self.peek().clone() {
+            TokenKind::Label(label_name) if *self.peek_at(1) == TokenKind::Colon => {
+                let label_span = self.bump().span;
+                self.bump(); // `:`
+                if !self.validate_label_name(&label_name, label_span) {
+                    return None;
+                }
+                let label = Some((label_name, label_span));
+                match self.peek() {
+                    TokenKind::Keyword(Keyword::Loop) => self.parse_loop(label).map(Stmt::Loop),
+                    TokenKind::Keyword(Keyword::While) => self.parse_while(label).map(Stmt::While),
+                    TokenKind::Keyword(Keyword::For) => self.parse_for(label).map(Stmt::For),
+                    TokenKind::Keyword(Keyword::Block) => {
+                        self.parse_block_stmt(label).map(Stmt::Block)
+                    }
+                    _ => {
+                        self.error(
+                            "VR1004",
+                            "label can only precede `Loop`, `While`, `For`, or `Block`",
+                            self.peek_span(),
+                        );
+                        None
+                    }
+                }
+            }
             TokenKind::Keyword(Keyword::Dim) => self.parse_dim().map(Stmt::Dim),
             TokenKind::Keyword(Keyword::Using) => self.parse_using().map(Stmt::Using),
             TokenKind::Keyword(Keyword::Return) => self.parse_return(),
+            TokenKind::Keyword(Keyword::Break) => self.parse_break(),
+            TokenKind::Keyword(Keyword::Continue) => self.parse_continue(),
+            TokenKind::Keyword(Keyword::Yield) => {
+                let sp = self.bump().span;
+                self.error(
+                    "VR1004",
+                    "`Yield` is only valid as the final statement of a value-position `If` branch or block-bodied `Function` closure",
+                    sp,
+                );
+                None
+            }
             TokenKind::Keyword(Keyword::If) => self.parse_if().map(Stmt::If),
-            TokenKind::Keyword(Keyword::While) => self.parse_while().map(Stmt::While),
-            TokenKind::Keyword(Keyword::For) => self.parse_for().map(Stmt::For),
+            TokenKind::Keyword(Keyword::Loop) => self.parse_loop(None).map(Stmt::Loop),
+            TokenKind::Keyword(Keyword::Block) => self.parse_block_stmt(None).map(Stmt::Block),
+            TokenKind::Keyword(Keyword::While) => self.parse_while(None).map(Stmt::While),
+            TokenKind::Keyword(Keyword::For) => self.parse_for(None).map(Stmt::For),
             TokenKind::Keyword(Keyword::Match) => self.parse_match().map(Stmt::Match),
             _ => self.parse_expr_or_assign_stmt(),
         };
@@ -1960,6 +2064,21 @@ impl<'a> Parser<'a> {
         self.expect_token(&TokenKind::Eq, "=")?;
         self.skip_newlines();
         let value = self.parse_expr()?;
+        if self.eat_kw(Keyword::Else).is_some() {
+            self.expect_newline_or_eof();
+            self.push_opener(BlockKind::Dim, start);
+            let else_stmts = self.parse_block_stmts(&[BlockKind::Dim]);
+            let end = self.expect_end(BlockKind::Dim);
+            self.skip_newlines();
+            return Some(DimStmt {
+                is_mutable,
+                pattern,
+                ty,
+                value,
+                else_body: Some(else_stmts),
+                span: start.merge(end),
+            });
+        }
         let end = self.prev_span();
         self.expect_newline_or_eof();
         Some(DimStmt {
@@ -1967,6 +2086,7 @@ impl<'a> Parser<'a> {
             pattern,
             ty,
             value,
+            else_body: None,
             span: start.merge(end),
         })
     }
@@ -2026,9 +2146,152 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn validate_label_name(&mut self, name: &str, span: Span) -> bool {
+        if matches!(name, "_" | "static") {
+            self.error(
+                "VR1004",
+                format!(
+                    "`'{name}` is a reserved lifetime name and cannot be used as a loop or block label"
+                ),
+                span,
+            );
+            false
+        } else {
+            true
+        }
+    }
+
+    fn parse_break(&mut self) -> Option<Stmt> {
+        let start = self.expect_kw(Keyword::Break)?;
+        let label = if let TokenKind::Label(name) = self.peek().clone() {
+            let sp = self.bump().span;
+            if !self.validate_label_name(&name, sp) {
+                return None;
+            }
+            Some((name, sp))
+        } else {
+            None
+        };
+        let value = if self.at_newline_or_eof() {
+            None
+        } else {
+            Some(self.parse_expr()?)
+        };
+        let end = self.prev_span();
+        self.expect_newline_or_eof();
+        Some(Stmt::Break {
+            label,
+            value,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_continue(&mut self) -> Option<Stmt> {
+        let start = self.expect_kw(Keyword::Continue)?;
+        let label = if let TokenKind::Label(name) = self.peek().clone() {
+            let sp = self.bump().span;
+            if !self.validate_label_name(&name, sp) {
+                return None;
+            }
+            Some((name, sp))
+        } else {
+            None
+        };
+        if !self.at_newline_or_eof() {
+            self.error(
+                "VR1004",
+                "`Continue` cannot take a value expression",
+                self.peek_span(),
+            );
+            return None;
+        }
+        let end = self.prev_span();
+        self.expect_newline_or_eof();
+        Some(Stmt::Continue {
+            label,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_condition(&mut self) -> Option<Condition> {
+        let start = self.peek_span();
+        let mut terms = Vec::new();
+        let mut has_let = false;
+
+        loop {
+            if let Some(let_span) = self.eat_kw(Keyword::Let) {
+                has_let = true;
+                let pattern = self.parse_pattern()?;
+                self.expect_token(&TokenKind::Eq, "=")?;
+                self.skip_newlines();
+                let expr = self.parse_binary(3)?;
+                let end = self.prev_span();
+                terms.push(ConditionTerm::Let {
+                    pattern,
+                    expr,
+                    span: let_span.merge(end),
+                });
+            } else {
+                let expr = self.parse_binary(3)?;
+                terms.push(ConditionTerm::Expr(expr));
+            }
+            if self.eat(&TokenKind::AmpAmp).is_some() {
+                self.skip_newlines();
+                continue;
+            }
+            break;
+        }
+
+        if has_let {
+            if *self.peek() == TokenKind::PipePipe {
+                self.error(
+                    "VR1004",
+                    "`||` cannot be combined with `Let` chains without parentheses",
+                    self.peek_span(),
+                );
+                return None;
+            }
+            let end = self.prev_span();
+            return Some(Condition::Chain {
+                terms,
+                span: start.merge(end),
+            });
+        }
+
+        let mut iter = terms.into_iter();
+        let mut expr = match iter.next()? {
+            ConditionTerm::Expr(e) => e,
+            ConditionTerm::Let { .. } => return None,
+        };
+        for term in iter {
+            let ConditionTerm::Expr(rhs) = term else {
+                return None;
+            };
+            let span = start.merge(self.prev_span());
+            expr = Expr::Binary {
+                left: Box::new(expr),
+                op: BinaryOp::And,
+                right: Box::new(rhs),
+                span,
+            };
+        }
+        while self.eat(&TokenKind::PipePipe).is_some() {
+            self.skip_newlines();
+            let rhs = self.parse_binary(2)?;
+            let span = start.merge(self.prev_span());
+            expr = Expr::Binary {
+                left: Box::new(expr),
+                op: BinaryOp::Or,
+                right: Box::new(rhs),
+                span,
+            };
+        }
+        Some(Condition::Expr(expr))
+    }
+
     fn parse_if(&mut self) -> Option<IfStmt> {
         let start = self.expect_kw(Keyword::If)?;
-        let condition = self.parse_expr()?;
+        let condition = self.parse_condition()?;
         self.expect_kw(Keyword::Then)?;
         self.expect_newline_or_eof();
 
@@ -2039,7 +2302,7 @@ impl<'a> Parser<'a> {
 
         while self.eat_kw(Keyword::Else).is_some() {
             if self.eat_kw(Keyword::If).is_some() {
-                let Some(cond) = self.parse_expr() else {
+                let Some(cond) = self.parse_condition() else {
                     self.sync_line();
                     break;
                 };
@@ -2069,55 +2332,75 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_while(&mut self) -> Option<WhileStmt> {
-        let start = self.expect_kw(Keyword::While)?;
-        if self.eat_kw(Keyword::Let).is_some() {
-            let pattern = self.parse_pattern()?;
-            self.expect_token(&TokenKind::Eq, "=")?;
-            self.skip_newlines();
-            let expr = self.parse_expr()?;
-            self.expect_newline_or_eof();
+    fn parse_loop(&mut self, label: Option<(String, Span)>) -> Option<LoopStmt> {
+        let kw_start = self.expect_kw(Keyword::Loop)?;
+        let start = label.as_ref().map_or(kw_start, |(_, sp)| *sp);
+        self.expect_newline_or_eof();
 
-            self.push_opener(BlockKind::While, start);
-            let body = self.parse_block_stmts(&[BlockKind::While]);
-            let end = self.expect_end(BlockKind::While);
-            self.skip_newlines();
-            Some(WhileStmt::WhileLet {
-                pattern,
-                expr,
-                body,
-                span: start.merge(end),
-            })
-        } else {
-            let condition = self.parse_expr()?;
-            self.expect_newline_or_eof();
+        self.push_opener(BlockKind::Loop, kw_start);
+        let body = self.parse_block_stmts(&[BlockKind::Loop]);
+        let end = self.expect_end(BlockKind::Loop);
+        self.skip_newlines();
 
-            self.push_opener(BlockKind::While, start);
-            let body = self.parse_block_stmts(&[BlockKind::While]);
-            let end = self.expect_end(BlockKind::While);
-            self.skip_newlines();
-            Some(WhileStmt::Condition {
-                condition,
-                body,
-                span: start.merge(end),
-            })
-        }
+        Some(LoopStmt {
+            label,
+            body,
+            span: start.merge(end),
+        })
     }
 
-    fn parse_for(&mut self) -> Option<ForStmt> {
-        let start = self.expect_kw(Keyword::For)?;
+    fn parse_block_stmt(&mut self, label: Option<(String, Span)>) -> Option<BlockStmt> {
+        let kw_start = self.expect_kw(Keyword::Block)?;
+        let start = label.as_ref().map_or(kw_start, |(_, sp)| *sp);
+        self.expect_newline_or_eof();
+
+        self.push_opener(BlockKind::Block, kw_start);
+        let body = self.parse_block_stmts(&[BlockKind::Block]);
+        let end = self.expect_end(BlockKind::Block);
+        self.skip_newlines();
+
+        Some(BlockStmt {
+            label,
+            body,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_while(&mut self, label: Option<(String, Span)>) -> Option<WhileStmt> {
+        let kw_start = self.expect_kw(Keyword::While)?;
+        let start = label.as_ref().map_or(kw_start, |(_, sp)| *sp);
+        let condition = self.parse_condition()?;
+        self.expect_newline_or_eof();
+
+        self.push_opener(BlockKind::While, kw_start);
+        let body = self.parse_block_stmts(&[BlockKind::While]);
+        let end = self.expect_end(BlockKind::While);
+        self.skip_newlines();
+
+        Some(WhileStmt {
+            label,
+            condition,
+            body,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_for(&mut self, label: Option<(String, Span)>) -> Option<ForStmt> {
+        let kw_start = self.expect_kw(Keyword::For)?;
+        let start = label.as_ref().map_or(kw_start, |(_, sp)| *sp);
         let pattern = self.parse_pattern()?;
         self.expect_kw(Keyword::In)?;
         self.skip_newlines();
         let iter = self.parse_expr()?;
         self.expect_newline_or_eof();
 
-        self.push_opener(BlockKind::For, start);
+        self.push_opener(BlockKind::For, kw_start);
         let body = self.parse_block_stmts(&[BlockKind::For]);
         let end = self.expect_end(BlockKind::For);
         self.skip_newlines();
 
         Some(ForStmt {
+            label,
             pattern,
             iter,
             body,
@@ -2223,6 +2506,11 @@ impl<'a> Parser<'a> {
             TokenKind::StarEq => Some(AssignOp::MulAssign),
             TokenKind::SlashEq => Some(AssignOp::DivAssign),
             TokenKind::PercentEq => Some(AssignOp::RemAssign),
+            TokenKind::AmpEq => Some(AssignOp::BitAndAssign),
+            TokenKind::PipeEq => Some(AssignOp::BitOrAssign),
+            TokenKind::CaretEq => Some(AssignOp::BitXorAssign),
+            TokenKind::ShlEq => Some(AssignOp::ShlAssign),
+            TokenKind::ShrEq => Some(AssignOp::ShrAssign),
             _ => None,
         };
         if let Some(op) = assign_op {
@@ -2530,6 +2818,15 @@ impl<'a> Parser<'a> {
             return self.parse_impl_trait_type(start);
         }
 
+        if matches!(self.peek(), TokenKind::Label(_)) {
+            self.error(
+                "VR1004",
+                "lifetimes in Visual Rust use `Lifetime <name>`, not `'<name>`",
+                start,
+            );
+            return None;
+        }
+
         // Lifetime argument: `Lifetime a` or anonymous `Lifetime _`
         if self.eat_kw(Keyword::Lifetime).is_some() {
             let (name, nspan) = if let Some(us_span) = self.eat(&TokenKind::Underscore) {
@@ -2545,6 +2842,14 @@ impl<'a> Parser<'a> {
 
         // Borrow type: `Borrow [Lifetime a|_] [Mutable] Type`
         if self.eat_kw(Keyword::Borrow).is_some() {
+            if matches!(self.peek(), TokenKind::Label(_)) {
+                self.error(
+                    "VR1004",
+                    "lifetimes in Visual Rust use `Lifetime <name>`, not `'<name>`",
+                    self.peek_span(),
+                );
+                return None;
+            }
             let lifetime = if self.eat_kw(Keyword::Lifetime).is_some() {
                 if self.eat(&TokenKind::Underscore).is_some() {
                     Some(String::from("_"))
@@ -2755,10 +3060,8 @@ impl<'a> Parser<'a> {
                 Some(TokenKind::Keyword(Keyword::Mutable)),
                 Some(TokenKind::Keyword(Keyword::SelfValue)),
             ) => true,
-            // Next parameter or field: `Ident :`
-            (Some(TokenKind::Ident(_) | TokenKind::EscapedIdent(_)), Some(TokenKind::Colon), _) => {
-                true
-            }
+            // Next parameter or field: `Ident :`, `_ :`, `Mutable ident :`, `Borrow ... :`, `(...) :`
+            _ if self.starts_param_pattern_colon(idx) => true,
             // Next Where predicate: `Ident Implements`, `Ident Outlives`, `Lifetime Ident Outlives`
             (
                 Some(TokenKind::Ident(_) | TokenKind::EscapedIdent(_)),
@@ -2772,6 +3075,70 @@ impl<'a> Parser<'a> {
             ) => true,
             _ => false,
         }
+    }
+
+    fn starts_param_pattern_colon(&self, start_idx: usize) -> bool {
+        let mut idx = start_idx;
+        while matches!(
+            self.tokens.get(idx).map(|t| &t.kind),
+            Some(TokenKind::Keyword(Keyword::Borrow | Keyword::Mutable))
+        ) {
+            idx += 1;
+        }
+        match self.tokens.get(idx).map(|t| &t.kind) {
+            Some(TokenKind::Underscore | TokenKind::Ident(_) | TokenKind::EscapedIdent(_)) => {
+                idx += 1;
+                while matches!(
+                    self.tokens.get(idx).map(|t| &t.kind),
+                    Some(TokenKind::ColonColon)
+                ) {
+                    idx += 1;
+                    if matches!(
+                        self.tokens.get(idx).map(|t| &t.kind),
+                        Some(TokenKind::Ident(_) | TokenKind::EscapedIdent(_))
+                    ) {
+                        idx += 1;
+                    } else {
+                        return false;
+                    }
+                }
+                if matches!(
+                    self.tokens.get(idx).map(|t| &t.kind),
+                    Some(TokenKind::LParen)
+                ) {
+                    idx = self.skip_balanced_parens(idx);
+                }
+            }
+            Some(TokenKind::LParen) => {
+                idx = self.skip_balanced_parens(idx);
+            }
+            _ => return false,
+        }
+        while matches!(
+            self.tokens.get(idx).map(|t| &t.kind),
+            Some(TokenKind::Newline)
+        ) {
+            idx += 1;
+        }
+        matches!(
+            self.tokens.get(idx).map(|t| &t.kind),
+            Some(TokenKind::Colon)
+        )
+    }
+
+    fn skip_balanced_parens(&self, lparen_idx: usize) -> usize {
+        let mut idx = lparen_idx + 1;
+        let mut depth: usize = 1;
+        while idx < self.tokens.len() && depth > 0 {
+            match self.tokens[idx].kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => depth -= 1,
+                TokenKind::Eof => break,
+                _ => {}
+            }
+            idx += 1;
+        }
+        idx
     }
 
     // -------------------------------------------------------------------------
@@ -2789,28 +3156,83 @@ impl<'a> Parser<'a> {
 
     fn parse_pattern_inner(&mut self) -> Option<Pattern> {
         let start = self.peek_span();
+        let first = self.parse_pattern_range_or_atom()?;
+        if *self.peek() != TokenKind::Pipe {
+            return Some(first);
+        }
+        let mut pats = vec![first];
+        while self.eat(&TokenKind::Pipe).is_some() {
+            self.skip_newlines();
+            pats.push(self.parse_pattern_range_or_atom()?);
+        }
+        let end = self.prev_span();
+        Some(Pattern::Or {
+            pats,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_pattern_literal(&mut self) -> Option<(String, Span)> {
+        let start = self.peek_span();
         match self.peek().clone() {
-            TokenKind::Underscore => {
-                self.bump();
-                Some(Pattern::Wildcard { span: start })
-            }
             TokenKind::IntLit(raw)
             | TokenKind::FloatLit(raw)
             | TokenKind::StringLit(raw)
             | TokenKind::CharLit(raw)
             | TokenKind::ByteLit(raw) => {
                 self.bump();
-                Some(Pattern::Literal { raw, span: start })
+                Some((raw, start))
             }
             TokenKind::BoolLit(b) => {
                 self.bump();
-                Some(Pattern::Literal {
-                    raw: if b {
+                Some((
+                    if b {
                         String::from("true")
                     } else {
                         String::from("false")
                     },
-                    span: start,
+                    start,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_pattern_range_or_atom(&mut self) -> Option<Pattern> {
+        let start = self.peek_span();
+        match self.peek().clone() {
+            TokenKind::Underscore => {
+                self.bump();
+                Some(Pattern::Wildcard { span: start })
+            }
+            TokenKind::IntLit(_)
+            | TokenKind::FloatLit(_)
+            | TokenKind::StringLit(_)
+            | TokenKind::CharLit(_)
+            | TokenKind::ByteLit(_)
+            | TokenKind::BoolLit(_) => {
+                let (raw, lit_span) = self.parse_pattern_literal()?;
+                if matches!(self.peek(), TokenKind::DotDotEq | TokenKind::DotDot) {
+                    let inclusive = *self.peek() == TokenKind::DotDotEq;
+                    self.bump();
+                    let Some((end_raw, end_span)) = self.parse_pattern_literal() else {
+                        self.error(
+                            "VR1004",
+                            "expected literal for range pattern end",
+                            self.peek_span(),
+                        );
+                        return None;
+                    };
+                    return Some(Pattern::Range {
+                        start: raw,
+                        end: end_raw,
+                        inclusive,
+                        span: lit_span.merge(end_span),
+                    });
+                }
+                Some(Pattern::Literal {
+                    raw,
+                    span: lit_span,
                 })
             }
             TokenKind::LParen => {
@@ -2837,9 +3259,14 @@ impl<'a> Parser<'a> {
                 })
             }
             TokenKind::Keyword(Keyword::Borrow) => {
+                if !self.enter_depth(start) {
+                    return None;
+                }
                 self.bump();
                 let is_mutable = self.eat_kw(Keyword::Mutable).is_some();
-                let inner = self.parse_pattern()?;
+                let inner = self.parse_pattern_range_or_atom();
+                self.exit_depth();
+                let inner = inner?;
                 let end = self.prev_span();
                 Some(Pattern::Ref {
                     is_mutable,
@@ -3083,21 +3510,111 @@ impl<'a> Parser<'a> {
             });
         }
 
-        self.expect_kw(Keyword::Returns)?;
-        let return_type = self.parse_type()?;
+        let return_type = if self.eat_kw(Keyword::Returns).is_some() {
+            Some(Box::new(self.parse_type()?))
+        } else {
+            None
+        };
         self.expect_newline_or_eof();
         self.push_opener(BlockKind::Function, start);
         self.fn_stack.push(FnBodyKind::Function);
-        let body = self.parse_block_stmts(&[BlockKind::Function]);
+        let (body, yield_expr) = self.parse_block_with_optional_yield(&[BlockKind::Function]);
         self.fn_stack.pop();
         let end = self.expect_end(BlockKind::Function);
 
         Some(ClosureExpr {
             is_move,
             params,
-            kind: ClosureKind::BlockFunction { return_type, body },
+            kind: ClosureKind::BlockFunction {
+                return_type,
+                body,
+                yield_expr,
+            },
             span: start.merge(end),
         })
+    }
+
+    #[inline(never)]
+    fn parse_if_expr(&mut self) -> Option<Box<IfExpr>> {
+        let start = self.expect_kw(Keyword::If)?;
+        let condition = self.parse_condition()?;
+        self.expect_kw(Keyword::Then)?;
+        self.push_opener(BlockKind::If, start);
+        let Some(then_branch) = self.parse_if_branch() else {
+            self.openers.pop();
+            return None;
+        };
+        let mut else_if_branches = Vec::new();
+        let mut else_branch = None;
+
+        while self.eat_kw(Keyword::Else).is_some() {
+            if self.eat_kw(Keyword::If).is_some() {
+                let Some(cond) = self.parse_condition() else {
+                    self.sync_line();
+                    break;
+                };
+                if self.expect_kw(Keyword::Then).is_none() {
+                    self.sync_line();
+                    break;
+                }
+                let Some(branch) = self.parse_if_branch() else {
+                    self.sync_line();
+                    break;
+                };
+                else_if_branches.push((cond, branch));
+            } else {
+                else_branch = self.parse_if_branch();
+                break;
+            }
+        }
+
+        let end = self.expect_end(BlockKind::If);
+        let Some(else_branch) = else_branch else {
+            self.error(
+                "VR1004",
+                "value-position `If` expression requires an `Else` branch",
+                start.merge(end),
+            );
+            return None;
+        };
+        Some(Box::new(IfExpr {
+            condition,
+            then_branch,
+            else_if_branches,
+            else_branch,
+            span: start.merge(end),
+        }))
+    }
+
+    fn parse_if_branch(&mut self) -> Option<IfBranch> {
+        let start = self.peek_span();
+        if self.at_newline_or_eof() {
+            self.expect_newline_or_eof();
+            let (stmts, yield_expr) = self.parse_block_with_optional_yield(&[BlockKind::If]);
+            let end = self.prev_span();
+            Some(IfBranch {
+                stmts,
+                yield_expr,
+                span: start.merge(end),
+            })
+        } else {
+            if self.at_kw(Keyword::Yield) {
+                self.error(
+                    "VR1004",
+                    "inline `If` branch must not use `Yield`",
+                    self.peek_span(),
+                );
+                return None;
+            }
+            let expr = self.parse_expr()?;
+            let end = self.prev_span();
+            self.skip_newlines();
+            Some(IfBranch {
+                stmts: Vec::new(),
+                yield_expr: Some(Box::new(expr)),
+                span: start.merge(end),
+            })
+        }
     }
 
     fn parse_range(&mut self) -> Option<Expr> {
@@ -3164,6 +3681,7 @@ impl<'a> Parser<'a> {
                         | Keyword::Move
                         | Keyword::Function
                         | Keyword::Sub
+                        | Keyword::If
                         | Keyword::Spawn
                         | Keyword::Channel
                 )
@@ -3462,6 +3980,7 @@ impl<'a> Parser<'a> {
 
         let start = self.peek_span();
         match self.peek().clone() {
+            TokenKind::Keyword(Keyword::If) => self.parse_if_expr().map(Expr::If),
             TokenKind::IntLit(raw)
             | TokenKind::FloatLit(raw)
             | TokenKind::StringLit(raw)
@@ -3656,11 +4175,16 @@ const fn peek_binary_op(kind: &TokenKind) -> Option<(BinaryOp, u8)> {
         TokenKind::Le => Some((BinaryOp::Le, 3)),
         TokenKind::Gt => Some((BinaryOp::Gt, 3)),
         TokenKind::Ge => Some((BinaryOp::Ge, 3)),
-        TokenKind::Plus => Some((BinaryOp::Add, 4)),
-        TokenKind::Minus => Some((BinaryOp::Sub, 4)),
-        TokenKind::Star => Some((BinaryOp::Mul, 5)),
-        TokenKind::Slash => Some((BinaryOp::Div, 5)),
-        TokenKind::Percent => Some((BinaryOp::Rem, 5)),
+        TokenKind::Pipe => Some((BinaryOp::BitOr, 4)),
+        TokenKind::Caret => Some((BinaryOp::BitXor, 5)),
+        TokenKind::Amp => Some((BinaryOp::BitAnd, 6)),
+        TokenKind::Shl => Some((BinaryOp::Shl, 7)),
+        TokenKind::Shr => Some((BinaryOp::Shr, 7)),
+        TokenKind::Plus => Some((BinaryOp::Add, 8)),
+        TokenKind::Minus => Some((BinaryOp::Sub, 8)),
+        TokenKind::Star => Some((BinaryOp::Mul, 9)),
+        TokenKind::Slash => Some((BinaryOp::Div, 9)),
+        TokenKind::Percent => Some((BinaryOp::Rem, 9)),
         _ => None,
     }
 }
@@ -4143,5 +4667,107 @@ End Function
                 "expected parser diagnostic for:\n{bad}"
             );
         }
+    }
+
+    #[test]
+    fn parses_wave4a_features_and_rejects_invalid_forms() {
+        let src = "\
+Function demo((a, b): (u32, u32), Mutable acc: u32, opt: Option Of u32) Returns u32
+    acc |= a & b ^ (a << 1) >> 1
+    acc &= 0xFF
+    acc ^= 0x0F
+    acc <<= 1
+    acc >>= 1
+    Dim Some(v) = opt Else
+        Return 0
+    End Dim
+    'outer: Loop
+        If v > 0 && Let Some(x) = opt && x > 0 Then
+            Break 'outer
+        End If
+        Continue 'outer
+    End Loop
+    'blk: Block
+        Break 'blk
+    End Block
+    Dim picked = If v > 0 Then 1 Else 2 End If
+    Dim block_picked = If v > 0 Then
+        Dim t = v + 1
+        Yield t
+    Else
+        Yield picked
+    End If
+    Dim f = Function(x)
+        Dim y = x + 1
+        Yield y
+    End Function
+    Return f(block_picked)
+End Function
+";
+        let out = parse(src);
+        assert!(
+            out.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            out.diagnostics
+        );
+
+        for bad in [
+            // Continue with value expression
+            "Sub bad()\n    Loop\n        Continue 1\n    End Loop\nEnd Sub\n",
+            // Lifetime with tick in type position
+            "Function bad(x: Borrow 'a str) Returns i32\n    Return 0\nEnd Function\n",
+            // Value-position If without Else
+            "Function bad(c: bool) Returns i32\n    Dim x = If c Then 1 End If\n    Return x\nEnd Function\n",
+            // Inline If branch using Yield
+            "Function bad(c: bool) Returns i32\n    Dim x = If c Then Yield 1 Else 2 End If\n    Return x\nEnd Function\n",
+            // Yield not final statement
+            "Function bad(c: bool) Returns i32\n    Dim x = If c Then\n        Yield 1\n        Dim y = 2\n    Else\n        Yield 0\n    End If\n    Return x\nEnd Function\n",
+            // Yield inside Sub closure
+            "Sub bad()\n    Dim f = Sub()\n        Yield 1\n    End Sub\nEnd Sub\n",
+            // Yield inside let-else
+            "Sub bad(opt: Option Of i32)\n    Dim Some(x) = opt Else\n        Yield 1\n    End Dim\nEnd Sub\n",
+            // || combined with Let chain
+            "Sub bad(opt: Option Of i32, flag: bool)\n    If Let Some(x) = opt || flag Then\n        Return\n    End If\nEnd Sub\n",
+            // Reserved label names '_ and 'static
+            "Sub bad()\n    '_: Loop\n        Break '_\n    End Loop\nEnd Sub\n",
+            "Sub bad()\n    'static: Loop\n        Break 'static\n    End Loop\nEnd Sub\n",
+        ] {
+            let res = parse(bad);
+            assert!(
+                !res.diagnostics.is_empty(),
+                "expected parser diagnostic for:\n{bad}"
+            );
+        }
+
+        // Generalized parameter patterns after Of type args (R1 #1)
+        let param_src = "\
+Function after_of(opt: Option Of u32, Mutable acc: u32, _: i32, Borrow r: Borrow i32, (p, q): (i32, i32)) Returns u32
+    Return acc + opt.unwrap_or(0) + (*r + p + q) As u32
+End Function
+";
+        let param_out = parse(param_src);
+        assert!(
+            param_out.diagnostics.is_empty(),
+            "unexpected diagnostics on generalized params after Of: {:?}",
+            param_out.diagnostics
+        );
+
+        // Malformed value-position If must not leak opener stack into following function (R1 #6)
+        let recovery_src = "\
+Function broken(c: bool) Returns i32
+    Dim x = If c Then Yield 1 Else 2 End If
+    Return x
+End Function
+
+Function ok() Returns i32
+    Return 1
+End Function
+";
+        let rec_out = parse(recovery_src);
+        assert!(!rec_out.diagnostics.is_empty());
+        assert!(
+            rec_out.module.items.len() >= 2,
+            "parser should recover cleanly to parse following Function"
+        );
     }
 }

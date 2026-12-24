@@ -909,7 +909,7 @@ fn evaluate_candidate(
         .arg("--crate-type")
         .arg("lib")
         .arg("--edition")
-        .arg("2021")
+        .arg("2024")
         .arg("--crate-name")
         .arg("solution")
         .arg("--error-format=json")
@@ -1182,7 +1182,7 @@ fn run_test_suite(
 
     let comp = match Command::new("rustc")
         .arg("--edition")
-        .arg("2021")
+        .arg("2024")
         .arg("--test")
         .arg("--error-format=json")
         .arg("--extern")

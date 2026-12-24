@@ -1,0 +1,8 @@
+{
+  "id": "P28",
+  "category": "C04_early_return_try_control_flow",
+  "description": "Labeled Loop, While, For, Block, Break, Continue, and escaped control keywords round-trip identically",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}

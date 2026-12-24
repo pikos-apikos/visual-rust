@@ -86,7 +86,7 @@ impl<'a> Lexer<'a> {
                     self.lex_string();
                 }
                 b'\'' => {
-                    self.lex_char();
+                    self.lex_char_or_label();
                 }
                 b'0'..=b'9' => {
                     self.lex_number();
@@ -715,6 +715,35 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    fn lex_char_or_label(&mut self) {
+        let start = self.pos;
+        // Leading `'` begins Label(ident) iff followed by ident-start + ident-continue
+        // and the next byte is NOT `'`.
+        if let Some(after_quote) = self.src.get(start + 1..)
+            && let Some(first_ch) = after_quote.chars().next()
+            && is_ident_start_char(first_ch)
+        {
+            let mut end = start + 1 + first_ch.len_utf8();
+            while let Some(rest) = self.src.get(end..) {
+                if let Some(ch) = rest.chars().next()
+                    && is_ident_continue_char(ch)
+                {
+                    end += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if self.bytes.get(end) != Some(&b'\'') {
+                let name = self.src.get(start + 1..end).unwrap_or_default().to_owned();
+                self.pos = end;
+                self.tokens
+                    .push(Token::new(TokenKind::Label(name), Span::new(start, end)));
+                return;
+            }
+        }
+        self.lex_char();
+    }
+
     fn lex_char(&mut self) {
         let start = self.pos;
         self.pos += 1; // opening '\''
@@ -924,6 +953,8 @@ impl<'a> Lexer<'a> {
             (b'=', Some(b'>'), _) => (TokenKind::FatArrow, 2),
             (b'=', Some(b'='), _) => (TokenKind::EqEq, 2),
             (b'!', Some(b'='), _) => (TokenKind::NotEq, 2),
+            (b'<', Some(b'<'), Some(b'=')) => (TokenKind::ShlEq, 3),
+            (b'>', Some(b'>'), Some(b'=')) => (TokenKind::ShrEq, 3),
             (b'<', Some(b'='), _) => (TokenKind::Le, 2),
             (b'<', Some(b'<'), _) => (TokenKind::Shl, 2),
             (b'>', Some(b'='), _) => (TokenKind::Ge, 2),
@@ -933,6 +964,9 @@ impl<'a> Lexer<'a> {
             (b'*', Some(b'='), _) => (TokenKind::StarEq, 2),
             (b'/', Some(b'='), _) => (TokenKind::SlashEq, 2),
             (b'%', Some(b'='), _) => (TokenKind::PercentEq, 2),
+            (b'&', Some(b'='), _) => (TokenKind::AmpEq, 2),
+            (b'|', Some(b'='), _) => (TokenKind::PipeEq, 2),
+            (b'^', Some(b'='), _) => (TokenKind::CaretEq, 2),
             (b'&', Some(b'&'), _) => (TokenKind::AmpAmp, 2),
             (b'|', Some(b'|'), _) => (TokenKind::PipePipe, 2),
             (b'(', _, _) => {
@@ -1239,10 +1273,42 @@ my_macro!
 
     #[test]
     fn rejects_unterminated_char_literal_outside_opaque_islands() {
-        let src = "Dim c = 'x";
+        let src = "Dim c = '0";
         let out = Lexer::new(src).tokenize();
         assert_eq!(out.diagnostics.len(), 1);
         assert_eq!(out.diagnostics[0].code.as_deref(), Some("VR0003"));
+    }
+
+    #[test]
+    fn lexes_labels_char_literals_and_bitwise_assign_tokens() {
+        let src =
+            "'scan: Loop\nDim c = 'a'\nDim d = '0'\nx &= 1\nx |= 2\nx ^= 3\nx <<= 4\nx >>= 5\n";
+        let out = Lexer::new(src).tokenize();
+        assert!(
+            out.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            out.diagnostics
+        );
+        assert!(
+            out.tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::Label(String::from("scan")))
+        );
+        assert!(
+            out.tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::CharLit(String::from("'a'")))
+        );
+        assert!(
+            out.tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::CharLit(String::from("'0'")))
+        );
+        assert!(out.tokens.iter().any(|t| t.kind == TokenKind::AmpEq));
+        assert!(out.tokens.iter().any(|t| t.kind == TokenKind::PipeEq));
+        assert!(out.tokens.iter().any(|t| t.kind == TokenKind::CaretEq));
+        assert!(out.tokens.iter().any(|t| t.kind == TokenKind::ShlEq));
+        assert!(out.tokens.iter().any(|t| t.kind == TokenKind::ShrEq));
     }
 
     #[test]

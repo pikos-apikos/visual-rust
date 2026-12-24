@@ -1,1 +1,6 @@
-pub fn skip() { for i in 0..5 { if i == 2 { continue; } } }
+pub fn f() -> i32 {
+    let x = 'blk: {
+        break 'blk 1;
+    };
+    return x;
+}

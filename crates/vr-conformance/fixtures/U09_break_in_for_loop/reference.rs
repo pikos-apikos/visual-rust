@@ -1,1 +1,6 @@
-pub fn stop() { for i in 0..5 { if i == 2 { break; } } }
+pub fn f() -> i32 {
+    let x = loop {
+        break 1;
+    };
+    return x;
+}

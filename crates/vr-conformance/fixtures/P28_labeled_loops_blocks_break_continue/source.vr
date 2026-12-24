@@ -1,0 +1,45 @@
+Function scan_sum(`block`: i32) Returns i32
+    Dim Mutable total: i32 = 0
+    Dim Mutable i: i32 = 0
+    'outer: Loop
+        If i >= `block` Then
+            Break 'outer
+        End If
+        i += 1
+        If i == 2 Then
+            Continue 'outer
+        End If
+        total += i
+    End Loop
+
+    'rows: For r In 0..4
+        Dim Mutable c: i32 = 0
+        'cols: While c < 4
+            c += 1
+            If r == 1 && c == 2 Then
+                Continue 'rows
+            End If
+            If r == 2 && c == 3 Then
+                Break 'cols
+            End If
+            If r == 3 && c == 2 Then
+                Break 'rows
+            End If
+            total += 1
+        End While
+    End For
+
+    'done: Block
+        If total > 0 Then
+            total += 10
+            Break 'done
+        End If
+        total = -1
+    End Block
+
+    Return total
+End Function
+
+Sub main()
+    println!("{}", scan_sum(5))
+End Sub

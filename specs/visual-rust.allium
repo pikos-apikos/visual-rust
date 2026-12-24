@@ -104,6 +104,14 @@ contract DeterministicTranspiler {
         -- statements, and argument/return-position Impl Trait types round-trip deterministically
         -- while keeping inline mod blocks, ref binding patterns, and unsupported Impl positions fail-closed.
 
+    @invariant Wave4aSyntaxFidelity
+        -- Bitwise binary and compound-assignment operators, labeled Loop/While/For/Block with
+        -- Break/Continue, If/Else If/While Let-chains and Dim-Else (let-else), or/range/double-ref
+        -- patterns, generalized function parameter patterns, value-position If expressions, and
+        -- inferred/explicit block-bodied Function closures with Yield round-trip deterministically
+        -- while keeping unsafe, raw pointers, asm, extern, const generics, HRTB, and value-position
+        -- loop/block expressions fail-closed.
+
     @invariant ZeroRuntimeSemantics
         -- Lowered Rust uses native rustc borrow checking with no custom runtime.
 }

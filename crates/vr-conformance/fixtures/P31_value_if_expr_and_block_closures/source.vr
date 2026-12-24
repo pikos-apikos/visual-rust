@@ -1,0 +1,39 @@
+Function pick_value(x: i32, opt: Option Of i32) Returns i32
+    Dim inline_val = If x > 0 Then x * 2 Else 0 End If
+    Dim block_val = If Let Some(v) = opt Then
+        Dim scaled = v + 1
+        Yield scaled * 2
+    Else If x < 0 Then
+        Return -99
+    Else
+        Yield inline_val + 1
+    End If
+    Dim combined = (If x > 0 Then 10 Else 20 End If) + block_val
+    Return combined
+End Function
+
+Sub run_with_callback(Mutable cb: Impl FnMut(i32) Returns bool)
+    Dim Mutable i: i32 = 0
+    While i < 5
+        If !cb(i) Then
+            Break
+        End If
+        i += 1
+    End While
+End Sub
+
+Sub main()
+    println!("{}", pick_value(3, Some(4)))
+    println!("{}", pick_value(3, None))
+    println!("{}", pick_value(-1, None))
+    Dim Mutable out: Vec Of i32 = Vec::new()
+    run_with_callback(Function(v)
+        out.push(v)
+        Yield v < 2
+    End Function)
+    Dim doubled: Vec Of i32 = out.iter().map(Function(Borrow x) Returns i32
+        Dim y = x * 2
+        Yield y
+    End Function).collect()
+    println!("{:?}", doubled)
+End Sub

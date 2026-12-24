@@ -502,7 +502,7 @@ fn run_check<WOut: Write, WErr: Write>(
         .arg("--crate-type")
         .arg("lib")
         .arg("--edition")
-        .arg("2021")
+        .arg("2024")
         .arg("--error-format=json")
         .arg("--emit=metadata")
         .arg("-o")
@@ -628,7 +628,7 @@ fn run_build<WOut: Write, WErr: Write>(
 
     let output = match ProcessCommand::new("rustc")
         .arg("--edition")
-        .arg("2021")
+        .arg("2024")
         .arg("--error-format=json")
         .arg("--emit=link")
         .arg("--crate-type")

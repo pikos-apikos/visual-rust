@@ -1,0 +1,29 @@
+Function classify(a: Option Of i32, b: Option Of i32, flag: bool) Returns i32
+    Dim Some(base) = a Else
+        Return -1
+    End Dim
+    If flag && Let Some(v) = b && v > 0 Then
+        Return base + v
+    Else If Let Some(v) = b Then
+        Return base - v
+    Else
+        Return base
+    End If
+End Function
+
+Function pop_positive(items: Borrow Mutable Vec Of i32) Returns i32
+    Dim Mutable sum: i32 = 0
+    While Let Some(v) = items.pop() && v > 0
+        sum += v
+    End While
+    Return sum
+End Function
+
+Sub main()
+    println!("{}", classify(Some(10), Some(5), true))
+    println!("{}", classify(Some(10), Some(-2), true))
+    println!("{}", classify(None, Some(1), false))
+    Dim Mutable v = vec![0, 3, 4]
+    Dim sum = pop_positive(Borrow Mutable v)
+    println!("{}", sum)
+End Sub

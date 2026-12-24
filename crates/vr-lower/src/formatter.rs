@@ -1,10 +1,10 @@
 use vr_syntax::{
     ArrayLength, AssignOp, AstModule, BinaryOp, CaseArmBody, ClosureExpr, ClosureKind,
-    ClosureParam, ConstDecl, Expr, FunctionDecl, FunctionSig, GenericParam, GenericParams,
-    ImplBound, ImplItem, Item, MacroDelim, ModuleDecl, OpaqueAttr, OpaqueMacro, Param,
-    PathRootKind, Pattern, SelfKind, StaticDecl, Stmt, SubDecl, SubSig, TraitItem, TypeExpr,
-    UnaryOp, UseDecl, UsePath, UseTree, VariantPayload, Visibility, WhereClause, WherePredicate,
-    canonical_vr_ident,
+    ClosureParam, Condition, ConditionTerm, ConstDecl, Expr, FunctionDecl, FunctionSig,
+    GenericParam, GenericParams, IfBranch, IfExpr, ImplBound, ImplItem, Item, MacroDelim,
+    ModuleDecl, OpaqueAttr, OpaqueMacro, Param, PathRootKind, Pattern, SelfKind, StaticDecl, Stmt,
+    SubDecl, SubSig, TraitItem, TypeExpr, UnaryOp, UseDecl, UsePath, UseTree, VariantPayload,
+    Visibility, WhereClause, WherePredicate, canonical_vr_ident,
 };
 
 use crate::lowerer::{
@@ -225,8 +225,8 @@ impl VrFmt {
                     SelfKind::Borrow => self.out.push_str("Borrow self"),
                     SelfKind::BorrowMut => self.out.push_str("Borrow Mutable self"),
                 },
-                Param::Typed { name, ty, .. } => {
-                    self.push_ident(name);
+                Param::Typed { pattern, ty, .. } => {
+                    self.format_pattern(pattern);
                     self.out.push_str(": ");
                     self.format_type(ty);
                 }
@@ -659,7 +659,16 @@ impl VrFmt {
                 }
                 self.out.push_str(" = ");
                 self.format_expr(&d.value, indent);
-                self.out.push('\n');
+                if let Some(else_body) = &d.else_body {
+                    self.out.push_str(" Else\n");
+                    for s in else_body {
+                        self.format_stmt(s, indent + 1);
+                    }
+                    self.push_indent(indent);
+                    self.out.push_str("End Dim\n");
+                } else {
+                    self.out.push('\n');
+                }
             }
             Stmt::Using(u) => {
                 self.push_indent(indent);
@@ -687,6 +696,28 @@ impl VrFmt {
                 }
                 self.out.push('\n');
             }
+            Stmt::Break { label, value, .. } => {
+                self.push_indent(indent);
+                self.out.push_str("Break");
+                if let Some((lbl, _)) = label {
+                    self.out.push_str(" '");
+                    self.out.push_str(lbl);
+                }
+                if let Some(v) = value {
+                    self.out.push(' ');
+                    self.format_expr(v, indent);
+                }
+                self.out.push('\n');
+            }
+            Stmt::Continue { label, .. } => {
+                self.push_indent(indent);
+                self.out.push_str("Continue");
+                if let Some((lbl, _)) = label {
+                    self.out.push_str(" '");
+                    self.out.push_str(lbl);
+                }
+                self.out.push('\n');
+            }
             Stmt::Assign {
                 target, op, value, ..
             } => {
@@ -699,6 +730,11 @@ impl VrFmt {
                     AssignOp::MulAssign => " *= ",
                     AssignOp::DivAssign => " /= ",
                     AssignOp::RemAssign => " %= ",
+                    AssignOp::BitAndAssign => " &= ",
+                    AssignOp::BitOrAssign => " |= ",
+                    AssignOp::BitXorAssign => " ^= ",
+                    AssignOp::ShlAssign => " <<= ",
+                    AssignOp::ShrAssign => " >>= ",
                 };
                 self.out.push_str(op_str);
                 self.format_expr(value, indent);
@@ -712,7 +748,7 @@ impl VrFmt {
             Stmt::If(i) => {
                 self.push_indent(indent);
                 self.out.push_str("If ");
-                self.format_expr(&i.condition, indent);
+                self.format_condition(&i.condition, indent);
                 self.out.push_str(" Then\n");
                 for s in &i.then_body {
                     self.format_stmt(s, indent + 1);
@@ -720,7 +756,7 @@ impl VrFmt {
                 for (c, b) in &i.else_if_branches {
                     self.push_indent(indent);
                     self.out.push_str("Else If ");
-                    self.format_expr(c, indent);
+                    self.format_condition(c, indent);
                     self.out.push_str(" Then\n");
                     for s in b {
                         self.format_stmt(s, indent + 1);
@@ -736,40 +772,41 @@ impl VrFmt {
                 self.push_indent(indent);
                 self.out.push_str("End If\n");
             }
+            Stmt::Loop(l) => {
+                self.push_indent(indent);
+                self.format_label_prefix(&l.label);
+                self.out.push_str("Loop\n");
+                for s in &l.body {
+                    self.format_stmt(s, indent + 1);
+                }
+                self.push_indent(indent);
+                self.out.push_str("End Loop\n");
+            }
+            Stmt::Block(b) => {
+                self.push_indent(indent);
+                self.format_label_prefix(&b.label);
+                self.out.push_str("Block\n");
+                for s in &b.body {
+                    self.format_stmt(s, indent + 1);
+                }
+                self.push_indent(indent);
+                self.out.push_str("End Block\n");
+            }
             Stmt::While(w) => {
                 self.push_indent(indent);
-                match w {
-                    vr_syntax::WhileStmt::Condition {
-                        condition, body, ..
-                    } => {
-                        self.out.push_str("While ");
-                        self.format_expr(condition, indent);
-                        self.out.push('\n');
-                        for s in body {
-                            self.format_stmt(s, indent + 1);
-                        }
-                    }
-                    vr_syntax::WhileStmt::WhileLet {
-                        pattern,
-                        expr,
-                        body,
-                        ..
-                    } => {
-                        self.out.push_str("While Let ");
-                        self.format_pattern(pattern);
-                        self.out.push_str(" = ");
-                        self.format_expr(expr, indent);
-                        self.out.push('\n');
-                        for s in body {
-                            self.format_stmt(s, indent + 1);
-                        }
-                    }
+                self.format_label_prefix(&w.label);
+                self.out.push_str("While ");
+                self.format_condition(&w.condition, indent);
+                self.out.push('\n');
+                for s in &w.body {
+                    self.format_stmt(s, indent + 1);
                 }
                 self.push_indent(indent);
                 self.out.push_str("End While\n");
             }
             Stmt::For(f) => {
                 self.push_indent(indent);
+                self.format_label_prefix(&f.label);
                 self.out.push_str("For ");
                 self.format_pattern(&f.pattern);
                 self.out.push_str(" In ");
@@ -1020,6 +1057,24 @@ impl VrFmt {
                 }
             }
             Pattern::Literal { raw, .. } => self.out.push_str(raw),
+            Pattern::Range {
+                start,
+                end,
+                inclusive,
+                ..
+            } => {
+                self.out.push_str(start);
+                self.out.push_str(if *inclusive { "..=" } else { ".." });
+                self.out.push_str(end);
+            }
+            Pattern::Or { pats, .. } => {
+                for (i, p) in pats.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(" | ");
+                    }
+                    self.format_pattern(p);
+                }
+            }
             Pattern::Tuple { elems, .. } => {
                 self.out.push('(');
                 for (i, e) in elems.iter().enumerate() {
@@ -1122,11 +1177,13 @@ impl VrFmt {
                 ..
             } => {
                 if let Some(s_expr) = start {
-                    self.format_expr(s_expr, indent);
+                    let wrap = matches!(s_expr.as_ref(), Expr::If(_));
+                    self.format_expr_with_parens(s_expr, indent, wrap);
                 }
                 self.out.push_str(if *inclusive { "..=" } else { ".." });
                 if let Some(e_expr) = end {
-                    self.format_expr(e_expr, indent);
+                    let wrap = matches!(e_expr.as_ref(), Expr::If(_));
+                    self.format_expr_with_parens(e_expr, indent, wrap);
                 }
             }
             Expr::Paren { inner, .. } => {
@@ -1225,6 +1282,11 @@ impl VrFmt {
                     BinaryOp::Mul => " * ",
                     BinaryOp::Div => " / ",
                     BinaryOp::Rem => " % ",
+                    BinaryOp::BitAnd => " & ",
+                    BinaryOp::BitOr => " | ",
+                    BinaryOp::BitXor => " ^ ",
+                    BinaryOp::Shl => " << ",
+                    BinaryOp::Shr => " >> ",
                     BinaryOp::Eq => " == ",
                     BinaryOp::NotEq => " != ",
                     BinaryOp::Lt => " < ",
@@ -1294,7 +1356,100 @@ impl VrFmt {
                 self.out.push(']');
             }
             Expr::Closure(c) => self.format_closure_with_move(c, c.is_move, indent),
+            Expr::If(i) => self.format_if_expr(i, indent),
             Expr::OpaqueMacro(m) => self.format_macro(m),
+        }
+    }
+
+    fn format_label_prefix(&mut self, label: &Option<(String, vr_spans::Span)>) {
+        if let Some((lbl, _)) = label {
+            self.out.push('\'');
+            self.out.push_str(lbl);
+            self.out.push_str(": ");
+        }
+    }
+
+    fn format_condition(&mut self, cond: &Condition, indent: usize) {
+        match cond {
+            Condition::Expr(e) => self.format_expr(e, indent),
+            Condition::Chain { terms, .. } => {
+                for (i, term) in terms.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(" && ");
+                    }
+                    match term {
+                        ConditionTerm::Let { pattern, expr, .. } => {
+                            self.out.push_str("Let ");
+                            self.format_pattern(pattern);
+                            self.out.push_str(" = ");
+                            self.format_expr(expr, indent);
+                        }
+                        ConditionTerm::Expr(e) => self.format_expr(e, indent),
+                    }
+                }
+            }
+        }
+    }
+
+    fn format_if_expr(&mut self, i: &IfExpr, indent: usize) {
+        let is_inline = |b: &IfBranch| {
+            b.stmts.is_empty()
+                && b.yield_expr
+                    .as_deref()
+                    .is_some_and(|e| !matches!(e, Expr::If(_)))
+        };
+        let all_inline = is_inline(&i.then_branch)
+            && i.else_if_branches.iter().all(|(_, b)| is_inline(b))
+            && is_inline(&i.else_branch);
+        if all_inline {
+            self.out.push_str("If ");
+            self.format_condition(&i.condition, indent);
+            self.out.push_str(" Then ");
+            if let Some(y) = &i.then_branch.yield_expr {
+                self.format_expr(y, indent);
+            }
+            for (c, b) in &i.else_if_branches {
+                self.out.push_str(" Else If ");
+                self.format_condition(c, indent);
+                self.out.push_str(" Then ");
+                if let Some(y) = &b.yield_expr {
+                    self.format_expr(y, indent);
+                }
+            }
+            self.out.push_str(" Else ");
+            if let Some(y) = &i.else_branch.yield_expr {
+                self.format_expr(y, indent);
+            }
+            self.out.push_str(" End If");
+            return;
+        }
+        self.out.push_str("If ");
+        self.format_condition(&i.condition, indent);
+        self.out.push_str(" Then\n");
+        self.format_if_branch_block(&i.then_branch, indent + 1);
+        for (c, b) in &i.else_if_branches {
+            self.push_indent(indent);
+            self.out.push_str("Else If ");
+            self.format_condition(c, indent);
+            self.out.push_str(" Then\n");
+            self.format_if_branch_block(b, indent + 1);
+        }
+        self.push_indent(indent);
+        self.out.push_str("Else\n");
+        self.format_if_branch_block(&i.else_branch, indent + 1);
+        self.push_indent(indent);
+        self.out.push_str("End If");
+    }
+
+    fn format_if_branch_block(&mut self, branch: &IfBranch, indent: usize) {
+        for s in &branch.stmts {
+            self.format_stmt(s, indent);
+        }
+        if let Some(y) = &branch.yield_expr {
+            self.push_indent(indent);
+            self.out.push_str("Yield ");
+            self.format_expr(y, indent);
+            self.out.push('\n');
         }
     }
 
@@ -1309,14 +1464,27 @@ impl VrFmt {
                 self.out.push_str(") => ");
                 self.format_expr(body, indent);
             }
-            ClosureKind::BlockFunction { return_type, body } => {
+            ClosureKind::BlockFunction {
+                return_type,
+                body,
+                yield_expr,
+            } => {
                 self.out.push_str("Function(");
                 self.format_closure_params(&c.params);
-                self.out.push_str(") Returns ");
-                self.format_type(return_type);
+                self.out.push(')');
+                if let Some(rt) = return_type {
+                    self.out.push_str(" Returns ");
+                    self.format_type(rt);
+                }
                 self.out.push('\n');
                 for s in body {
                     self.format_stmt(s, indent + 1);
+                }
+                if let Some(y) = yield_expr {
+                    self.push_indent(indent + 1);
+                    self.out.push_str("Yield ");
+                    self.format_expr(y, indent + 1);
+                    self.out.push('\n');
                 }
                 self.push_indent(indent);
                 self.out.push_str("End Function");
@@ -1660,8 +1828,11 @@ mod tests {
                     span: s,
                 }),
                 params: vec![Param::Typed {
-                    name: String::from("c"),
-                    name_span: s,
+                    pattern: Pattern::Ident {
+                        is_mutable: false,
+                        name: String::from("c"),
+                        span: s,
+                    },
                     ty: TypeExpr::Borrow {
                         lifetime: None,
                         is_mutable: true,

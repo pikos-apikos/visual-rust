@@ -1,4 +1,5 @@
 use vr_spans::{Diagnostic, DiagnosticOrigin, Span};
+use vr_syntax::is_rust_raw_keyword;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RsTokenKind {
@@ -49,12 +50,17 @@ pub enum RsTokenKind {
     Percent,
     PercentEq,
     Amp,
+    AmpEq,
     AmpAmp,
     Pipe,
+    PipeEq,
     PipePipe,
     Caret,
+    CaretEq,
     Shl,
+    ShlEq,
     Shr,
+    ShrEq,
     Underscore,
     Eof,
 }
@@ -819,6 +825,8 @@ impl<'a> RsLexer<'a> {
             (b'=', Some(b'>'), _) => (RsTokenKind::FatArrow, 2),
             (b'=', Some(b'='), _) => (RsTokenKind::EqEq, 2),
             (b'!', Some(b'='), _) => (RsTokenKind::NotEq, 2),
+            (b'<', Some(b'<'), Some(b'=')) => (RsTokenKind::ShlEq, 3),
+            (b'>', Some(b'>'), Some(b'=')) => (RsTokenKind::ShrEq, 3),
             (b'<', Some(b'='), _) => (RsTokenKind::Le, 2),
             (b'<', Some(b'<'), _) => (RsTokenKind::Shl, 2),
             (b'>', Some(b'='), _) => (RsTokenKind::Ge, 2),
@@ -828,6 +836,9 @@ impl<'a> RsLexer<'a> {
             (b'*', Some(b'='), _) => (RsTokenKind::StarEq, 2),
             (b'/', Some(b'='), _) => (RsTokenKind::SlashEq, 2),
             (b'%', Some(b'='), _) => (RsTokenKind::PercentEq, 2),
+            (b'&', Some(b'='), _) => (RsTokenKind::AmpEq, 2),
+            (b'|', Some(b'='), _) => (RsTokenKind::PipeEq, 2),
+            (b'^', Some(b'='), _) => (RsTokenKind::CaretEq, 2),
             (b'&', Some(b'&'), _) => (RsTokenKind::AmpAmp, 2),
             (b'|', Some(b'|'), _) => (RsTokenKind::PipePipe, 2),
             (b'(', _, _) => (RsTokenKind::LParen, 1),
@@ -842,14 +853,14 @@ impl<'a> RsLexer<'a> {
             (b'.', _, _) => (RsTokenKind::Dot, 1),
             (b'?', _, _) => (RsTokenKind::Question, 1),
             (b'!', _, _) => {
-                let prev_is_ident = self
-                    .tokens
-                    .last()
-                    .is_some_and(|t| matches!(t.kind, RsTokenKind::Ident(_)));
+                let prev_is_macro_ident = self.tokens.last().is_some_and(|t| match &t.kind {
+                    RsTokenKind::Ident(name) => !is_rust_raw_keyword(name),
+                    _ => false,
+                });
                 self.pos += 1;
                 self.tokens
                     .push(RsToken::new(RsTokenKind::Bang, Span::new(start, self.pos)));
-                if prev_is_ident {
+                if prev_is_macro_ident {
                     let _ = self.try_lex_opaque_macro_body();
                 }
                 return;
@@ -940,6 +951,26 @@ mod tests {
             out.tokens
                 .iter()
                 .any(|t| t.kind == RsTokenKind::CharLit(String::from("'\u{03b1}'")))
+        );
+    }
+
+    #[test]
+    fn does_not_mislex_keyword_before_bang_as_opaque_macro() {
+        let src = "if !yield_(x) { return; } while !done() {} return !flag;";
+        let out = RsLexer::new(src).tokenize();
+        assert!(out.diagnostics.is_empty());
+        assert!(
+            !out.tokens
+                .iter()
+                .any(|t| matches!(t.kind, RsTokenKind::OpaqueRust(_))),
+            "keyword before `!` must not lex as opaque macro: {:?}",
+            out.tokens
+        );
+        assert_eq!(out.tokens[0].kind, RsTokenKind::Ident(String::from("if")));
+        assert_eq!(out.tokens[1].kind, RsTokenKind::Bang);
+        assert_eq!(
+            out.tokens[2].kind,
+            RsTokenKind::Ident(String::from("yield_"))
         );
     }
 }

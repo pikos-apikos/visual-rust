@@ -6,13 +6,13 @@ pub mod parser;
 pub mod token;
 
 pub use ast::{
-    ArrayLength, AssignOp, AstModule, BinaryOp, CaseArm, CaseArmBody, ClosureExpr, ClosureKind,
-    ClosureParam, ConstDecl, DimStmt, EnumDecl, EnumVariant, Expr, FnTraitKind, ForStmt,
-    FunctionDecl, FunctionSig, GenericParam, GenericParams, IfStmt, ImplBound, ImplDecl, ImplItem,
-    Item, MacroDelim, MatchStmt, ModuleDecl, OpaqueAttr, OpaqueMacro, Param, Pattern, SelfKind,
-    StaticDecl, Stmt, StructDecl, StructField, SubDecl, SubSig, TraitDecl, TraitItem, TypeExpr,
-    UnaryOp, UseDecl, UsePath, UseTree, UsingStmt, VariantPayload, Visibility, WhereClause,
-    WherePredicate, WhileStmt,
+    ArrayLength, AssignOp, AstModule, BinaryOp, BlockStmt, CaseArm, CaseArmBody, ClosureExpr,
+    ClosureKind, ClosureParam, Condition, ConditionTerm, ConstDecl, DimStmt, EnumDecl, EnumVariant,
+    Expr, FnTraitKind, ForStmt, FunctionDecl, FunctionSig, GenericParam, GenericParams, IfBranch,
+    IfExpr, IfStmt, ImplBound, ImplDecl, ImplItem, Item, LoopStmt, MacroDelim, MatchStmt,
+    ModuleDecl, OpaqueAttr, OpaqueMacro, Param, Pattern, SelfKind, StaticDecl, Stmt, StructDecl,
+    StructField, SubDecl, SubSig, TraitDecl, TraitItem, TypeExpr, UnaryOp, UseDecl, UsePath,
+    UseTree, UsingStmt, VariantPayload, Visibility, WhereClause, WherePredicate, WhileStmt,
 };
 pub use lexer::{LexOutput, Lexer};
 pub use parser::{ParseOutput, Parser, parse};

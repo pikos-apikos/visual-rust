@@ -12,11 +12,11 @@ pub const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Symbolic command string for binary compilation (never contains temp paths).
 pub const CMD_COMPILE_BIN: &str =
-    "rustc --edition 2021 --crate-type bin -D warnings --error-format=json -o <out> <src>";
+    "rustc --edition 2024 --crate-type bin -D warnings --error-format=json -o <out> <src>";
 
 /// Symbolic command string for library metadata compilation (never contains temp paths).
 pub const CMD_COMPILE_LIB: &str =
-    "rustc --edition 2021 --crate-type lib --error-format=json --emit=metadata -o <rmeta> <src>";
+    "rustc --edition 2024 --crate-type lib --error-format=json --emit=metadata -o <rmeta> <src>";
 
 /// Symbolic command string for unlowering checks.
 pub const CMD_UNLOWER: &str = "vr-lower::Unlowerer::unlower(<src>)";
@@ -140,7 +140,7 @@ pub fn compile_bin(
 
     let output = Command::new("rustc")
         .arg("--edition")
-        .arg("2021")
+        .arg("2024")
         .arg("--crate-type")
         .arg("bin")
         .arg("-D")
@@ -179,7 +179,7 @@ pub fn compile_lib_metadata(
 
     let output = Command::new("rustc")
         .arg("--edition")
-        .arg("2021")
+        .arg("2024")
         .arg("--crate-type")
         .arg("lib")
         .arg("--error-format=json")
