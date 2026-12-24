@@ -1,10 +1,10 @@
 use vr_syntax::{
-    ArrayLength, AssignOp, AstModule, BinaryOp, CaseArmBody, ClosureExpr, ClosureKind,
+    ArrayLength, AssignOp, AstModule, BinaryOp, BlockExpr, CaseArmBody, ClosureExpr, ClosureKind,
     ClosureParam, Condition, ConditionTerm, ConstDecl, Expr, FunctionDecl, FunctionSig,
     GenericParam, GenericParams, IfBranch, IfExpr, ImplBound, ImplItem, Item, MacroDelim,
-    ModuleDecl, OpaqueAttr, OpaqueMacro, Param, PathRootKind, Pattern, SelfKind, StaticDecl, Stmt,
-    SubDecl, SubSig, TraitItem, TypeExpr, UnaryOp, UseDecl, UsePath, UseTree, VariantPayload,
-    Visibility, WhereClause, WherePredicate, canonical_vr_ident,
+    MatchStmt, ModuleDecl, OpaqueAttr, OpaqueMacro, Param, PathRootKind, Pattern, SelfKind,
+    StaticDecl, Stmt, SubDecl, SubSig, TraitItem, TypeExpr, UnaryOp, UseDecl, UsePath, UseTree,
+    VariantPayload, Visibility, WhereClause, WherePredicate, canonical_vr_ident,
 };
 
 use crate::lowerer::{
@@ -657,15 +657,19 @@ impl VrFmt {
                     self.out.push_str(": ");
                     self.format_type(ty);
                 }
-                self.out.push_str(" = ");
-                self.format_expr(&d.value, indent);
-                if let Some(else_body) = &d.else_body {
-                    self.out.push_str(" Else\n");
-                    for s in else_body {
-                        self.format_stmt(s, indent + 1);
+                if let Some(val) = &d.value {
+                    self.out.push_str(" = ");
+                    self.format_expr(val, indent);
+                    if let Some(else_body) = &d.else_body {
+                        self.out.push_str(" Else\n");
+                        for s in else_body {
+                            self.format_stmt(s, indent + 1);
+                        }
+                        self.push_indent(indent);
+                        self.out.push_str("End Dim\n");
+                    } else {
+                        self.out.push('\n');
                     }
-                    self.push_indent(indent);
-                    self.out.push_str("End Dim\n");
                 } else {
                     self.out.push('\n');
                 }
@@ -820,33 +824,8 @@ impl VrFmt {
             }
             Stmt::Match(m) => {
                 self.push_indent(indent);
-                self.out.push_str("Match ");
-                self.format_expr(&m.scrutinee, indent);
+                self.format_match_body(m, indent);
                 self.out.push('\n');
-                for arm in &m.arms {
-                    self.push_indent(indent + 1);
-                    self.out.push_str("Case ");
-                    self.format_pattern(&arm.pattern);
-                    if let Some(g) = &arm.guard {
-                        self.out.push_str(" If ");
-                        self.format_expr(g, indent + 1);
-                    }
-                    match &arm.body {
-                        CaseArmBody::Block(stmts) => {
-                            self.out.push('\n');
-                            for s in stmts {
-                                self.format_stmt(s, indent + 2);
-                            }
-                        }
-                        CaseArmBody::Expr(expr) => {
-                            self.out.push_str(" => ");
-                            self.format_expr(expr, indent + 1);
-                            self.out.push('\n');
-                        }
-                    }
-                }
-                self.push_indent(indent);
-                self.out.push_str("End Match\n");
             }
         }
     }
@@ -1124,7 +1103,10 @@ impl VrFmt {
         match expr {
             Expr::Ident { name, .. } => self.push_ident(name),
             Expr::Path {
-                roots, segments, ..
+                roots,
+                segments,
+                turbofish,
+                ..
             } => {
                 self.format_path_roots(roots);
                 for (i, (seg, _)) in segments.iter().enumerate() {
@@ -1132,6 +1114,11 @@ impl VrFmt {
                         self.out.push_str("::");
                     }
                     self.push_ident(seg);
+                    for (seg_idx, args) in turbofish {
+                        if *seg_idx == i {
+                            self.format_turbofish(args);
+                        }
+                    }
                 }
             }
             Expr::Literal { raw, .. } => self.out.push_str(raw),
@@ -1139,6 +1126,7 @@ impl VrFmt {
                 roots,
                 path,
                 fields,
+                rest,
                 ..
             } => {
                 self.format_path_roots(roots);
@@ -1159,6 +1147,13 @@ impl VrFmt {
                         self.format_expr(v, indent);
                     }
                 }
+                if let Some(r) = rest {
+                    if !fields.is_empty() {
+                        self.out.push_str(", ");
+                    }
+                    self.out.push_str("..");
+                    self.format_expr(r, indent);
+                }
                 self.out.push_str(" }");
             }
             Expr::Index {
@@ -1177,12 +1172,18 @@ impl VrFmt {
                 ..
             } => {
                 if let Some(s_expr) = start {
-                    let wrap = matches!(s_expr.as_ref(), Expr::If(_));
+                    let wrap = matches!(
+                        s_expr.as_ref(),
+                        Expr::If(_) | Expr::Match(_) | Expr::Block(_)
+                    );
                     self.format_expr_with_parens(s_expr, indent, wrap);
                 }
                 self.out.push_str(if *inclusive { "..=" } else { ".." });
                 if let Some(e_expr) = end {
-                    let wrap = matches!(e_expr.as_ref(), Expr::If(_));
+                    let wrap = matches!(
+                        e_expr.as_ref(),
+                        Expr::If(_) | Expr::Match(_) | Expr::Block(_)
+                    );
                     self.format_expr_with_parens(e_expr, indent, wrap);
                 }
             }
@@ -1253,6 +1254,7 @@ impl VrFmt {
             Expr::MethodCall {
                 receiver,
                 method,
+                turbofish,
                 args,
                 ..
             } => {
@@ -1260,6 +1262,9 @@ impl VrFmt {
                 self.format_expr_with_parens(receiver, indent, wrap);
                 self.out.push('.');
                 self.push_ident(method);
+                if !turbofish.is_empty() {
+                    self.format_turbofish(turbofish);
+                }
                 self.out.push('(');
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
@@ -1357,8 +1362,73 @@ impl VrFmt {
             }
             Expr::Closure(c) => self.format_closure_with_move(c, c.is_move, indent),
             Expr::If(i) => self.format_if_expr(i, indent),
+            Expr::Match(m) => self.format_match_body(m, indent),
+            Expr::Block(b) => self.format_block_expr(b, indent),
             Expr::OpaqueMacro(m) => self.format_macro(m),
         }
+    }
+
+    fn format_turbofish(&mut self, args: &[TypeExpr]) {
+        self.out.push_str("::<");
+        for (i, arg) in args.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            self.format_type_arg(arg);
+        }
+        self.out.push('>');
+    }
+
+    fn format_match_body(&mut self, m: &MatchStmt, indent: usize) {
+        self.out.push_str("Match ");
+        self.format_expr(&m.scrutinee, indent);
+        self.out.push('\n');
+        for arm in &m.arms {
+            self.push_indent(indent + 1);
+            self.out.push_str("Case ");
+            self.format_pattern(&arm.pattern);
+            if let Some(g) = &arm.guard {
+                self.out.push_str(" If ");
+                self.format_expr(g, indent + 1);
+            }
+            match &arm.body {
+                CaseArmBody::Block { stmts, yield_expr } => {
+                    self.out.push('\n');
+                    for s in stmts {
+                        self.format_stmt(s, indent + 2);
+                    }
+                    if let Some(y) = yield_expr {
+                        self.push_indent(indent + 2);
+                        self.out.push_str("Yield ");
+                        self.format_expr(y, indent + 2);
+                        self.out.push('\n');
+                    }
+                }
+                CaseArmBody::Expr(expr) => {
+                    self.out.push_str(" => ");
+                    self.format_expr(expr, indent + 1);
+                    self.out.push('\n');
+                }
+            }
+        }
+        self.push_indent(indent);
+        self.out.push_str("End Match");
+    }
+
+    fn format_block_expr(&mut self, b: &BlockExpr, indent: usize) {
+        self.format_label_prefix(&b.label);
+        self.out.push_str("Block\n");
+        for s in &b.body {
+            self.format_stmt(s, indent + 1);
+        }
+        if let Some(y) = &b.yield_expr {
+            self.push_indent(indent + 1);
+            self.out.push_str("Yield ");
+            self.format_expr(y, indent + 1);
+            self.out.push('\n');
+        }
+        self.push_indent(indent);
+        self.out.push_str("End Block");
     }
 
     fn format_label_prefix(&mut self, label: &Option<(String, vr_spans::Span)>) {
@@ -1396,7 +1466,7 @@ impl VrFmt {
             b.stmts.is_empty()
                 && b.yield_expr
                     .as_deref()
-                    .is_some_and(|e| !matches!(e, Expr::If(_)))
+                    .is_some_and(|e| !matches!(e, Expr::If(_) | Expr::Match(_) | Expr::Block(_)))
         };
         let all_inline = is_inline(&i.then_branch)
             && i.else_if_branches.iter().all(|(_, b)| is_inline(b))
@@ -1903,6 +1973,7 @@ mod tests {
                             }),
                             method: String::from("pop"),
                             method_span: s,
+                            turbofish: vec![],
                             args: vec![],
                             span: s,
                         }),

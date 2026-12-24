@@ -1,0 +1,36 @@
+Struct Config
+    width: i32
+    height: i32
+    scale: i32
+End Struct
+
+Impl Config
+    Function defaults() Returns Self
+        Return Self { width: 80, height: 24, scale: 1 }
+    End Function
+End Impl
+
+Function compute(raw: Borrow str, flag: bool) Returns i32
+    Dim parsed: i32
+    If flag Then
+        parsed = raw.parse::<i32>().unwrap_or(0)
+    Else
+        parsed = 42
+    End If
+
+    Dim Mutable items = Vec::<i32>::new()
+    items.push(parsed)
+    items.push(std::mem::size_of::<u32>() As i32)
+    Dim total: i32 = items.iter().copied().sum::<i32>()
+
+    Dim base = Config::defaults()
+    Dim updated = Config { width: total, ..base }
+    Dim cloned = Config { ..updated }
+    Return cloned.width + cloned.height + cloned.scale
+End Function
+
+Sub main()
+    println!("{}", compute("123", true))
+    println!("{}", compute("bad", true))
+    println!("{}", compute("99", false))
+End Sub

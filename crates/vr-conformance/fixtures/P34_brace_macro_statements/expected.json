@@ -1,0 +1,8 @@
+{
+  "id": "P34",
+  "category": "C13_real_world_ts_rust_fail_closed",
+  "description": "Statement-position brace-delimited macros without trailing semicolons round-trip identically",
+  "kind": "positive",
+  "expected_verdict": "compile_run_match",
+  "expected_exit_code": 0
+}

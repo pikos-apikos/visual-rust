@@ -1,0 +1,42 @@
+Const SEED: i32 = Block
+    Dim a: i32 = 10
+    Dim b: i32 = 5
+    Yield a + b
+End Block
+
+Function evaluate(x: i32, y: i32) Returns i32
+    Dim matched = Match x
+        Case 0 => 100
+        Case 1
+            Dim scaled = y * 3
+            Yield scaled + 1
+        Case _ => Match y
+            Case 0 => 7
+            Case _ => y + 2
+        End Match
+    End Match
+
+    Dim blocked = 'pick: Block
+        If matched > 50 Then
+            Break 'pick matched
+        End If
+        Dim boosted = matched + SEED
+        Yield boosted
+    End Block
+
+    Dim Some(final_val) = Match blocked
+        Case 0 => None
+        Case v => Some(v)
+    End Match Else
+        Return -1
+    End Dim
+
+    Return final_val
+End Function
+
+Sub main()
+    println!("{}", evaluate(0, 2))
+    println!("{}", evaluate(1, 4))
+    println!("{}", evaluate(2, 0))
+    println!("{}", evaluate(2, 5))
+End Sub

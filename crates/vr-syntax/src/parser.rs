@@ -3,13 +3,14 @@ use std::collections::BTreeSet;
 use vr_spans::{Diagnostic, DiagnosticOrigin, LineIndex, Span};
 
 use crate::ast::{
-    ArrayLength, AssignOp, AstModule, BinaryOp, BlockStmt, CaseArm, CaseArmBody, ClosureExpr,
-    ClosureKind, ClosureParam, Condition, ConditionTerm, ConstDecl, DimStmt, EnumDecl, EnumVariant,
-    Expr, FnTraitKind, ForStmt, FunctionDecl, FunctionSig, GenericParam, GenericParams, IfBranch,
-    IfExpr, IfStmt, ImplBound, ImplDecl, ImplItem, Item, LoopStmt, MacroDelim, MatchStmt,
-    ModuleDecl, OpaqueAttr, OpaqueMacro, Param, Pattern, SelfKind, StaticDecl, Stmt, StructDecl,
-    StructField, SubDecl, SubSig, TraitDecl, TraitItem, TypeExpr, UnaryOp, UseDecl, UsePath,
-    UseTree, UsingStmt, VariantPayload, Visibility, WhereClause, WherePredicate, WhileStmt,
+    ArrayLength, AssignOp, AstModule, BinaryOp, BlockExpr, BlockStmt, CaseArm, CaseArmBody,
+    ClosureExpr, ClosureKind, ClosureParam, Condition, ConditionTerm, ConstDecl, DimStmt, EnumDecl,
+    EnumVariant, Expr, FnTraitKind, ForStmt, FunctionDecl, FunctionSig, GenericParam,
+    GenericParams, IfBranch, IfExpr, IfStmt, ImplBound, ImplDecl, ImplItem, Item, LoopStmt,
+    MacroDelim, MatchStmt, ModuleDecl, OpaqueAttr, OpaqueMacro, Param, Pattern, SelfKind,
+    StaticDecl, Stmt, StructDecl, StructField, SubDecl, SubSig, TraitDecl, TraitItem, TypeExpr,
+    UnaryOp, UseDecl, UsePath, UseTree, UsingStmt, VariantPayload, Visibility, WhereClause,
+    WherePredicate, WhileStmt,
 };
 use crate::lexer::Lexer;
 use crate::token::{Keyword, PathRootKind, Token, TokenKind};
@@ -2034,7 +2035,7 @@ impl<'a> Parser<'a> {
                 let sp = self.bump().span;
                 self.error(
                     "VR1004",
-                    "`Yield` is only valid as the final statement of a value-position `If` branch or block-bodied `Function` closure",
+                    "`Yield` is only valid as the final statement of a value-position `If`, `Match` arm, `Block`, or block-bodied `Function` closure",
                     sp,
                 );
                 None
@@ -2061,7 +2062,32 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        self.expect_token(&TokenKind::Eq, "=")?;
+        if self.eat(&TokenKind::Eq).is_none() {
+            if !matches!(
+                pattern,
+                Pattern::Ident {
+                    is_mutable: false,
+                    ..
+                }
+            ) {
+                self.error(
+                    "VR1004",
+                    "uninitialized `Dim` binding requires a single identifier",
+                    start.merge(self.prev_span()),
+                );
+                return None;
+            }
+            let end = self.prev_span();
+            self.expect_newline_or_eof();
+            return Some(DimStmt {
+                is_mutable,
+                pattern,
+                ty,
+                value: None,
+                else_body: None,
+                span: start.merge(end),
+            });
+        }
         self.skip_newlines();
         let value = self.parse_expr()?;
         if self.eat_kw(Keyword::Else).is_some() {
@@ -2074,7 +2100,7 @@ impl<'a> Parser<'a> {
                 is_mutable,
                 pattern,
                 ty,
-                value,
+                value: Some(value),
                 else_body: Some(else_stmts),
                 span: start.merge(end),
             });
@@ -2085,7 +2111,7 @@ impl<'a> Parser<'a> {
             is_mutable,
             pattern,
             ty,
-            value,
+            value: Some(value),
             else_body: None,
             span: start.merge(end),
         })
@@ -2409,6 +2435,19 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_match(&mut self) -> Option<MatchStmt> {
+        self.parse_match_inner(true, false)
+    }
+
+    #[inline(never)]
+    fn parse_match_expr(&mut self) -> Option<Box<MatchStmt>> {
+        self.parse_match_inner(false, true).map(Box::new)
+    }
+
+    fn parse_match_inner(
+        &mut self,
+        consume_trailing_newlines: bool,
+        allow_yield: bool,
+    ) -> Option<MatchStmt> {
         let start = self.expect_kw(Keyword::Match)?;
         let scrutinee = self.parse_expr()?;
         self.expect_newline_or_eof();
@@ -2471,9 +2510,13 @@ impl<'a> Parser<'a> {
                 (CaseArmBody::Expr(expr), end)
             } else {
                 self.expect_newline_or_eof();
-                let stmts = self.parse_block_stmts(&[BlockKind::Match]);
+                let (stmts, yield_expr) = if allow_yield {
+                    self.parse_block_with_optional_yield(&[BlockKind::Match])
+                } else {
+                    (self.parse_block_stmts(&[BlockKind::Match]), None)
+                };
                 let end = self.prev_span();
-                (CaseArmBody::Block(stmts), end)
+                (CaseArmBody::Block { stmts, yield_expr }, end)
             };
             arms.push(CaseArm {
                 pattern,
@@ -2487,7 +2530,9 @@ impl<'a> Parser<'a> {
         }
 
         let end = self.expect_end(BlockKind::Match);
-        self.skip_newlines();
+        if consume_trailing_newlines {
+            self.skip_newlines();
+        }
 
         Some(MatchStmt {
             scrutinee,
@@ -2623,6 +2668,7 @@ impl<'a> Parser<'a> {
             Expr::Path {
                 roots,
                 segments,
+                turbofish: Vec::new(),
                 span: full_span,
             }
         };
@@ -3617,6 +3663,54 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline(never)]
+    fn parse_block_expr(&mut self, label: Option<(String, Span)>) -> Option<Box<BlockExpr>> {
+        let kw_start = self.expect_kw(Keyword::Block)?;
+        let start = label.as_ref().map_or(kw_start, |(_, sp)| *sp);
+        self.expect_newline_or_eof();
+
+        self.push_opener(BlockKind::Block, kw_start);
+        let (body, yield_expr) = self.parse_block_with_optional_yield(&[BlockKind::Block]);
+        let end = self.expect_end(BlockKind::Block);
+
+        Some(Box::new(BlockExpr {
+            label,
+            body,
+            yield_expr,
+            span: start.merge(end),
+        }))
+    }
+
+    fn parse_turbofish_args(&mut self) -> Option<Vec<TypeExpr>> {
+        let lt_span = self.expect_token(&TokenKind::Lt, "<")?;
+        self.skip_newlines();
+        let mut args = Vec::new();
+        while !matches!(self.peek(), TokenKind::Gt | TokenKind::Eof) {
+            let before = self.pos;
+            let ty = self.parse_type_arg()?;
+            args.push(ty);
+            self.skip_newlines();
+            if self.eat(&TokenKind::Comma).is_some() {
+                self.skip_newlines();
+            } else {
+                break;
+            }
+            if self.pos == before {
+                break;
+            }
+        }
+        let gt_span = self.expect_token(&TokenKind::Gt, ">")?;
+        if args.is_empty() {
+            self.error(
+                "VR1004",
+                "turbofish `::<...>` requires at least one type argument",
+                lt_span.merge(gt_span),
+            );
+            return None;
+        }
+        Some(args)
+    }
+
     fn parse_range(&mut self) -> Option<Expr> {
         // Prefix range `..end` or `..=end` or `..`
         if matches!(self.peek(), TokenKind::DotDot | TokenKind::DotDotEq) {
@@ -3682,10 +3776,12 @@ impl<'a> Parser<'a> {
                         | Keyword::Function
                         | Keyword::Sub
                         | Keyword::If
+                        | Keyword::Match
+                        | Keyword::Block
                         | Keyword::Spawn
                         | Keyword::Channel
                 )
-        )
+        ) || (matches!(self.peek(), TokenKind::Label(_)) && *self.peek_at(1) == TokenKind::Colon)
     }
 
     fn parse_binary(&mut self, min_prec: u8) -> Option<Expr> {
@@ -3795,13 +3891,23 @@ impl<'a> Parser<'a> {
                         }
                         TokenKind::Ident(name) | TokenKind::EscapedIdent(name) => {
                             let name_span = self.bump().span;
-                            if self.eat(&TokenKind::LParen).is_some() {
+                            let turbofish = if *self.peek() == TokenKind::ColonColon
+                                && *self.peek_at(1) == TokenKind::Lt
+                            {
+                                self.bump(); // `::`
+                                self.parse_turbofish_args()?
+                            } else {
+                                Vec::new()
+                            };
+                            if !turbofish.is_empty() || *self.peek() == TokenKind::LParen {
+                                self.expect_token(&TokenKind::LParen, "(")?;
                                 let args = self.parse_arg_list_after_lparen();
                                 let end = self.prev_span();
                                 expr = Expr::MethodCall {
                                     receiver: Box::new(expr),
                                     method: name,
                                     method_span: name_span,
+                                    turbofish,
                                     args,
                                     span: start.merge(end),
                                 };
@@ -3981,6 +4087,17 @@ impl<'a> Parser<'a> {
         let start = self.peek_span();
         match self.peek().clone() {
             TokenKind::Keyword(Keyword::If) => self.parse_if_expr().map(Expr::If),
+            TokenKind::Keyword(Keyword::Match) => self.parse_match_expr().map(Expr::Match),
+            TokenKind::Keyword(Keyword::Block) => self.parse_block_expr(None).map(Expr::Block),
+            TokenKind::Label(lbl) if *self.peek_at(1) == TokenKind::Colon => {
+                let lbl_span = self.bump().span;
+                self.bump(); // `:`
+                if !self.validate_label_name(&lbl, lbl_span) {
+                    return None;
+                }
+                self.parse_block_expr(Some((lbl, lbl_span)))
+                    .map(Expr::Block)
+            }
             TokenKind::IntLit(raw)
             | TokenKind::FloatLit(raw)
             | TokenKind::StringLit(raw)
@@ -4106,19 +4223,36 @@ impl<'a> Parser<'a> {
                     _ => self.expect_ident("expression path")?,
                 };
                 let mut segments = vec![(first_name.clone(), first_span)];
+                let mut turbofish = Vec::new();
                 let mut end = first_span;
                 while self.eat(&TokenKind::ColonColon).is_some() {
-                    let (seg, seg_span) = self.expect_ident("path segment")?;
-                    segments.push((seg, seg_span));
-                    end = seg_span;
+                    if *self.peek() == TokenKind::Lt {
+                        let args = self.parse_turbofish_args()?;
+                        turbofish.push((segments.len() - 1, args));
+                        end = self.prev_span();
+                    } else {
+                        let (seg, seg_span) = self.expect_ident("path segment")?;
+                        segments.push((seg, seg_span));
+                        end = seg_span;
+                    }
                 }
 
-                // Struct literal on the same line: `Path { field: val, shorthand }`
-                if *self.peek() == TokenKind::LBrace {
+                // Struct literal on the same line: `Path { field: val, shorthand, ..rest }`
+                if turbofish.is_empty() && *self.peek() == TokenKind::LBrace {
                     self.bump();
                     self.skip_newlines();
                     let mut fields = Vec::new();
+                    let mut rest = None;
                     while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
+                        if self.eat(&TokenKind::DotDot).is_some() {
+                            self.skip_newlines();
+                            let r = self.parse_expr()?;
+                            rest = Some(Box::new(r));
+                            self.skip_newlines();
+                            let _ = self.eat(&TokenKind::Comma);
+                            self.skip_newlines();
+                            break;
+                        }
                         let (fname, fspan) = self.expect_ident("struct literal field")?;
                         if self.eat(&TokenKind::Colon).is_some() {
                             self.skip_newlines();
@@ -4131,6 +4265,8 @@ impl<'a> Parser<'a> {
                         self.skip_newlines();
                         if self.eat(&TokenKind::Comma).is_some() {
                             self.skip_newlines();
+                        } else if *self.peek() == TokenKind::DotDot {
+                            continue;
                         } else {
                             break;
                         }
@@ -4140,11 +4276,12 @@ impl<'a> Parser<'a> {
                         roots,
                         path: segments,
                         fields,
+                        rest,
                         span: start.merge(rb),
                     });
                 }
 
-                if roots.is_empty() && segments.len() == 1 {
+                if roots.is_empty() && segments.len() == 1 && turbofish.is_empty() {
                     Some(Expr::Ident {
                         name: first_name,
                         span: first_span,
@@ -4153,6 +4290,7 @@ impl<'a> Parser<'a> {
                     Some(Expr::Path {
                         roots,
                         segments,
+                        turbofish,
                         span: start.merge(end),
                     })
                 }
@@ -4513,7 +4651,7 @@ End Sub
         // Verify f5 closure has 2 params: typed x and untyped y
         if let Item::Sub(f5) = &out.module.items[4]
             && let Some(Stmt::Dim(d)) = f5.body.first()
-            && let Expr::Closure(c) = &d.value
+            && let Some(Expr::Closure(c)) = &d.value
         {
             assert_eq!(c.params.len(), 2);
             assert!(c.params[0].ty.is_some());
@@ -4769,5 +4907,68 @@ End Function
             rec_out.module.items.len() >= 2,
             "parser should recover cleanly to parse following Function"
         );
+    }
+
+    #[test]
+    fn parses_wave4b_features_and_rejects_invalid_forms() {
+        let src = "\
+Const K: i32 = Block
+    Dim x: i32 = 1
+    Yield x + 2
+End Block
+
+Function demo(s: Borrow str, opt: Option Of i32) Returns i32
+    Dim deferred: i32
+    deferred = s.parse::<i32>().unwrap_or(0)
+    Dim Mutable items = Vec::<Option Of i32>::new()
+    items.push(opt)
+    Dim m = Match opt
+        Case Some(v)
+            Dim t = v + 1
+            Yield t
+        Case None => Match deferred
+            Case 0 => 1
+            Case other => other
+        End Match
+    End Match
+    Dim b = 'lbl: Block
+        If m > 5 Then
+            Break 'lbl m
+        End If
+        Yield m + K
+    End Block
+    Dim _ = Foo { a: 1, ..bar }
+    Dim _ = Foo { ..bar }
+    thread_local! { static X: i32 = 1; }
+    Return b
+End Function
+";
+        let out = parse(src);
+        assert!(
+            out.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            out.diagnostics
+        );
+
+        for bad in [
+            // Non-identifier uninitialized Dim
+            "Sub bad()\n    Dim (a, b): (i32, i32)\nEnd Sub\n",
+            // Angle brackets remain banned in type declarations
+            "Function bad(x: Vec<i32>) Returns i32\n    Return 0\nEnd Function\n",
+            // Angle brackets inside turbofish type arg remain banned
+            "Sub bad()\n    Dim _ = Vec::<Vec<i32>>::new()\nEnd Sub\n",
+            // Reserved label on Block expr
+            "Function bad() Returns i32\n    Return '_: Block\n        Yield 1\n    End Block\nEnd Function\n",
+            // Empty turbofish `::<>` (R1 Note)
+            "Sub bad()\n    Dim _ = Vec::<>::new()\nEnd Sub\n",
+            // Statement-position Match rejects Yield (R1 #4)
+            "Sub bad(x: i32)\n    Match x\n        Case 0\n            Dim y = 1\n            Yield y\n        Case _\n            Dim _ = 0\n    End Match\nEnd Sub\n",
+        ] {
+            let res = parse(bad);
+            assert!(
+                !res.diagnostics.is_empty(),
+                "expected parser diagnostic for:\n{bad}"
+            );
+        }
     }
 }

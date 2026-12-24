@@ -517,3 +517,66 @@ End Function
 ";
     compile_vr_warning_free("wave4a_review_regressions", vr)
 }
+
+#[test]
+fn compiles_wave4b_value_match_block_uninit_dim_turbofish_struct_update_and_macros()
+-> std::io::Result<()> {
+    let vr = "\
+Public Struct Opts
+    Public a: i32
+    Public b: i32
+End Struct
+
+Public Const SEED: i32 = Block
+    Dim x: i32 = 3
+    Yield x * 2
+End Block
+
+Public Function wave4b_demo(s: Borrow str, opt: Option Of i32, base: Opts) Returns i32
+    Dim parsed: i32
+    parsed = s.parse::<i32>().unwrap_or(0)
+    Dim Mutable list = Vec::<i32>::new()
+    list.push(parsed)
+    Dim sum = list.iter().copied().sum::<i32>()
+
+    Dim m = Match opt
+        Case Some(v)
+            Dim t = v + sum
+            Yield t
+        Case None => Match sum
+            Case 0 => SEED
+            Case n => n
+        End Match
+    End Match
+
+    Dim Some(val) = Match m
+        Case 0 => None
+        Case v => Some(v)
+    End Match Else
+        Return 0
+    End Dim
+
+    Dim Some(val2) = 'blk: Block
+        If val > 100 Then
+            Break 'blk Some(100)
+        End If
+        Yield Some(val)
+    End Block Else
+        Return 0
+    End Dim
+
+    Dim r = Opts { a: val2, ..base }
+    Dim Borrow Some(n) = Borrow Match r.a
+        Case 0 => None
+        Case k => Some(k)
+    End Match Else
+        Return 0
+    End Dim
+    thread_local! {
+        static BONUS: std::cell::Cell<i32> = const { std::cell::Cell::new(1) };
+    }
+    Return n + r.b + BONUS.with(Function(c) => c.get())
+End Function
+";
+    compile_vr_warning_free("wave4b_demo", vr)
+}

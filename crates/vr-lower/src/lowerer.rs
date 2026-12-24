@@ -3,13 +3,13 @@ use vr_spans::{
     SpanMapHeader, SpanSegment, digest_bytes,
 };
 use vr_syntax::{
-    ArrayLength, AssignOp, AstModule, BinaryOp, BlockStmt, CaseArm, CaseArmBody, ClosureExpr,
-    ClosureKind, Condition, ConditionTerm, ConstDecl, DimStmt, EnumDecl, Expr, ForStmt,
-    FunctionDecl, FunctionSig, GenericParam, GenericParams, IfBranch, IfExpr, IfStmt, ImplBound,
-    ImplDecl, ImplItem, Item, LoopStmt, MacroDelim, MatchStmt, ModuleDecl, OpaqueAttr, OpaqueMacro,
-    Param, PathRootKind, Pattern, SelfKind, StaticDecl, Stmt, StructDecl, SubDecl, SubSig,
-    TraitDecl, TraitItem, TypeExpr, UnaryOp, UseDecl, UsePath, UseTree, UsingStmt, VariantPayload,
-    Visibility, WhereClause, WherePredicate, WhileStmt, lower_ident,
+    ArrayLength, AssignOp, AstModule, BinaryOp, BlockExpr, BlockStmt, CaseArm, CaseArmBody,
+    ClosureExpr, ClosureKind, Condition, ConditionTerm, ConstDecl, DimStmt, EnumDecl, Expr,
+    ForStmt, FunctionDecl, FunctionSig, GenericParam, GenericParams, IfBranch, IfExpr, IfStmt,
+    ImplBound, ImplDecl, ImplItem, Item, LoopStmt, MacroDelim, MatchStmt, ModuleDecl, OpaqueAttr,
+    OpaqueMacro, Param, PathRootKind, Pattern, SelfKind, StaticDecl, Stmt, StructDecl, SubDecl,
+    SubSig, TraitDecl, TraitItem, TypeExpr, UnaryOp, UseDecl, UsePath, UseTree, UsingStmt,
+    VariantPayload, Visibility, WhereClause, WherePredicate, WhileStmt, lower_ident,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -872,7 +872,11 @@ impl<'a> RsEmitter<'a> {
             Stmt::Expr { expr, span } => {
                 self.push_indent(span.start);
                 self.emit_expr(expr);
-                self.push_synth(";\n", span.end);
+                if matches!(expr, Expr::OpaqueMacro(mac) if mac.delim == MacroDelim::Brace) {
+                    self.push_synth("\n", span.end);
+                } else {
+                    self.push_synth(";\n", span.end);
+                }
             }
         }
     }
@@ -886,18 +890,22 @@ impl<'a> RsEmitter<'a> {
             self.push_synth(": ", d.span.start);
             self.emit_type(ty);
         }
-        self.push_synth(" = ", d.span.start);
-        let wrap_init = d.else_body.is_some() && needs_let_else_init_parens(&d.value);
-        self.emit_expr_with_parens(&d.value, wrap_init);
-        if let Some(else_body) = &d.else_body {
-            self.push_synth(" else {\n", d.span.start);
-            self.indent += 1;
-            for stmt in else_body {
-                self.emit_stmt(stmt);
+        if let Some(val) = &d.value {
+            self.push_synth(" = ", d.span.start);
+            let wrap_init = d.else_body.is_some() && needs_let_else_init_parens(val);
+            self.emit_expr_with_parens(val, wrap_init);
+            if let Some(else_body) = &d.else_body {
+                self.push_synth(" else {\n", d.span.start);
+                self.indent += 1;
+                for stmt in else_body {
+                    self.emit_stmt(stmt);
+                }
+                self.indent = self.indent.saturating_sub(1);
+                self.push_indent(d.span.end);
+                self.push_synth("};\n", d.span.end);
+            } else {
+                self.push_synth(";\n", d.span.end);
             }
-            self.indent = self.indent.saturating_sub(1);
-            self.push_indent(d.span.end);
-            self.push_synth("};\n", d.span.end);
         } else {
             self.push_synth(";\n", d.span.end);
         }
@@ -1072,11 +1080,16 @@ impl<'a> RsEmitter<'a> {
             self.emit_expr(guard);
         }
         match &arm.body {
-            CaseArmBody::Block(stmts) => {
+            CaseArmBody::Block { stmts, yield_expr } => {
                 self.push_synth(" => {\n", arm.span.start);
                 self.indent += 1;
                 for stmt in stmts {
                     self.emit_stmt(stmt);
+                }
+                if let Some(y) = yield_expr {
+                    self.push_indent(expr_span(y).start);
+                    self.emit_expr(y);
+                    self.push_synth("\n", arm.span.end);
                 }
                 self.indent = self.indent.saturating_sub(1);
                 self.push_indent(arm.span.end);
@@ -1321,7 +1334,10 @@ impl<'a> RsEmitter<'a> {
         match expr {
             Expr::Ident { name, span } => self.emit_ident(name, *span),
             Expr::Path {
-                roots, segments, ..
+                roots,
+                segments,
+                turbofish,
+                ..
             } => {
                 self.emit_path_roots(roots);
                 for (i, (seg, seg_span)) in segments.iter().enumerate() {
@@ -1329,6 +1345,11 @@ impl<'a> RsEmitter<'a> {
                         self.push_synth("::", seg_span.start);
                     }
                     self.emit_ident(seg, *seg_span);
+                    for (seg_idx, args) in turbofish {
+                        if *seg_idx == i {
+                            self.emit_turbofish(args, seg_span.end);
+                        }
+                    }
                 }
             }
             Expr::Literal { raw, span } => self.push_seg(raw, *span, SegmentKind::Copied),
@@ -1336,6 +1357,7 @@ impl<'a> RsEmitter<'a> {
                 roots,
                 path,
                 fields,
+                rest,
                 span,
             } => {
                 self.emit_path_roots(roots);
@@ -1356,6 +1378,13 @@ impl<'a> RsEmitter<'a> {
                         self.emit_expr(v);
                     }
                 }
+                if let Some(r) = rest {
+                    if !fields.is_empty() {
+                        self.push_synth(", ", expr_span(r).start);
+                    }
+                    self.push_synth("..", expr_span(r).start);
+                    self.emit_expr(r);
+                }
                 self.push_synth(" }", span.end);
             }
             Expr::Index {
@@ -1375,13 +1404,19 @@ impl<'a> RsEmitter<'a> {
                 span,
             } => {
                 if let Some(s_expr) = start {
-                    let wrap = matches!(s_expr.as_ref(), Expr::If(_));
+                    let wrap = matches!(
+                        s_expr.as_ref(),
+                        Expr::If(_) | Expr::Match(_) | Expr::Block(_)
+                    );
                     self.emit_expr_with_parens(s_expr, wrap);
                 }
                 let op = if *inclusive { "..=" } else { ".." };
                 self.push_seg(op, *span, SegmentKind::Rewritten);
                 if let Some(e_expr) = end {
-                    let wrap = matches!(e_expr.as_ref(), Expr::If(_));
+                    let wrap = matches!(
+                        e_expr.as_ref(),
+                        Expr::If(_) | Expr::Match(_) | Expr::Block(_)
+                    );
                     self.emit_expr_with_parens(e_expr, wrap);
                 }
             }
@@ -1471,12 +1506,16 @@ impl<'a> RsEmitter<'a> {
                 receiver,
                 method,
                 method_span,
+                turbofish,
                 args,
                 span,
             } => {
                 self.emit_postfix_receiver(receiver);
                 self.push_synth(".", span.start);
                 self.emit_ident(method, *method_span);
+                if !turbofish.is_empty() {
+                    self.emit_turbofish(turbofish, method_span.end);
+                }
                 self.push_synth("(", span.start);
                 for (i, arg) in args.iter().enumerate() {
                     if i > 0 {
@@ -1573,8 +1612,51 @@ impl<'a> RsEmitter<'a> {
                 self.emit_closure_with_move(closure, closure.is_move, closure.span);
             }
             Expr::If(if_expr) => self.emit_if_expr(if_expr),
+            Expr::Match(match_expr) => self.emit_match_expr(match_expr),
+            Expr::Block(block_expr) => self.emit_block_expr(block_expr),
             Expr::OpaqueMacro(mac) => self.emit_macro(mac),
         }
+    }
+
+    fn emit_turbofish(&mut self, args: &[TypeExpr], anchor: usize) {
+        self.push_synth("::<", anchor);
+        for (i, arg) in args.iter().enumerate() {
+            if i > 0 {
+                self.push_synth(", ", anchor);
+            }
+            self.emit_type(arg);
+        }
+        self.push_synth(">", anchor);
+    }
+
+    fn emit_match_expr(&mut self, m: &MatchStmt) {
+        self.push_seg("match ", m.span, SegmentKind::Rewritten);
+        self.emit_header_expr(&m.scrutinee);
+        self.push_synth(" {\n", m.span.start);
+        self.indent += 1;
+        for arm in &m.arms {
+            self.emit_case_arm(arm);
+        }
+        self.indent = self.indent.saturating_sub(1);
+        self.push_indent(m.span.end);
+        self.push_synth("}", m.span.end);
+    }
+
+    fn emit_block_expr(&mut self, b: &BlockExpr) {
+        self.emit_label_prefix(&b.label);
+        self.push_synth("{\n", b.span.start);
+        self.indent += 1;
+        for stmt in &b.body {
+            self.emit_stmt(stmt);
+        }
+        if let Some(y) = &b.yield_expr {
+            self.push_indent(expr_span(y).start);
+            self.emit_expr(y);
+            self.push_synth("\n", b.span.end);
+        }
+        self.indent = self.indent.saturating_sub(1);
+        self.push_indent(b.span.end);
+        self.push_synth("}", b.span.end);
     }
 
     fn emit_if_expr(&mut self, i: &IfExpr) {
@@ -1699,7 +1781,9 @@ pub(crate) fn needs_binary_child_parens(child: &Expr, parent_prec: u8, is_right:
             let child_prec = binary_precedence(*op);
             child_prec < parent_prec || (is_right && child_prec == parent_prec)
         }
-        Expr::Closure(_) | Expr::Range { .. } | Expr::If(_) => true,
+        Expr::Closure(_) | Expr::Range { .. } | Expr::If(_) | Expr::Match(_) | Expr::Block(_) => {
+            true
+        }
         _ => false,
     }
 }
@@ -1711,6 +1795,8 @@ pub(crate) fn needs_cast_operand_parens(inner: &Expr) -> bool {
             | Expr::Range { .. }
             | Expr::Closure(_)
             | Expr::If(_)
+            | Expr::Match(_)
+            | Expr::Block(_)
             | Expr::Move { .. }
             | Expr::Spawn { .. }
     )
@@ -1723,6 +1809,8 @@ pub(crate) fn needs_unary_operand_parens(inner: &Expr) -> bool {
             | Expr::Cast { .. }
             | Expr::Closure(_)
             | Expr::If(_)
+            | Expr::Match(_)
+            | Expr::Block(_)
             | Expr::Range { .. }
     )
 }
@@ -1737,15 +1825,20 @@ pub(crate) fn needs_postfix_receiver_parens(receiver: &Expr) -> bool {
             | Expr::Move { .. }
             | Expr::Closure(_)
             | Expr::If(_)
+            | Expr::Match(_)
+            | Expr::Block(_)
             | Expr::Range { .. }
     )
 }
 
 pub(crate) fn needs_let_else_init_parens(expr: &Expr) -> bool {
     match expr {
-        Expr::If(_) | Expr::StructLit { .. } => true,
+        Expr::If(_) | Expr::Match(_) | Expr::Block(_) | Expr::StructLit { .. } => true,
         Expr::Closure(c) => !matches!(c.kind, ClosureKind::ExprFunction(_)),
         Expr::Move { inner, .. } => needs_let_else_init_parens(inner),
+        Expr::Borrow { inner, .. } | Expr::Unary { inner, .. } => {
+            !needs_unary_operand_parens(inner) && needs_let_else_init_parens(inner)
+        }
         Expr::OpaqueMacro(m) => m.delim == MacroDelim::Brace,
         _ => false,
     }
@@ -1801,6 +1894,8 @@ fn expr_span(expr: &Expr) -> Span {
         | Expr::ArrayRepeat { span, .. } => *span,
         Expr::Closure(c) => c.span,
         Expr::If(i) => i.span,
+        Expr::Match(m) => m.span,
+        Expr::Block(b) => b.span,
         Expr::OpaqueMacro(m) => m.span,
     }
 }
@@ -1873,14 +1968,14 @@ mod tests {
                             span,
                         },
                         ty: None,
-                        value: Expr::Call {
+                        value: Some(Expr::Call {
                             callee: Box::new(Expr::Ident {
                                 name: String::from("Vec::new"),
                                 span,
                             }),
                             args: vec![],
                             span,
-                        },
+                        }),
                         else_body: None,
                         span,
                     }),
@@ -1900,6 +1995,7 @@ mod tests {
                                 }),
                                 method: String::from("push"),
                                 method_span: Span::new(112, 116),
+                                turbofish: vec![],
                                 args: vec![Expr::Ident {
                                     name: String::from("entry"),
                                     span,
@@ -2058,6 +2154,7 @@ mod tests {
             }),
             method: String::from("abs"),
             method_span: s,
+            turbofish: vec![],
             args: vec![],
             span: s,
         };
@@ -2100,13 +2197,13 @@ mod tests {
                 }],
                 span: s,
             }),
-            value: Expr::Tuple {
+            value: Some(Expr::Tuple {
                 elems: vec![Expr::Literal {
                     raw: String::from("1"),
                     span: s,
                 }],
                 span: s,
-            },
+            }),
             else_body: None,
             span: s,
         });
@@ -2282,10 +2379,10 @@ mod tests {
                             span: s,
                         },
                         ty: None,
-                        value: Expr::Channel {
+                        value: Some(Expr::Channel {
                             capacity: None,
                             span: s,
-                        },
+                        }),
                         else_body: None,
                         span: s,
                     }),

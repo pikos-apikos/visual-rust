@@ -176,12 +176,10 @@ pub fn demo() {
             assert!(lowered.is_ok());
         }
 
-        // Value-position bare block, nested block tail, compound match arm tail, non-tail value match, and tail if without else remain fail-closed.
+        // Value-position loop, nested block tail, and tail if without else remain fail-closed.
         for bad in [
-            "fn f() -> i32 { let x = { 1 }; return x; }\n",
+            "fn f() -> i32 { let x = loop { break 1; }; return x; }\n",
             "fn f(c: bool) { if c { 42 } }\n",
-            "fn f(x: i32) { match x { _ => { let y = 1; y } }; }\n",
-            "fn f(x: i32) -> i32 { let y = match x { 0 => 1, _ => 2 }; return y; }\n",
             "fn f(c: bool) -> i32 { if c { 1 } }\n",
         ] {
             assert!(
@@ -897,6 +895,192 @@ End Function
         assert!(lowered2.is_ok());
         if let Ok(out2) = lowered2 {
             assert_eq!(out1.rs_source, out2.rs_source, "R3 round-trip mismatch");
+        }
+    }
+
+    #[test]
+    fn wave4b_value_match_block_uninit_dim_turbofish_struct_update_and_polish() {
+        let rs = concat!(
+            "pub struct Opts { pub a: i32, pub b: i32 }\n",
+            "pub const K: i32 = { let x = 1; x + 2 };\n",
+            "pub fn wave4b(s: &str, opt: Option<i32>, base: Opts) -> i32 {\n",
+            "    let deferred: i32;\n",
+            "    deferred = s.parse::<i32>().unwrap_or(0);\n",
+            "    let v = Vec::<Option<i32>>::new();\n",
+            "    let _ = v;\n",
+            "    let m = match opt {\n",
+            "        Some(n) => {\n",
+            "            let doubled = n * 2;\n",
+            "            doubled\n",
+            "        }\n",
+            "        None => match deferred {\n",
+            "            0 => 1,\n",
+            "            other => other,\n",
+            "        },\n",
+            "    };\n",
+            "    let blk = 'b: {\n",
+            "        if m > 10 {\n",
+            "            break 'b m;\n",
+            "        }\n",
+            "        m + K\n",
+            "    };\n",
+            "    let Some(z) = (match blk { 0 => None, x => Some(x) }) else {\n",
+            "        return 0;\n",
+            "    };\n",
+            "    let Some(w) = ({ Some(z) }) else {\n",
+            "        return 0;\n",
+            "    };\n",
+            "    let _ = &Opts { a: w, ..base };\n",
+            "    let f_match_tail = |x: i32| {\n",
+            "        match x {\n",
+            "            0 => 1,\n",
+            "            _ => 2,\n",
+            "        }\n",
+            "    };\n",
+            "    thread_local! {\n",
+            "        static X: i32 = 1;\n",
+            "    }\n",
+            "    return f_match_tail(w);\n",
+            "}\n",
+        );
+
+        let vr1 = Unlowerer::new().unlower(rs);
+        assert!(vr1.is_ok(), "unlower failed: {vr1:?}");
+        let Ok(vr1) = vr1 else {
+            return;
+        };
+        let parsed1 = vr_syntax::parse(&vr1);
+        assert!(
+            parsed1.diagnostics.is_empty(),
+            "re-parse failed: {:?}\nvr:\n{vr1}",
+            parsed1.diagnostics
+        );
+        let vr2 = Formatter::new().format_module(&parsed1.module);
+        assert_eq!(vr1, vr2, "R2 formatter idempotence failed");
+
+        let lowered1 = Lowerer::new().lower_module(&vr1, &parsed1.module);
+        assert!(lowered1.is_ok(), "lower1 failed: {lowered1:?}");
+        let Ok(out1) = lowered1 else {
+            return;
+        };
+        assert!(
+            !out1
+                .rs_source
+                .contains("thread_local! {\n        static X: i32 = 1;\n    };"),
+            "brace macro statement must not have trailing semicolon:\n{}",
+            out1.rs_source
+        );
+        let vr3 = Unlowerer::new().unlower(&out1.rs_source);
+        assert!(vr3.is_ok(), "re-unlower failed: {vr3:?}");
+        let Ok(vr3) = vr3 else {
+            return;
+        };
+        let parsed3 = vr_syntax::parse(&vr3);
+        assert!(parsed3.diagnostics.is_empty());
+        let lowered2 = Lowerer::new().lower_module(&vr3, &parsed3.module);
+        assert!(lowered2.is_ok());
+        if let Ok(out2) = lowered2 {
+            assert_eq!(out1.rs_source, out2.rs_source, "R3 round-trip mismatch");
+        }
+
+        // Fail-closed checks: non-ident uninit let, mixed bare return inside yield_expr of inferred closure,
+        // and statement-position compound match arm tail (R1 #4).
+        for bad in [
+            "fn bad_uninit() { let (a, b): (i32, i32); }\n",
+            "fn bad_mixed_yield(c: bool) { let _ = || { if c { return; } else { 1 } }; }\n",
+            "fn bad_stmt_match_tail(x: i32) { match x { 0 => { let y = 1; y } _ => {} }; }\n",
+        ] {
+            assert!(
+                Unlowerer::new().unlower(bad).is_err(),
+                "expected VR3001 for: {bad}"
+            );
+        }
+
+        // PR 4b R1+R2 regression round-trip: brace-macro tails, nested tail blocks/if/match in compound arms & fns,
+        // and Borrow Match in let-else without unused double parens.
+        let reg_rs = concat!(
+            "pub fn pr4b_regressions(flag: bool, x: i32) -> i32 {\n",
+            "    let make_vec = || {\n",
+            "        vec! { 1, 2, 3 }\n",
+            "    };\n",
+            "    let v = if flag {\n",
+            "        vec! { 1 }\n",
+            "    } else {\n",
+            "        vec! { 2 }\n",
+            "    };\n",
+            "    let m = match x {\n",
+            "        0 => {\n",
+            "            let a = 1;\n",
+            "            if flag { a } else { 2 }\n",
+            "        }\n",
+            "        1 => {\n",
+            "            let a = 2;\n",
+            "            'inner: {\n",
+            "                if flag {\n",
+            "                    break 'inner a;\n",
+            "                }\n",
+            "                3\n",
+            "            }\n",
+            "        }\n",
+            "        2 => {\n",
+            "            vec! { 4 }\n",
+            "            .len() as i32\n",
+            "        }\n",
+            "        _ => {\n",
+            "            let _ = 0;\n",
+            "            {\n",
+            "                4\n",
+            "            }\n",
+            "        }\n",
+            "    };\n",
+            "    let _ = (make_vec(), v);\n",
+            "    let Some(&n) = &(match m { 0 => None, k => Some(k) }) else {\n",
+            "        return 0;\n",
+            "    };\n",
+            "    {\n",
+            "        n + 1\n",
+            "    }\n",
+            "}\n",
+        );
+        let reg_vr1 = Unlowerer::new().unlower(reg_rs);
+        assert!(
+            reg_vr1.is_ok(),
+            "pr4b_regressions unlower failed: {reg_vr1:?}"
+        );
+        if let Ok(reg_vr1) = reg_vr1 {
+            assert!(
+                reg_vr1.contains("Dim make_vec = Function()"),
+                "brace-macro tail closure must be Function, not Sub:\n{reg_vr1}"
+            );
+            let p1 = vr_syntax::parse(&reg_vr1);
+            assert!(
+                p1.diagnostics.is_empty(),
+                "re-parse failed: {:?}",
+                p1.diagnostics
+            );
+            assert_eq!(
+                reg_vr1,
+                Formatter::new().format_module(&p1.module),
+                "R2 failed"
+            );
+            let l1 = Lowerer::new().lower_module(&reg_vr1, &p1.module);
+            assert!(l1.is_ok(), "lower1 failed: {l1:?}");
+            if let Ok(out1) = l1 {
+                assert!(
+                    !out1.rs_source.contains("(&(match"),
+                    "must not emit redundant double parens on Borrow Match in let-else:\n{}",
+                    out1.rs_source
+                );
+                let reg_vr2 = Unlowerer::new().unlower(&out1.rs_source);
+                assert!(reg_vr2.is_ok(), "re-unlower failed: {reg_vr2:?}");
+                if let Ok(reg_vr2) = reg_vr2 {
+                    let p2 = vr_syntax::parse(&reg_vr2);
+                    assert!(p2.diagnostics.is_empty());
+                    if let Ok(out2) = Lowerer::new().lower_module(&reg_vr2, &p2.module) {
+                        assert_eq!(out1.rs_source, out2.rs_source, "R3 mismatch");
+                    }
+                }
+            }
         }
     }
 }

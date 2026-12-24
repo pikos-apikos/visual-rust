@@ -2,14 +2,14 @@ use std::collections::BTreeSet;
 
 use vr_spans::{Diagnostic, DiagnosticOrigin, Span};
 use vr_syntax::{
-    ArrayLength, AssignOp, AstModule, BinaryOp, BlockStmt, CaseArm, CaseArmBody, ClosureExpr,
-    ClosureKind, ClosureParam, Condition, ConditionTerm, ConstDecl, DimStmt, EnumDecl, EnumVariant,
-    Expr, FnTraitKind, ForStmt, FunctionDecl, FunctionSig, GenericParam, GenericParams, IfBranch,
-    IfExpr, IfStmt, ImplBound, ImplDecl, ImplItem, Item, LoopStmt, MacroDelim, MatchStmt,
-    ModuleDecl, OpaqueAttr, OpaqueMacro, Param, PathRootKind, Pattern, SelfKind, StaticDecl, Stmt,
-    StructDecl, StructField, SubDecl, SubSig, TraitDecl, TraitItem, TypeExpr, UnaryOp, UseDecl,
-    UsePath, UseTree, UsingStmt, VariantPayload, Visibility, WhereClause, WherePredicate,
-    WhileStmt, is_rust_raw_forbidden,
+    ArrayLength, AssignOp, AstModule, BinaryOp, BlockExpr, BlockStmt, CaseArm, CaseArmBody,
+    ClosureExpr, ClosureKind, ClosureParam, Condition, ConditionTerm, ConstDecl, DimStmt, EnumDecl,
+    EnumVariant, Expr, FnTraitKind, ForStmt, FunctionDecl, FunctionSig, GenericParam,
+    GenericParams, IfBranch, IfExpr, IfStmt, ImplBound, ImplDecl, ImplItem, Item, LoopStmt,
+    MacroDelim, MatchStmt, ModuleDecl, OpaqueAttr, OpaqueMacro, Param, PathRootKind, Pattern,
+    SelfKind, StaticDecl, Stmt, StructDecl, StructField, SubDecl, SubSig, TraitDecl, TraitItem,
+    TypeExpr, UnaryOp, UseDecl, UsePath, UseTree, UsingStmt, VariantPayload, Visibility,
+    WhereClause, WherePredicate, WhileStmt, is_rust_raw_forbidden,
 };
 
 use crate::lowerer::{contains_bare_struct_lit, needs_let_else_init_parens};
@@ -1669,6 +1669,28 @@ impl RsParser {
                 return self.parse_for(label).map(|f| (Stmt::For(f), false));
             }
             if *self.peek() == RsTokenKind::LBrace {
+                if matches!(
+                    tail_mode,
+                    BlockTailMode::ReturnValue | BlockTailMode::BranchReturnExpr
+                ) {
+                    let saved_pos = self.pos;
+                    let saved_diags = self.diagnostics.len();
+                    if let Some(block_expr) = self.parse_block_expr(label.clone())
+                        && *self.peek() == RsTokenKind::RBrace
+                        && block_expr_yields_value(&block_expr)
+                    {
+                        let sp = block_expr.span;
+                        return Some((
+                            Stmt::Return {
+                                value: Some(Expr::Block(block_expr)),
+                                span: sp,
+                            },
+                            true,
+                        ));
+                    }
+                    self.pos = saved_pos;
+                    self.diagnostics.truncate(saved_diags);
+                }
                 return self
                     .parse_labeled_block(label)
                     .map(|b| (Stmt::Block(b), false));
@@ -1677,7 +1699,7 @@ impl RsParser {
             return None;
         }
 
-        // Lexical borrow block `{ let ident = &[mut] expr; stmts... }` or unlabeled statement block `{ stmts... }`.
+        // Lexical borrow block `{ let ident = &[mut] expr; stmts... }` or unlabeled statement/tail block `{ stmts... }`.
         if *self.peek() == RsTokenKind::LBrace {
             let is_using_borrow = self.at_kw_at(1, "let")
                 && !self.at_kw_at(2, "mut")
@@ -1687,6 +1709,30 @@ impl RsParser {
                 )
                 && *self.peek_at(3) == RsTokenKind::Eq
                 && *self.peek_at(4) == RsTokenKind::Amp;
+            if !is_using_borrow
+                && matches!(
+                    tail_mode,
+                    BlockTailMode::ReturnValue | BlockTailMode::BranchReturnExpr
+                )
+            {
+                let saved_pos = self.pos;
+                let saved_diags = self.diagnostics.len();
+                if let Some(block_expr) = self.parse_block_expr(None)
+                    && *self.peek() == RsTokenKind::RBrace
+                    && block_expr_yields_value(&block_expr)
+                {
+                    let sp = block_expr.span;
+                    return Some((
+                        Stmt::Return {
+                            value: Some(Expr::Block(block_expr)),
+                            span: sp,
+                        },
+                        true,
+                    ));
+                }
+                self.pos = saved_pos;
+                self.diagnostics.truncate(saved_diags);
+            }
             if is_using_borrow {
                 return self
                     .parse_using_borrow_block()
@@ -1739,23 +1785,37 @@ impl RsParser {
             return self.parse_for(None).map(|f| (Stmt::For(f), false));
         }
         if self.at_kw("match") {
-            let allow_tail = tail_mode == BlockTailMode::ReturnValue;
-            let (mut m, used_compound_tail) = self.parse_match(allow_tail)?;
+            let allow_tail = matches!(
+                tail_mode,
+                BlockTailMode::ReturnValue | BlockTailMode::BranchReturnExpr
+            );
+            let (mut m, used_compound_tail) = self.parse_match(allow_tail, false)?;
             let has_semi = self.eat(&RsTokenKind::Semicolon).is_some();
             if !has_semi && *self.peek() == RsTokenKind::RBrace && allow_tail {
+                let mut normalized_any_tail = used_compound_tail;
                 for arm in &mut m.arms {
                     let arm_span = arm.span;
                     if matches!(arm.body, CaseArmBody::Expr(_)) {
-                        let prev = std::mem::replace(&mut arm.body, CaseArmBody::Block(Vec::new()));
+                        normalized_any_tail = true;
+                        let prev = std::mem::replace(
+                            &mut arm.body,
+                            CaseArmBody::Block {
+                                stmts: Vec::new(),
+                                yield_expr: None,
+                            },
+                        );
                         if let CaseArmBody::Expr(expr) = prev {
-                            arm.body = CaseArmBody::Block(vec![Stmt::Return {
-                                value: Some(expr),
-                                span: arm_span,
-                            }]);
+                            arm.body = CaseArmBody::Block {
+                                stmts: vec![Stmt::Return {
+                                    value: Some(expr),
+                                    span: arm_span,
+                                }],
+                                yield_expr: None,
+                            };
                         }
                     }
                 }
-                return Some((Stmt::Match(m), true));
+                return Some((Stmt::Match(m), normalized_any_tail));
             }
             if used_compound_tail {
                 self.unsupported(
@@ -1805,6 +1865,17 @@ impl RsParser {
                 Stmt::Expr {
                     expr,
                     span: start.merge(semi),
+                },
+                false,
+            ))
+        } else if matches!(expr, Expr::OpaqueMacro(ref mac) if mac.delim == MacroDelim::Brace)
+            && (tail_mode == BlockTailMode::ForbidTail || *self.peek() != RsTokenKind::RBrace)
+        {
+            let expr_end = self.prev_span();
+            Some((
+                Stmt::Expr {
+                    expr,
+                    span: start.merge(expr_end),
                 },
                 false,
             ))
@@ -1907,11 +1978,28 @@ impl RsParser {
             None
         };
         if self.eat(&RsTokenKind::Eq).is_none() {
-            self.unsupported(
-                "uninitialized `let` bindings without `= expr` are not supported",
-                start,
-            );
-            return None;
+            if !matches!(
+                pattern,
+                Pattern::Ident {
+                    is_mutable: false,
+                    ..
+                }
+            ) {
+                self.unsupported(
+                    "uninitialized `let` binding requires a single identifier",
+                    start,
+                );
+                return None;
+            }
+            let semi = self.expect_tok(&RsTokenKind::Semicolon, ";")?;
+            return Some(DimStmt {
+                is_mutable,
+                pattern,
+                ty,
+                value: None,
+                else_body: None,
+                span: start.merge(semi),
+            });
         }
         let value = self.parse_expr(true)?;
         let else_body = if self.eat_kw("else").is_some() {
@@ -1930,7 +2018,7 @@ impl RsParser {
             is_mutable,
             pattern,
             ty,
-            value,
+            value: Some(value),
             else_body,
             span: start.merge(semi),
         })
@@ -2169,7 +2257,11 @@ impl RsParser {
         })
     }
 
-    fn parse_match(&mut self, allow_tail_arms: bool) -> Option<(MatchStmt, bool)> {
+    fn parse_match(
+        &mut self,
+        allow_tail_arms: bool,
+        allow_yield: bool,
+    ) -> Option<(MatchStmt, bool)> {
         let start = self.eat_kw("match")?;
         let scrutinee = unwrap_synthetic_header_paren(self.parse_expr(false)?);
         self.expect_tok(&RsTokenKind::LBrace, "{")?;
@@ -2194,17 +2286,35 @@ impl RsParser {
                 };
                 let rend = self.prev_span();
                 let ret_stmt = self.normalize_return(value, rstart, rend)?;
-                (CaseArmBody::Block(vec![ret_stmt]), rend)
+                (
+                    CaseArmBody::Block {
+                        stmts: vec![ret_stmt],
+                        yield_expr: None,
+                    },
+                    rend,
+                )
             } else if self.at_kw("break") {
                 let b = self.parse_break()?;
                 let end = self.prev_span();
-                (CaseArmBody::Block(vec![b]), end)
+                (
+                    CaseArmBody::Block {
+                        stmts: vec![b],
+                        yield_expr: None,
+                    },
+                    end,
+                )
             } else if self.at_kw("continue") {
                 let c = self.parse_continue()?;
                 let end = self.prev_span();
-                (CaseArmBody::Block(vec![c]), end)
+                (
+                    CaseArmBody::Block {
+                        stmts: vec![c],
+                        yield_expr: None,
+                    },
+                    end,
+                )
             } else if *self.peek() == RsTokenKind::LBrace {
-                let (b, e, ctail) = self.parse_match_block_arm(allow_tail_arms)?;
+                let (b, e, ctail) = self.parse_match_block_arm(allow_tail_arms, allow_yield)?;
                 used_compound_tail |= ctail;
                 (b, e)
             } else {
@@ -2237,87 +2347,51 @@ impl RsParser {
     fn parse_match_block_arm(
         &mut self,
         allow_compound_tail: bool,
+        allow_yield: bool,
     ) -> Option<(CaseArmBody, Span, bool)> {
-        let start = self.expect_tok(&RsTokenKind::LBrace, "{")?;
-        let mut stmts = Vec::new();
-        while !matches!(self.peek(), RsTokenKind::RBrace | RsTokenKind::Eof) {
-            let before = self.pos;
-            if let RsTokenKind::DocComment { .. } = self.peek() {
-                self.bump();
-                continue;
+        let (mut stmts, yield_expr, block_span) = self.parse_yield_block(false)?;
+        if let Some(expr) = yield_expr {
+            if stmts.is_empty() {
+                return Some((CaseArmBody::Expr(*expr), block_span, false));
             }
-            // Check for single-expr block `{ expr }` vs compound `{ stmts; tail }` vs normal stmts.
-            if !matches!(self.peek(), RsTokenKind::LBrace)
-                && !self.at_kw("let")
-                && !self.at_kw("return")
-                && !self.at_kw("if")
-                && !self.at_kw("while")
-                && !self.at_kw("for")
-                && !self.at_kw("match")
-                && !self.at_kw("unsafe")
-                && !self.at_kw("loop")
-                && !self.at_kw("break")
-                && !self.at_kw("continue")
-                && !self.at_kw("const")
-                && !self.at_kw("static")
-                && !self.at_kw("extern")
-                && !self.at_kw("mod")
-                && !(matches!(self.peek(), RsTokenKind::Lifetime(_))
-                    && *self.peek_at(1) == RsTokenKind::Colon)
-            {
-                let estart = self.peek_span();
-                let expr = self.parse_expr(true)?;
-                if let Some(op) = peek_rs_assign_op(self.peek()) {
-                    self.bump();
-                    let value = self.parse_expr(true)?;
-                    let semi = self.expect_tok(&RsTokenKind::Semicolon, ";")?;
-                    stmts.push(Stmt::Assign {
-                        target: expr,
-                        op,
-                        value,
-                        span: estart.merge(semi),
-                    });
-                } else if let Some(semi) = self.eat(&RsTokenKind::Semicolon) {
-                    stmts.push(Stmt::Expr {
-                        expr,
-                        span: estart.merge(semi),
-                    });
-                } else if *self.peek() == RsTokenKind::RBrace {
-                    if stmts.is_empty() {
-                        let end = self.expect_tok(&RsTokenKind::RBrace, "}")?;
-                        return Some((CaseArmBody::Expr(expr), start.merge(end), false));
-                    }
-                    if allow_compound_tail {
-                        let expr_end = self.prev_span();
-                        stmts.push(Stmt::Return {
-                            value: Some(expr),
-                            span: estart.merge(expr_end),
-                        });
-                        let end = self.expect_tok(&RsTokenKind::RBrace, "}")?;
-                        return Some((CaseArmBody::Block(stmts), start.merge(end), true));
-                    }
-                    self.unsupported(
-                        "compound block match arms with tail expressions are not supported",
-                        estart.merge(self.prev_span()),
-                    );
-                    return None;
-                } else {
-                    self.unsupported(
-                        "implicit tail expressions without `;` or `return` are not supported",
-                        estart.merge(self.prev_span()),
-                    );
-                    return None;
-                }
-            } else {
-                let stmt = self.parse_stmt()?;
-                stmts.push(stmt);
+            if allow_compound_tail {
+                stmts.push(Stmt::Return {
+                    value: Some(*expr),
+                    span: block_span,
+                });
+                return Some((
+                    CaseArmBody::Block {
+                        stmts,
+                        yield_expr: None,
+                    },
+                    block_span,
+                    true,
+                ));
             }
-            if self.pos == before {
-                break;
+            if allow_yield {
+                return Some((
+                    CaseArmBody::Block {
+                        stmts,
+                        yield_expr: Some(expr),
+                    },
+                    block_span,
+                    false,
+                ));
             }
+            self.unsupported(
+                "compound block match arms with tail expressions are not supported in statement-position `match`",
+                block_span,
+            );
+            return None;
         }
-        let end = self.expect_tok(&RsTokenKind::RBrace, "}")?;
-        Some((CaseArmBody::Block(stmts), start.merge(end), false))
+        Some((
+            CaseArmBody::Block {
+                stmts,
+                yield_expr: None,
+            },
+            block_span,
+            false,
+        ))
     }
 
     // -------------------------------------------------------------------------
@@ -2363,6 +2437,7 @@ impl RsParser {
             Expr::Path {
                 roots,
                 segments,
+                turbofish: Vec::new(),
                 span: full_span,
             }
         };
@@ -2928,10 +3003,6 @@ impl RsParser {
         for &(kw, desc) in &[
             ("unsafe", "unsafe blocks are not supported"),
             ("async", "async blocks/closures are not supported"),
-            (
-                "match",
-                "value-position `match` expressions are not supported",
-            ),
             ("loop", "`loop` expressions are not supported"),
             (
                 "while",
@@ -2945,18 +3016,12 @@ impl RsParser {
                 return None;
             }
         }
-        if matches!(self.peek(), RsTokenKind::Lifetime(_)) && *self.peek_at(1) == RsTokenKind::Colon
+        if matches!(self.peek(), RsTokenKind::Lifetime(_))
+            && *self.peek_at(1) == RsTokenKind::Colon
+            && *self.peek_at(2) != RsTokenKind::LBrace
         {
             let sp = self.bump().span;
-            self.unsupported("value-position labeled blocks/loops are not supported", sp);
-            return None;
-        }
-        if *self.peek() == RsTokenKind::LBrace {
-            let sp = self.bump().span;
-            self.unsupported(
-                "value-position `{ ... }` block expressions are not supported",
-                sp,
-            );
+            self.unsupported("value-position labeled loops are not supported", sp);
             return None;
         }
 
@@ -3026,6 +3091,55 @@ impl RsParser {
                 }
                 continue;
             }
+            if self.at_kw("match") {
+                let saved_pos = self.pos;
+                let saved_diags = self.diagnostics.len();
+                if let Some(m) = self.parse_match_expr()
+                    && *self.peek() == RsTokenKind::RBrace
+                    && match_has_any_yield(&m)
+                {
+                    yield_expr = Some(Box::new(Expr::Match(m)));
+                    break;
+                }
+                self.pos = saved_pos;
+                self.diagnostics.truncate(saved_diags);
+                stmts.push(self.parse_stmt()?);
+                if self.pos == before {
+                    break;
+                }
+                continue;
+            }
+            if *self.peek() == RsTokenKind::LBrace
+                || (matches!(self.peek(), RsTokenKind::Lifetime(_))
+                    && *self.peek_at(1) == RsTokenKind::Colon
+                    && *self.peek_at(2) == RsTokenKind::LBrace)
+            {
+                let saved_pos = self.pos;
+                let saved_diags = self.diagnostics.len();
+                let label = if let RsTokenKind::Lifetime(lbl) = self.peek().clone()
+                    && *self.peek_at(1) == RsTokenKind::Colon
+                {
+                    let sp = self.bump().span;
+                    self.bump(); // `:`
+                    Some((lbl, sp))
+                } else {
+                    None
+                };
+                if let Some(block_expr) = self.parse_block_expr(label)
+                    && *self.peek() == RsTokenKind::RBrace
+                    && block_expr_yields_value(&block_expr)
+                {
+                    yield_expr = Some(Box::new(Expr::Block(block_expr)));
+                    break;
+                }
+                self.pos = saved_pos;
+                self.diagnostics.truncate(saved_diags);
+                stmts.push(self.parse_stmt()?);
+                if self.pos == before {
+                    break;
+                }
+                continue;
+            }
             let is_stmt_head = self.at_kw("let")
                 || self.at_kw("return")
                 || self.at_kw("break")
@@ -3033,8 +3147,6 @@ impl RsParser {
                 || self.at_kw("while")
                 || self.at_kw("for")
                 || self.at_kw("loop")
-                || self.at_kw("match")
-                || *self.peek() == RsTokenKind::LBrace
                 || (matches!(self.peek(), RsTokenKind::Lifetime(_))
                     && *self.peek_at(1) == RsTokenKind::Colon);
             if is_stmt_head {
@@ -3064,6 +3176,12 @@ impl RsParser {
             } else if *self.peek() == RsTokenKind::RBrace {
                 yield_expr = Some(Box::new(expr));
                 break;
+            } else if matches!(expr, Expr::OpaqueMacro(ref mac) if mac.delim == MacroDelim::Brace) {
+                let end = self.prev_span();
+                stmts.push(Stmt::Expr {
+                    expr,
+                    span: expr_start.merge(end),
+                });
             } else {
                 self.unsupported("expected `;` or `}` after expression", expr_start);
                 return None;
@@ -3131,6 +3249,43 @@ impl RsParser {
         }))
     }
 
+    #[inline(never)]
+    fn parse_match_expr(&mut self) -> Option<Box<MatchStmt>> {
+        self.parse_match(false, true).map(|(m, _)| Box::new(m))
+    }
+
+    #[inline(never)]
+    fn parse_block_expr(&mut self, label: Option<(String, Span)>) -> Option<Box<BlockExpr>> {
+        let (body, yield_expr, block_span) = self.parse_yield_block(false)?;
+        let start = label.as_ref().map_or(block_span, |(_, sp)| *sp);
+        Some(Box::new(BlockExpr {
+            label,
+            body,
+            yield_expr,
+            span: start.merge(block_span),
+        }))
+    }
+
+    fn parse_rs_turbofish_args(&mut self) -> Option<Vec<TypeExpr>> {
+        self.expect_tok(&RsTokenKind::Lt, "<")?;
+        let mut args = Vec::new();
+        while !self.at_type_gt() && !matches!(self.peek(), RsTokenKind::Eof) {
+            let before = self.pos;
+            args.push(self.parse_type()?);
+            if self.eat(&RsTokenKind::Comma).is_none() || self.pos == before {
+                break;
+            }
+        }
+        if self.eat_type_gt().is_none() {
+            self.unsupported(
+                "expected `>` to close turbofish type arguments",
+                self.peek_span(),
+            );
+            return None;
+        }
+        Some(args)
+    }
+
     fn parse_closure(&mut self, is_move: bool, start: Span) -> Option<ClosureExpr> {
         let mut params = Vec::new();
         if self.eat(&RsTokenKind::PipePipe).is_none() {
@@ -3185,7 +3340,10 @@ impl RsParser {
             self.return_mode = saved;
             let (body, yield_expr, end) = res?;
             let has_val_ret = stmts_have_value_return(&body);
-            let has_bare_ret = stmts_have_bare_return(&body);
+            let has_bare_ret = stmts_have_bare_return(&body)
+                || yield_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_has_return(e, false));
             if yield_expr.is_some() || has_val_ret {
                 if has_bare_ret {
                     self.unsupported(
@@ -3379,13 +3537,23 @@ impl RsParser {
                                 if !self.check_vr_ident(&name, name_span) {
                                     return None;
                                 }
-                                if self.eat(&RsTokenKind::LParen).is_some() {
+                                let turbofish = if *self.peek() == RsTokenKind::ColonColon
+                                    && *self.peek_at(1) == RsTokenKind::Lt
+                                {
+                                    self.bump(); // `::`
+                                    self.parse_rs_turbofish_args()?
+                                } else {
+                                    Vec::new()
+                                };
+                                if !turbofish.is_empty() || *self.peek() == RsTokenKind::LParen {
+                                    self.expect_tok(&RsTokenKind::LParen, "(")?;
                                     let args = self.parse_arg_list()?;
                                     let end = self.prev_span();
                                     expr = Expr::MethodCall {
                                         receiver: Box::new(expr),
                                         method: name,
                                         method_span: name_span,
+                                        turbofish,
                                         args,
                                         span: start.merge(end),
                                     };
@@ -3401,13 +3569,23 @@ impl RsParser {
                         }
                         RsTokenKind::RawIdent(_) => {
                             let (name, name_span) = self.expect_ident("field or method")?;
-                            if self.eat(&RsTokenKind::LParen).is_some() {
+                            let turbofish = if *self.peek() == RsTokenKind::ColonColon
+                                && *self.peek_at(1) == RsTokenKind::Lt
+                            {
+                                self.bump(); // `::`
+                                self.parse_rs_turbofish_args()?
+                            } else {
+                                Vec::new()
+                            };
+                            if !turbofish.is_empty() || *self.peek() == RsTokenKind::LParen {
+                                self.expect_tok(&RsTokenKind::LParen, "(")?;
                                 let args = self.parse_arg_list()?;
                                 let end = self.prev_span();
                                 expr = Expr::MethodCall {
                                     receiver: Box::new(expr),
                                     method: name,
                                     method_span: name_span,
+                                    turbofish,
                                     args,
                                     span: start.merge(end),
                                 };
@@ -3495,6 +3673,22 @@ impl RsParser {
         if self.at_kw("if") {
             return self.parse_if_expr().map(Expr::If);
         }
+        if self.at_kw("match") {
+            return self.parse_match_expr().map(Expr::Match);
+        }
+        if *self.peek() == RsTokenKind::LBrace {
+            return self.parse_block_expr(None).map(Expr::Block);
+        }
+        if let RsTokenKind::Lifetime(lbl) = self.peek().clone()
+            && *self.peek_at(1) == RsTokenKind::Colon
+            && *self.peek_at(2) == RsTokenKind::LBrace
+        {
+            let lbl_span = self.bump().span;
+            self.bump(); // `:`
+            return self
+                .parse_block_expr(Some((lbl, lbl_span)))
+                .map(Expr::Block);
+        }
         if self.is_macro_start() {
             return self.parse_opaque_macro().map(Expr::OpaqueMacro);
         }
@@ -3503,17 +3697,30 @@ impl RsParser {
             let roots = self.parse_rs_path_roots();
             let (first, first_span) = self.expect_ident("path segment")?;
             let mut segments = vec![(first, first_span)];
+            let mut turbofish = Vec::new();
             let mut end = first_span;
             while self.eat(&RsTokenKind::ColonColon).is_some() {
-                let (seg, s) = self.expect_ident("path segment")?;
-                segments.push((seg, s));
-                end = s;
+                if *self.peek() == RsTokenKind::Lt {
+                    let args = self.parse_rs_turbofish_args()?;
+                    turbofish.push((segments.len() - 1, args));
+                    end = self.prev_span();
+                } else {
+                    let (seg, s) = self.expect_ident("path segment")?;
+                    segments.push((seg, s));
+                    end = s;
+                }
             }
-            if allow_struct_lit && *self.peek() == RsTokenKind::LBrace {
+            if allow_struct_lit && turbofish.is_empty() && *self.peek() == RsTokenKind::LBrace {
                 self.bump();
                 let mut fields = Vec::new();
+                let mut rest = None;
                 while !matches!(self.peek(), RsTokenKind::RBrace | RsTokenKind::Eof) {
                     let before = self.pos;
+                    if self.eat(&RsTokenKind::DotDot).is_some() {
+                        rest = Some(Box::new(self.parse_expr(true)?));
+                        let _ = self.eat(&RsTokenKind::Comma);
+                        break;
+                    }
                     let (fname, fspan) = self.expect_ident("struct field")?;
                     if self.eat(&RsTokenKind::Colon).is_some() {
                         let val = self.parse_expr(true)?;
@@ -3522,21 +3729,30 @@ impl RsParser {
                     } else {
                         fields.push((fname, None, fspan));
                     }
-                    if self.eat(&RsTokenKind::Comma).is_none() || self.pos == before {
+                    if self.eat(&RsTokenKind::Comma).is_some() {
+                        continue;
+                    }
+                    if *self.peek() == RsTokenKind::DotDot {
+                        continue;
+                    }
+                    if self.pos == before {
                         break;
                     }
+                    break;
                 }
                 let rb = self.expect_tok(&RsTokenKind::RBrace, "}")?;
                 return Some(Expr::StructLit {
                     roots,
                     path: segments,
                     fields,
+                    rest,
                     span: start.merge(rb),
                 });
             }
             return Some(Expr::Path {
                 roots,
                 segments,
+                turbofish,
                 span: start.merge(end),
             });
         }
@@ -3638,13 +3854,20 @@ impl RsParser {
             RsTokenKind::Ident(_) | RsTokenKind::RawIdent(_) => {
                 let (first, first_span) = self.expect_ident_raw("identifier")?;
                 let mut segments = vec![(first.clone(), first_span)];
+                let mut turbofish = Vec::new();
                 let mut end = first_span;
                 while self.eat(&RsTokenKind::ColonColon).is_some() {
-                    let (seg, s) = self.expect_ident_raw("path segment")?;
-                    segments.push((seg, s));
-                    end = s;
+                    if *self.peek() == RsTokenKind::Lt {
+                        let args = self.parse_rs_turbofish_args()?;
+                        turbofish.push((segments.len() - 1, args));
+                        end = self.prev_span();
+                    } else {
+                        let (seg, s) = self.expect_ident_raw("path segment")?;
+                        segments.push((seg, s));
+                        end = s;
+                    }
                 }
-                let is_concurrency_shim_path = {
+                let is_concurrency_shim_path = turbofish.is_empty() && {
                     let names: Vec<&str> = segments.iter().map(|(s, _)| s.as_str()).collect();
                     matches!(
                         names.as_slice(),
@@ -3660,11 +3883,17 @@ impl RsParser {
                         }
                     }
                 }
-                if allow_struct_lit && *self.peek() == RsTokenKind::LBrace {
+                if allow_struct_lit && turbofish.is_empty() && *self.peek() == RsTokenKind::LBrace {
                     self.bump();
                     let mut fields = Vec::new();
+                    let mut rest = None;
                     while !matches!(self.peek(), RsTokenKind::RBrace | RsTokenKind::Eof) {
                         let before = self.pos;
+                        if self.eat(&RsTokenKind::DotDot).is_some() {
+                            rest = Some(Box::new(self.parse_expr(true)?));
+                            let _ = self.eat(&RsTokenKind::Comma);
+                            break;
+                        }
                         let (fname, fspan) = self.expect_ident("struct field")?;
                         if self.eat(&RsTokenKind::Colon).is_some() {
                             let val = self.parse_expr(true)?;
@@ -3673,19 +3902,27 @@ impl RsParser {
                         } else {
                             fields.push((fname, None, fspan));
                         }
-                        if self.eat(&RsTokenKind::Comma).is_none() || self.pos == before {
+                        if self.eat(&RsTokenKind::Comma).is_some() {
+                            continue;
+                        }
+                        if *self.peek() == RsTokenKind::DotDot {
+                            continue;
+                        }
+                        if self.pos == before {
                             break;
                         }
+                        break;
                     }
                     let rb = self.expect_tok(&RsTokenKind::RBrace, "}")?;
                     return Some(Expr::StructLit {
                         roots: Vec::new(),
                         path: segments,
                         fields,
+                        rest,
                         span: start.merge(rb),
                     });
                 }
-                if segments.len() == 1 {
+                if segments.len() == 1 && turbofish.is_empty() {
                     Some(Expr::Ident {
                         name: first,
                         span: first_span,
@@ -3694,6 +3931,7 @@ impl RsParser {
                     Some(Expr::Path {
                         roots: Vec::new(),
                         segments,
+                        turbofish,
                         span: start.merge(end),
                     })
                 }
@@ -3744,6 +3982,59 @@ fn if_expr_has_any_yield(i: &IfExpr) -> bool {
             .iter()
             .any(|(_, b)| b.yield_expr.is_some())
         || i.else_branch.yield_expr.is_some()
+}
+
+fn match_has_any_yield(m: &MatchStmt) -> bool {
+    m.arms.iter().any(|a| match &a.body {
+        CaseArmBody::Expr(_) => true,
+        CaseArmBody::Block { yield_expr, .. } => yield_expr.is_some(),
+    })
+}
+
+fn block_expr_yields_value(b: &BlockExpr) -> bool {
+    b.yield_expr.is_some()
+        || b.label
+            .as_ref()
+            .is_some_and(|(lbl, _)| stmts_have_value_break_for_label(&b.body, lbl))
+}
+
+fn stmts_have_value_break_for_label(stmts: &[Stmt], target: &str) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        Stmt::Break {
+            label: Some((lbl, _)),
+            value: Some(_),
+            ..
+        } => lbl == target,
+        Stmt::If(i) => {
+            stmts_have_value_break_for_label(&i.then_body, target)
+                || i.else_if_branches
+                    .iter()
+                    .any(|(_, b)| stmts_have_value_break_for_label(b, target))
+                || i.else_body
+                    .as_deref()
+                    .is_some_and(|b| stmts_have_value_break_for_label(b, target))
+        }
+        Stmt::While(w) => stmts_have_value_break_for_label(&w.body, target),
+        Stmt::For(f) => stmts_have_value_break_for_label(&f.body, target),
+        Stmt::Loop(l) => stmts_have_value_break_for_label(&l.body, target),
+        Stmt::Block(b) => {
+            if b.label.as_ref().is_some_and(|(lbl, _)| lbl == target) {
+                false
+            } else {
+                stmts_have_value_break_for_label(&b.body, target)
+            }
+        }
+        Stmt::Using(u) => stmts_have_value_break_for_label(&u.body, target),
+        Stmt::Dim(d) => d
+            .else_body
+            .as_deref()
+            .is_some_and(|b| stmts_have_value_break_for_label(b, target)),
+        Stmt::Match(m) => m.arms.iter().any(|a| match &a.body {
+            CaseArmBody::Block { stmts, .. } => stmts_have_value_break_for_label(stmts, target),
+            CaseArmBody::Expr(_) => false,
+        }),
+        _ => false,
+    })
 }
 
 const fn peek_rs_assign_op(kind: &RsTokenKind) -> Option<AssignOp> {
@@ -3821,6 +4112,29 @@ fn expr_has_return(expr: &Expr, check_value: bool) -> bool {
                 })
                 || if_branch_has_return(&i.else_branch, check_value)
         }
+        Expr::Match(m) => {
+            expr_has_return(&m.scrutinee, check_value)
+                || m.arms.iter().any(|a| {
+                    a.guard
+                        .as_ref()
+                        .is_some_and(|g| expr_has_return(g, check_value))
+                        || match &a.body {
+                            CaseArmBody::Block { stmts, yield_expr } => {
+                                stmts_have_return(stmts, check_value)
+                                    || yield_expr
+                                        .as_deref()
+                                        .is_some_and(|e| expr_has_return(e, check_value))
+                            }
+                            CaseArmBody::Expr(e) => expr_has_return(e, check_value),
+                        }
+                })
+        }
+        Expr::Block(b) => {
+            stmts_have_return(&b.body, check_value)
+                || b.yield_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_has_return(e, check_value))
+        }
         Expr::Binary { left, right, .. } => {
             expr_has_return(left, check_value) || expr_has_return(right, check_value)
         }
@@ -3848,10 +4162,14 @@ fn expr_has_return(expr: &Expr, check_value: bool) -> bool {
             elems.iter().any(|e| expr_has_return(e, check_value))
         }
         Expr::ArrayRepeat { value, .. } => expr_has_return(value, check_value),
-        Expr::StructLit { fields, .. } => fields.iter().any(|(_, val, _)| {
-            val.as_ref()
-                .is_some_and(|v| expr_has_return(v, check_value))
-        }),
+        Expr::StructLit { fields, rest, .. } => {
+            fields.iter().any(|(_, val, _)| {
+                val.as_ref()
+                    .is_some_and(|v| expr_has_return(v, check_value))
+            }) || rest
+                .as_deref()
+                .is_some_and(|r| expr_has_return(r, check_value))
+        }
         Expr::Range { start, end, .. } => {
             start
                 .as_deref()
@@ -3879,7 +4197,9 @@ fn stmts_have_return(stmts: &[Stmt], check_value: bool) -> bool {
             }
         }
         Stmt::Dim(d) => {
-            expr_has_return(&d.value, check_value)
+            d.value
+                .as_ref()
+                .is_some_and(|v| expr_has_return(v, check_value))
                 || d.else_body
                     .as_deref()
                     .is_some_and(|b| stmts_have_return(b, check_value))
@@ -3920,7 +4240,12 @@ fn stmts_have_return(stmts: &[Stmt], check_value: bool) -> bool {
                         .as_ref()
                         .is_some_and(|g| expr_has_return(g, check_value))
                         || match &a.body {
-                            CaseArmBody::Block(b) => stmts_have_return(b, check_value),
+                            CaseArmBody::Block { stmts, yield_expr } => {
+                                stmts_have_return(stmts, check_value)
+                                    || yield_expr
+                                        .as_deref()
+                                        .is_some_and(|e| expr_has_return(e, check_value))
+                            }
                             CaseArmBody::Expr(e) => expr_has_return(e, check_value),
                         }
                 })

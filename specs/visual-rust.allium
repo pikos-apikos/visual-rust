@@ -112,6 +112,14 @@ contract DeterministicTranspiler {
         -- while keeping unsafe, raw pointers, asm, extern, const generics, HRTB, and value-position
         -- loop/block expressions fail-closed.
 
+    @invariant Wave4bSyntaxFidelity
+        -- Value-position Match expressions (including nested inline Match arms and compound block
+        -- Case arms with Yield), value-position and labeled Block expressions, uninitialized
+        -- identifier Dim bindings, expression-position turbofish, struct literal functional update
+        -- (..expr), and statement-position brace-delimited macros without trailing semicolons
+        -- round-trip deterministically while keeping value-position loop expressions and
+        -- non-identifier uninitialized Dim bindings fail-closed.
+
     @invariant ZeroRuntimeSemantics
         -- Lowered Rust uses native rustc borrow checking with no custom runtime.
 }

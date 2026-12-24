@@ -430,7 +430,7 @@ pub struct DimStmt {
     pub is_mutable: bool,
     pub pattern: Pattern,
     pub ty: Option<TypeExpr>,
-    pub value: Expr,
+    pub value: Option<Expr>,
     pub else_body: Option<Vec<Stmt>>,
     pub span: Span,
 }
@@ -485,6 +485,14 @@ pub struct BlockStmt {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockExpr {
+    pub label: Option<(String, Span)>,
+    pub body: Vec<Stmt>,
+    pub yield_expr: Option<Box<Expr>>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WhileStmt {
     pub label: Option<(String, Span)>,
     pub condition: Condition,
@@ -510,7 +518,10 @@ pub struct MatchStmt {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaseArmBody {
-    Block(Vec<Stmt>),
+    Block {
+        stmts: Vec<Stmt>,
+        yield_expr: Option<Box<Expr>>,
+    },
     Expr(Expr),
 }
 
@@ -718,6 +729,7 @@ pub enum Expr {
     Path {
         roots: Vec<(PathRootKind, Span)>,
         segments: Vec<(String, Span)>,
+        turbofish: Vec<(usize, Vec<TypeExpr>)>,
         span: Span,
     },
     Literal {
@@ -728,6 +740,7 @@ pub enum Expr {
         roots: Vec<(PathRootKind, Span)>,
         path: Vec<(String, Span)>,
         fields: Vec<(String, Option<Expr>, Span)>,
+        rest: Option<Box<Expr>>,
         span: Span,
     },
     Index {
@@ -783,6 +796,7 @@ pub enum Expr {
         receiver: Box<Expr>,
         method: String,
         method_span: Span,
+        turbofish: Vec<TypeExpr>,
         args: Vec<Expr>,
         span: Span,
     },
@@ -822,5 +836,7 @@ pub enum Expr {
     },
     Closure(ClosureExpr),
     If(Box<IfExpr>),
+    Match(Box<MatchStmt>),
+    Block(Box<BlockExpr>),
     OpaqueMacro(OpaqueMacro),
 }

@@ -1,0 +1,10 @@
+Function counter_value() Returns i32
+    thread_local! {
+        static COUNTER: std::cell::Cell<i32> = const { std::cell::Cell::new(7) };
+    }
+    Return COUNTER.with(Function(c) => c.get())
+End Function
+
+Sub main()
+    println!("{}", counter_value())
+End Sub

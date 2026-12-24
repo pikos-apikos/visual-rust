@@ -64,11 +64,14 @@ fn check_no_opaque_expr(expr: &Expr, file: &str) -> Result<(), String> {
             Ok(())
         }
         Expr::ArrayRepeat { value, .. } => check_no_opaque_expr(value, file),
-        Expr::StructLit { fields, .. } => {
+        Expr::StructLit { fields, rest, .. } => {
             for (_, val_opt, _) in fields {
                 if let Some(val) = val_opt {
                     check_no_opaque_expr(val, file)?;
                 }
+            }
+            if let Some(r) = rest {
+                check_no_opaque_expr(r, file)?;
             }
             Ok(())
         }
@@ -109,6 +112,31 @@ fn check_no_opaque_expr(expr: &Expr, file: &str) -> Result<(), String> {
             }
             check_no_opaque_if_branch(&if_expr.else_branch, file)
         }
+        Expr::Match(m) => {
+            check_no_opaque_expr(&m.scrutinee, file)?;
+            for arm in &m.arms {
+                if let Some(g) = &arm.guard {
+                    check_no_opaque_expr(g, file)?;
+                }
+                match &arm.body {
+                    CaseArmBody::Block { stmts, yield_expr } => {
+                        check_no_opaque_stmts(stmts, file)?;
+                        if let Some(y) = yield_expr {
+                            check_no_opaque_expr(y, file)?;
+                        }
+                    }
+                    CaseArmBody::Expr(expr) => check_no_opaque_expr(expr, file)?,
+                }
+            }
+            Ok(())
+        }
+        Expr::Block(b) => {
+            check_no_opaque_stmts(&b.body, file)?;
+            if let Some(y) = &b.yield_expr {
+                check_no_opaque_expr(y, file)?;
+            }
+            Ok(())
+        }
         Expr::Ident { .. } | Expr::Path { .. } | Expr::Literal { .. } => Ok(()),
     }
 }
@@ -141,7 +169,9 @@ fn check_no_opaque_stmts(stmts: &[Stmt], file: &str) -> Result<(), String> {
     for stmt in stmts {
         match stmt {
             Stmt::Dim(d) => {
-                check_no_opaque_expr(&d.value, file)?;
+                if let Some(v) = &d.value {
+                    check_no_opaque_expr(v, file)?;
+                }
                 if let Some(eb) = &d.else_body {
                     check_no_opaque_stmts(eb, file)?;
                 }
@@ -172,7 +202,12 @@ fn check_no_opaque_stmts(stmts: &[Stmt], file: &str) -> Result<(), String> {
                         check_no_opaque_expr(g, file)?;
                     }
                     match &arm.body {
-                        CaseArmBody::Block(stmts) => check_no_opaque_stmts(stmts, file)?,
+                        CaseArmBody::Block { stmts, yield_expr } => {
+                            check_no_opaque_stmts(stmts, file)?;
+                            if let Some(y) = yield_expr {
+                                check_no_opaque_expr(y, file)?;
+                            }
+                        }
                         CaseArmBody::Expr(expr) => check_no_opaque_expr(expr, file)?,
                     }
                 }
