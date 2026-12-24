@@ -94,6 +94,57 @@ fn parse_args(args: &[String]) -> Result<Option<RunArgs>, String> {
     }))
 }
 
+fn atomic_write_report(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to overwrite symlink",
+        ));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    for attempt in 0u64..64 {
+        let tmp = parent.join(format!(".vr_conf_tmp_{pid}_{nanos}_{attempt}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(mut f) => {
+                if let Err(err) = f.write_all(content).and_then(|()| f.sync_all()) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                drop(f);
+                if let Err(err) = fs::rename(&tmp, path) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temp file",
+    ))
+}
+
 fn print_usage<W: std::io::Write>(mut out: W) {
     let _ = writeln!(
         out,
@@ -133,19 +184,8 @@ pub fn run_cli(args: &[String]) -> i32 {
     };
 
     if let Some(md_path) = &parsed.markdown_path {
-        if let Some(parent) = md_path.parent()
-            && !parent.as_os_str().is_empty()
-            && let Err(err) = fs::create_dir_all(parent)
-        {
-            let _ = writeln!(
-                std::io::stderr(),
-                "error: failed to create parent directory for {}: {err}",
-                md_path.display()
-            );
-            return EXIT_FAILURE;
-        }
         let md = report.to_markdown();
-        if let Err(err) = fs::write(md_path, md) {
+        if let Err(err) = atomic_write_report(md_path, md.as_bytes()) {
             let _ = writeln!(
                 std::io::stderr(),
                 "error: failed to write markdown report to {}: {err}",

@@ -338,13 +338,18 @@ impl<'a> RsLexer<'a> {
         };
         self.pos += 2;
         while let Some(b) = self.peek_byte() {
-            if b == b'\n' || b == b'\r' {
+            if b == b'\n' {
                 break;
             }
             self.pos += 1;
         }
         if let Some(is_inner) = doc_kind {
-            let text = self.src.get(start..self.pos).unwrap_or_default().to_owned();
+            let text = self
+                .src
+                .get(start..self.pos)
+                .unwrap_or_default()
+                .trim_end_matches('\r')
+                .to_owned();
             self.tokens.push(RsToken::new(
                 RsTokenKind::DocComment { is_inner, text },
                 Span::new(start, self.pos),
@@ -354,6 +359,9 @@ impl<'a> RsLexer<'a> {
 
     fn skip_block_comment(&mut self) {
         let start = self.pos;
+        let is_doc_outer = self.peek_byte_at(2) == Some(b'*')
+            && !matches!(self.peek_byte_at(3), Some(b'*' | b'/'));
+        let is_doc_inner = self.peek_byte_at(2) == Some(b'!');
         self.pos += 2;
         let mut depth: usize = 1;
         while depth > 0 {
@@ -378,8 +386,31 @@ impl<'a> RsLexer<'a> {
                         )
                         .with_code("VR3001"),
                     );
-                    break;
+                    return;
                 }
+            }
+        }
+        if is_doc_outer || is_doc_inner {
+            let body = self
+                .src
+                .get(start + 3..self.pos.saturating_sub(2))
+                .unwrap_or_default();
+            let prefix = if is_doc_inner { "//!" } else { "///" };
+            let span = Span::new(start, self.pos);
+            for line in body.lines() {
+                let trimmed = line.trim().trim_start_matches('*').trim();
+                let text = if trimmed.is_empty() {
+                    prefix.to_owned()
+                } else {
+                    format!("{prefix} {trimmed}")
+                };
+                self.tokens.push(RsToken::new(
+                    RsTokenKind::DocComment {
+                        is_inner: is_doc_inner,
+                        text,
+                    },
+                    span,
+                ));
             }
         }
     }
@@ -410,7 +441,7 @@ impl<'a> RsLexer<'a> {
                 Some(b'/') if self.bytes.get(lookahead + 1) == Some(&b'/') => {
                     lookahead += 2;
                     while let Some(&c) = self.bytes.get(lookahead) {
-                        if c == b'\n' || c == b'\r' {
+                        if c == b'\n' {
                             break;
                         }
                         lookahead += 1;
@@ -475,7 +506,7 @@ impl<'a> RsLexer<'a> {
             if b == b'/' && self.peek_byte_at(1) == Some(b'/') {
                 self.pos += 2;
                 while let Some(c) = self.peek_byte() {
-                    if c == b'\n' || c == b'\r' {
+                    if c == b'\n' {
                         break;
                     }
                     self.pos += 1;
@@ -498,8 +529,18 @@ impl<'a> RsLexer<'a> {
                 }
                 continue;
             }
-            if b == b'r' && self.is_raw_string_start(0) {
-                self.pos += 1;
+            let raw_prefix_len = if b == b'r' && self.is_raw_string_start(0) {
+                Some(1usize)
+            } else if matches!(b, b'b' | b'c')
+                && self.peek_byte_at(1) == Some(b'r')
+                && self.is_raw_string_start(1)
+            {
+                Some(2usize)
+            } else {
+                None
+            };
+            if let Some(prefix_len) = raw_prefix_len {
+                self.pos += prefix_len;
                 let mut hashes = 0usize;
                 while self.peek_byte() == Some(b'#') {
                     hashes += 1;
@@ -523,8 +564,8 @@ impl<'a> RsLexer<'a> {
                 }
                 continue;
             }
-            if b == b'"' {
-                self.pos += 1;
+            if b == b'"' || (matches!(b, b'b' | b'c') && self.peek_byte_at(1) == Some(b'"')) {
+                self.pos += if matches!(b, b'b' | b'c') { 2 } else { 1 };
                 while let Some(cur) = self.peek_byte() {
                     self.pos += 1;
                     if cur == b'\\' {
@@ -537,11 +578,83 @@ impl<'a> RsLexer<'a> {
                 }
                 continue;
             }
+            if b == b'b' && self.peek_byte_at(1) == Some(b'\'') {
+                if let Some(end_idx) = match_char_lit_end(self.src, self.pos + 1) {
+                    self.pos = end_idx;
+                } else {
+                    self.pos += 2;
+                }
+                continue;
+            }
+            if b == b'r'
+                && self.peek_byte_at(1) == Some(b'#')
+                && self
+                    .src
+                    .get(self.pos + 2..)
+                    .and_then(|s| s.chars().next())
+                    .is_some_and(is_ident_start_char)
+            {
+                self.pos += 2;
+                while let Some(ch) = self.peek_char() {
+                    if is_ident_continue_char(ch) {
+                        self.pos += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if let Some(ch) = self.peek_char()
+                && is_ident_start_char(ch)
+            {
+                self.pos += ch.len_utf8();
+                while let Some(c) = self.peek_char() {
+                    if is_ident_continue_char(c) {
+                        self.pos += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if b.is_ascii_digit() {
+                self.pos += 1;
+                while let Some(c) = self.peek_char() {
+                    if is_ident_continue_char(c) {
+                        self.pos += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
             if b == b'\'' {
                 if let Some(end_idx) = match_char_lit_end(self.src, self.pos) {
                     self.pos = end_idx;
                 } else {
                     self.pos += 1;
+                    if self.peek_byte() == Some(b'r')
+                        && self.peek_byte_at(1) == Some(b'#')
+                        && self
+                            .src
+                            .get(self.pos + 2..)
+                            .and_then(|s| s.chars().next())
+                            .is_some_and(is_ident_start_char)
+                    {
+                        self.pos += 2;
+                    }
+                    if let Some(ch) = self.peek_char()
+                        && is_ident_start_char(ch)
+                    {
+                        self.pos += ch.len_utf8();
+                        while let Some(c) = self.peek_char() {
+                            if is_ident_continue_char(c) {
+                                self.pos += c.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
                 }
                 continue;
             }

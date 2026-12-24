@@ -119,6 +119,8 @@ pub enum ArrayLength {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UseDecl {
+    pub docs: Vec<String>,
+    pub attrs: Vec<OpaqueAttr>,
     pub visibility: Visibility,
     pub tree: UseTree,
     pub span: Span,
@@ -341,6 +343,7 @@ pub struct SubSig {
 pub enum TraitItem {
     AssocType {
         docs: Vec<(String, Span)>,
+        attrs: Vec<OpaqueAttr>,
         name: String,
         span: Span,
     },
@@ -366,6 +369,7 @@ pub struct ImplDecl {
 pub enum ImplItem {
     AssocType {
         docs: Vec<(String, Span)>,
+        attrs: Vec<OpaqueAttr>,
         name: String,
         ty: TypeExpr,
         span: Span,

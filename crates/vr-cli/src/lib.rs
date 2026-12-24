@@ -1,11 +1,14 @@
 #![forbid(unsafe_code)]
 
-use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_SOURCE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 use vr_lower::{Formatter, LowerOutput, Lowerer, Unlowerer};
 use vr_spans::{
@@ -103,65 +106,86 @@ impl ParseError {
     }
 }
 
-/// Parses CLI arguments (excluding argv[0]).
+/// Parses CLI arguments (excluding argv[0]) from `OsString`s without panicking on non-UTF-8 paths.
 ///
 /// # Errors
 /// Returns `ParseError` on missing/unknown subcommands, invalid flags, or conflicting options.
-pub fn parse_args<I, S>(args: I) -> Result<Command, ParseError>
+pub fn parse_args_os<I, S>(args: I) -> Result<Command, ParseError>
 where
     I: IntoIterator<Item = S>,
-    S: AsRef<str>,
+    S: AsRef<OsStr>,
 {
-    let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    let items: Vec<OsString> = args
+        .into_iter()
+        .map(|s| s.as_ref().to_os_string())
+        .collect();
     let Some(first) = items.first() else {
         return Err(ParseError::MissingSubcommand);
     };
+    let Some(first_str) = first.to_str() else {
+        return Err(ParseError::UnknownSubcommand(
+            first.to_string_lossy().into_owned(),
+        ));
+    };
 
-    match first.as_str() {
+    match first_str {
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => {
             if let Some(extra) = items.get(1) {
-                return Err(ParseError::UnexpectedArgument(extra.clone()));
+                return Err(ParseError::UnexpectedArgument(
+                    extra.to_string_lossy().into_owned(),
+                ));
             }
             Ok(Command::Version)
         }
         "check" => {
-            let (path, json) = parse_path_and_json("check", &items[1..])?;
+            let (path, json) = parse_path_and_json_os("check", &items[1..])?;
             Ok(Command::Check { path, json })
         }
         "emit-rs" => {
-            let (path, json) = parse_path_and_json("emit-rs", &items[1..])?;
+            let (path, json) = parse_path_and_json_os("emit-rs", &items[1..])?;
             Ok(Command::EmitRs { path, json })
         }
         "from-rs" => {
-            let (path, json) = parse_path_and_json("from-rs", &items[1..])?;
+            let (path, json) = parse_path_and_json_os("from-rs", &items[1..])?;
             Ok(Command::FromRs { path, json })
         }
-        "build" => parse_build_args(&items[1..]),
-        "fmt" => parse_fmt_args(&items[1..]),
+        "build" => parse_build_args_os(&items[1..]),
+        "fmt" => parse_fmt_args_os(&items[1..]),
         other => Err(ParseError::UnknownSubcommand(other.to_owned())),
     }
 }
 
-fn parse_path_and_json(cmd: &'static str, rest: &[String]) -> Result<(PathBuf, bool), ParseError> {
+fn is_flag_os(arg: &OsStr) -> bool {
+    arg.as_encoded_bytes().starts_with(b"-")
+}
+
+fn parse_path_and_json_os(
+    cmd: &'static str,
+    rest: &[OsString],
+) -> Result<(PathBuf, bool), ParseError> {
     let mut path: Option<PathBuf> = None;
     let mut json = false;
     for arg in rest {
         if arg == "--json" {
             json = true;
-        } else if arg.starts_with('-') {
-            return Err(ParseError::UnexpectedArgument(arg.clone()));
+        } else if is_flag_os(arg) {
+            return Err(ParseError::UnexpectedArgument(
+                arg.to_string_lossy().into_owned(),
+            ));
         } else if path.is_none() {
             path = Some(PathBuf::from(arg));
         } else {
-            return Err(ParseError::UnexpectedArgument(arg.clone()));
+            return Err(ParseError::UnexpectedArgument(
+                arg.to_string_lossy().into_owned(),
+            ));
         }
     }
     let path = path.ok_or(ParseError::MissingPath(cmd))?;
     Ok((path, json))
 }
 
-fn parse_build_args(rest: &[String]) -> Result<Command, ParseError> {
+fn parse_build_args_os(rest: &[OsString]) -> Result<Command, ParseError> {
     let mut path: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut crate_type = CrateType::Lib;
@@ -169,43 +193,40 @@ fn parse_build_args(rest: &[String]) -> Result<Command, ParseError> {
 
     let mut i = 0;
     while i < rest.len() {
-        match rest[i].as_str() {
-            "--json" => {
-                json = true;
-                i += 1;
-            }
-            "-o" | "--output" => {
-                let val = rest.get(i + 1).ok_or(ParseError::MissingFlagValue("-o"))?;
-                output = Some(PathBuf::from(val));
-                i += 2;
-            }
-            "--crate-type" => {
-                let val = rest
-                    .get(i + 1)
-                    .ok_or(ParseError::MissingFlagValue("--crate-type"))?;
-                crate_type = match val.as_str() {
-                    "lib" => CrateType::Lib,
-                    "bin" => CrateType::Bin,
-                    other => {
-                        return Err(ParseError::InvalidFlagValue {
-                            flag: "--crate-type",
-                            value: other.to_owned(),
-                        });
-                    }
-                };
-                i += 2;
-            }
-            arg if arg.starts_with('-') => {
-                return Err(ParseError::UnexpectedArgument(arg.to_owned()));
-            }
-            arg => {
-                if path.is_none() {
-                    path = Some(PathBuf::from(arg));
-                    i += 1;
-                } else {
-                    return Err(ParseError::UnexpectedArgument(arg.to_owned()));
+        let arg = &rest[i];
+        if arg == "--json" {
+            json = true;
+            i += 1;
+        } else if arg == "-o" || arg == "--output" {
+            let val = rest.get(i + 1).ok_or(ParseError::MissingFlagValue("-o"))?;
+            output = Some(PathBuf::from(val));
+            i += 2;
+        } else if arg == "--crate-type" {
+            let val = rest
+                .get(i + 1)
+                .ok_or(ParseError::MissingFlagValue("--crate-type"))?;
+            crate_type = match val.to_str() {
+                Some("lib") => CrateType::Lib,
+                Some("bin") => CrateType::Bin,
+                _ => {
+                    return Err(ParseError::InvalidFlagValue {
+                        flag: "--crate-type",
+                        value: val.to_string_lossy().into_owned(),
+                    });
                 }
-            }
+            };
+            i += 2;
+        } else if is_flag_os(arg) {
+            return Err(ParseError::UnexpectedArgument(
+                arg.to_string_lossy().into_owned(),
+            ));
+        } else if path.is_none() {
+            path = Some(PathBuf::from(arg));
+            i += 1;
+        } else {
+            return Err(ParseError::UnexpectedArgument(
+                arg.to_string_lossy().into_owned(),
+            ));
         }
     }
 
@@ -218,23 +239,26 @@ fn parse_build_args(rest: &[String]) -> Result<Command, ParseError> {
     })
 }
 
-fn parse_fmt_args(rest: &[String]) -> Result<Command, ParseError> {
+fn parse_fmt_args_os(rest: &[OsString]) -> Result<Command, ParseError> {
     let mut path: Option<PathBuf> = None;
     let mut check = false;
     let mut write = false;
 
     for arg in rest {
-        match arg.as_str() {
-            "--check" => check = true,
-            "--write" | "-i" => write = true,
-            a if a.starts_with('-') => return Err(ParseError::UnexpectedArgument(a.to_owned())),
-            a => {
-                if path.is_none() {
-                    path = Some(PathBuf::from(a));
-                } else {
-                    return Err(ParseError::UnexpectedArgument(a.to_owned()));
-                }
-            }
+        if arg == "--check" {
+            check = true;
+        } else if arg == "--write" || arg == "-i" {
+            write = true;
+        } else if is_flag_os(arg) {
+            return Err(ParseError::UnexpectedArgument(
+                arg.to_string_lossy().into_owned(),
+            ));
+        } else if path.is_none() {
+            path = Some(PathBuf::from(arg));
+        } else {
+            return Err(ParseError::UnexpectedArgument(
+                arg.to_string_lossy().into_owned(),
+            ));
         }
     }
 
@@ -243,8 +267,43 @@ fn parse_fmt_args(rest: &[String]) -> Result<Command, ParseError> {
             "`vr fmt` cannot combine `--check` and `--write`",
         ));
     }
+
     let path = path.ok_or(ParseError::MissingPath("fmt"))?;
     Ok(Command::Fmt { path, check, write })
+}
+
+/// Executes the `vr` CLI with `OsString` arguments (never panicking on non-UTF-8).
+pub fn run_os<I, S, WOut, WErr>(args: I, stdout: &mut WOut, stderr: &mut WErr) -> u8
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+    WOut: Write,
+    WErr: Write,
+{
+    let cmd = match parse_args_os(args) {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = writeln!(stderr, "error: {}", err.message());
+            return EXIT_USAGE;
+        }
+    };
+    dispatch_command(cmd, stdout, stderr)
+}
+
+/// Parses CLI arguments (excluding argv[0]).
+///
+/// # Errors
+/// Returns `ParseError` on missing/unknown subcommands, invalid flags, or conflicting options.
+pub fn parse_args<I, S>(args: I) -> Result<Command, ParseError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let items: Vec<OsString> = args
+        .into_iter()
+        .map(|s| OsString::from(s.as_ref()))
+        .collect();
+    parse_args_os(items)
 }
 
 #[must_use]
@@ -285,14 +344,18 @@ where
     WOut: Write,
     WErr: Write,
 {
-    let cmd = match parse_args(args) {
-        Ok(c) => c,
-        Err(err) => {
-            let _ = writeln!(stderr, "error: {}", err.message());
-            return EXIT_USAGE;
-        }
-    };
+    let items: Vec<OsString> = args
+        .into_iter()
+        .map(|s| OsString::from(s.as_ref()))
+        .collect();
+    run_os(items, stdout, stderr)
+}
 
+fn dispatch_command<WOut: Write, WErr: Write>(
+    cmd: Command,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> u8 {
     match cmd {
         Command::Help => {
             let _ = write!(stdout, "{}", usage_text());
@@ -380,9 +443,36 @@ fn sanitize_crate_name(path: &Path) -> String {
     out
 }
 
+fn read_bounded_source_file(path: &Path) -> std::io::Result<String> {
+    let meta = fs::metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    if meta.len() > MAX_SOURCE_FILE_BYTES {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("file exceeds maximum allowed size ({MAX_SOURCE_FILE_BYTES} bytes)"),
+        ));
+    }
+    let file = File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(MAX_SOURCE_FILE_BYTES + 1).read_to_end(&mut buf)?;
+    if (buf.len() as u64) > MAX_SOURCE_FILE_BYTES {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("file exceeds maximum allowed size ({MAX_SOURCE_FILE_BYTES} bytes)"),
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidData, "file is not valid UTF-8"))
+}
+
 fn read_and_lower(path: &Path) -> Result<(SourceFile, LowerOutput), (SourceFile, Vec<Diagnostic>)> {
     let display = path.display().to_string();
-    let source = match fs::read_to_string(path) {
+    let source = match read_bounded_source_file(path) {
         Ok(s) => s,
         Err(err) => {
             let file = SourceFile::new(display, String::new());
@@ -709,7 +799,7 @@ fn run_from_rs<WOut: Write, WErr: Write>(
     stderr: &mut WErr,
 ) -> u8 {
     let display = path.display().to_string();
-    let source = match fs::read_to_string(path) {
+    let source = match read_bounded_source_file(path) {
         Ok(s) => s,
         Err(err) => {
             let file = SourceFile::new(display, String::new());
@@ -772,7 +862,42 @@ fn run_fmt<WOut: Write, WErr: Write>(
     stdout: &mut WOut,
     stderr: &mut WErr,
 ) -> u8 {
-    let source = match fs::read_to_string(path) {
+    if write_in_place {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let _ = writeln!(
+                        stderr,
+                        "error: refusing to format symlink `{}` in place",
+                        path.display()
+                    );
+                    return EXIT_DIAGNOSTIC;
+                }
+                if !meta.file_type().is_file() {
+                    let _ = writeln!(
+                        stderr,
+                        "error: refusing to format non-regular file `{}` in place",
+                        path.display()
+                    );
+                    return EXIT_DIAGNOSTIC;
+                }
+                if meta.permissions().readonly() {
+                    let _ = writeln!(
+                        stderr,
+                        "error: refusing to overwrite read-only file `{}`",
+                        path.display()
+                    );
+                    return EXIT_DIAGNOSTIC;
+                }
+            }
+            Err(err) => {
+                let _ = writeln!(stderr, "error: failed to stat `{}`: {err}", path.display());
+                return EXIT_DIAGNOSTIC;
+            }
+        }
+    }
+
+    let source = match read_bounded_source_file(path) {
         Ok(s) => s,
         Err(err) => {
             let _ = writeln!(stderr, "error: failed to read `{}`: {err}", path.display());
@@ -799,6 +924,9 @@ fn run_fmt<WOut: Write, WErr: Write>(
     }
 
     if write_in_place {
+        if formatted == file.source {
+            return EXIT_OK;
+        }
         if let Err(err) = atomic_write_file(path, formatted.as_bytes()) {
             let _ = writeln!(stderr, "error: failed to write `{}`: {err}", path.display());
             return EXIT_DIAGNOSTIC;
@@ -811,6 +939,26 @@ fn run_fmt<WOut: Write, WErr: Write>(
 }
 
 fn atomic_write_file(target: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let target_meta = fs::symlink_metadata(target)?;
+    if target_meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "refusing to overwrite symlink",
+        ));
+    }
+    if target_meta.permissions().readonly() {
+        return Err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "refusing to overwrite read-only file",
+        ));
+    }
+
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        target_meta.permissions().mode() & 0o777
+    };
+
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let pid = std::process::id();
     for _ in 0..64 {
@@ -819,17 +967,30 @@ fn atomic_write_file(target: &Path, contents: &[u8]) -> std::io::Result<()> {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let tmp_path = parent.join(format!(".vr_fmt_tmp_{pid}_{seq}_{nanos}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        match opts.open(&tmp_path) {
             Ok(mut f) => {
                 if let Err(err) = f.write_all(contents).and_then(|()| f.sync_all()) {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(err);
                 }
                 drop(f);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Err(err) =
+                        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))
+                    {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(err);
+                    }
+                }
                 if let Err(err) = fs::rename(&tmp_path, target) {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(err);
@@ -904,20 +1065,33 @@ fn sanitize_temp_path(diag: &mut Diagnostic, temp_path: &str, vr_path: &str) {
     if temp_path.is_empty() {
         return;
     }
-    if diag.message.contains(temp_path) {
-        diag.message = diag.message.replace(temp_path, vr_path);
-    }
-    for sp in &mut diag.spans {
-        if let Some(label) = &mut sp.label
-            && label.contains(temp_path)
+    let temp_dir = Path::new(temp_path)
+        .parent()
+        .map(|p| p.display().to_string())
+        .filter(|s| !s.is_empty());
+
+    let clean = |text: &mut String| {
+        if text.contains(temp_path) {
+            *text = text.replace(temp_path, vr_path);
+        }
+        if let Some(dir) = &temp_dir
+            && text.contains(dir.as_str())
         {
-            *label = label.replace(temp_path, vr_path);
+            *text = text.replace(dir.as_str(), "<temp>");
+        }
+    };
+
+    clean(&mut diag.message);
+    for sp in &mut diag.spans {
+        if let Some(label) = &mut sp.label {
+            clean(label);
+        }
+        if let Some(suggestion) = &mut sp.suggestion {
+            clean(suggestion);
         }
     }
     for note in &mut diag.notes {
-        if note.contains(temp_path) {
-            *note = note.replace(temp_path, vr_path);
-        }
+        clean(note);
     }
 }
 
@@ -1323,5 +1497,91 @@ mod tests {
             "json missing {expected_code}: {jstr}"
         );
         assert!(!jstr.contains("module.rs"), "json leaked temp path: {jstr}");
+    }
+
+    #[test]
+    fn security_hardening_m4_m5_m6_cli_regressions() {
+        // VR-M4: /dev/zero must fail closed immediately without OOM
+        #[cfg(unix)]
+        {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run(["emit-rs", "/dev/zero"], &mut out, &mut err);
+            assert_eq!(code, EXIT_DIAGNOSTIC);
+            assert!(
+                String::from_utf8_lossy(&err).contains("not a regular file"),
+                "expected regular-file error for /dev/zero, got: {}",
+                String::from_utf8_lossy(&err)
+            );
+        }
+
+        // VR-M5: fmt --write preserves 0600 permissions and rejects 0444 read-only & symlinks
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            let dir = std::env::temp_dir().join(format!("vr_cli_sec_m5_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            assert!(fs::create_dir_all(&dir).is_ok());
+
+            let private_vr = dir.join("secret.vr");
+            assert!(fs::write(&private_vr, "Sub   demo( )\nReturn\nEnd Sub\n").is_ok());
+            assert!(fs::set_permissions(&private_vr, fs::Permissions::from_mode(0o600)).is_ok());
+
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            assert_eq!(
+                run(
+                    ["fmt", "--write", &private_vr.display().to_string()],
+                    &mut out,
+                    &mut err
+                ),
+                EXIT_OK
+            );
+            let mode = fs::symlink_metadata(&private_vr)
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(0);
+            assert_eq!(mode, 0o600, "vr fmt --write must preserve 0600 mode");
+
+            let ro_vr = dir.join("readonly.vr");
+            assert!(fs::write(&ro_vr, "Sub   ro( )\nEnd Sub\n").is_ok());
+            assert!(fs::set_permissions(&ro_vr, fs::Permissions::from_mode(0o444)).is_ok());
+            let mut ro_out = Vec::new();
+            let mut ro_err = Vec::new();
+            assert_eq!(
+                run(
+                    ["fmt", "--write", &ro_vr.display().to_string()],
+                    &mut ro_out,
+                    &mut ro_err
+                ),
+                EXIT_DIAGNOSTIC
+            );
+
+            let link_vr = dir.join("link.vr");
+            assert!(symlink(&private_vr, &link_vr).is_ok());
+            let mut ln_out = Vec::new();
+            let mut ln_err = Vec::new();
+            assert_eq!(
+                run(
+                    ["fmt", "--write", &link_vr.display().to_string()],
+                    &mut ln_out,
+                    &mut ln_err
+                ),
+                EXIT_DIAGNOSTIC
+            );
+
+            let _ = fs::set_permissions(&ro_vr, fs::Permissions::from_mode(0o644));
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // VR-M6: non-UTF-8 CLI arguments must exit cleanly with EXIT_USAGE (2), never panic
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let bad_arg = OsStr::from_bytes(b"--\xffbad").to_os_string();
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_os([bad_arg], &mut out, &mut err);
+            assert_eq!(code, EXIT_USAGE);
+        }
     }
 }

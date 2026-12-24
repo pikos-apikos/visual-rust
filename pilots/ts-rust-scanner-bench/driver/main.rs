@@ -74,18 +74,54 @@ fn hash_full_stream(res: &token_kinds::ScanResult) -> u64 {
     h
 }
 
+fn read_bounded_regular_file(path: &std::path::Path, max_bytes: u64) -> std::io::Result<String> {
+    use std::io::Read;
+    let meta = fs::metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds maximum allowed size",
+        ));
+    }
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds maximum allowed size",
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "file is not valid UTF-8")
+    })
+}
+
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
-    if args.len() < 3 {
+    let raw_args: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
+    if raw_args.len() < 3 {
         eprintln!("usage: driver --check <file> <std|jsx> | --bench <file> <std|jsx> <warmup> <iters>");
         std::process::exit(2);
     }
 
-    let mode = args[0].as_str();
-    let input_path = args[1].as_str();
-    let variant = parse_variant(args[2].as_str());
+    let Some(mode) = raw_args[0].to_str() else {
+        eprintln!("error: non-UTF-8 mode argument");
+        std::process::exit(2);
+    };
+    let input_path = std::path::PathBuf::from(&raw_args[1]);
+    let Some(variant_str) = raw_args[2].to_str() else {
+        eprintln!("error: non-UTF-8 variant argument");
+        std::process::exit(2);
+    };
+    let variant = parse_variant(variant_str);
 
-    let content = match fs::read_to_string(input_path) {
+    let content = match read_bounded_regular_file(&input_path, 16 * 1024 * 1024) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: failed to read input: {e}");
@@ -110,20 +146,26 @@ fn main() {
         return;
     }
 
-    if mode == "--bench" && args.len() >= 5 {
-        let warmup: usize = args[3].parse().unwrap_or(0);
-        let iters: usize = args[4].parse().unwrap_or(1);
+    if mode == "--bench" && raw_args.len() >= 5 {
+        let warmup: usize = raw_args[3]
+            .to_str()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let iters: usize = raw_args[4]
+            .to_str()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
         let chars: Vec<char> = content.chars().collect();
         let mut sink: u64 = 0;
 
         for _ in 0..warmup {
-            let v = parse_variant(args[2].as_str());
+            let v = parse_variant(variant_str);
             let res = scanner_ls::scan_source_fast(&chars, v);
             sink = sink.wrapping_add(res.checksum);
         }
 
         for it in 0..iters {
-            let v = parse_variant(args[2].as_str());
+            let v = parse_variant(variant_str);
             let t0 = Instant::now();
             let res = scanner_ls::scan_source_fast(&chars, v);
             let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(0);

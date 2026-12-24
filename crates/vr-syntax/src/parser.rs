@@ -13,9 +13,11 @@ use crate::ast::{
     Visibility, WhereClause, WherePredicate, WhileStmt,
 };
 use crate::lexer::Lexer;
+use crate::opaque_guard::{validate_opaque_attr, validate_opaque_macro, validate_use_tree_no_asm};
 use crate::token::{Keyword, PathRootKind, Token, TokenKind};
 
 const MAX_RECURSION_DEPTH: usize = 64;
+const MAX_EXPR_CHAIN_DEPTH: usize = 256;
 
 /// Output of lexing and parsing a `.vr` source buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -571,10 +573,15 @@ impl<'a> Parser<'a> {
             }
         };
         let end = self.expect_token(&TokenKind::RBracket, "]")?;
+        let full_span = start.merge(end);
+        if let Some(reason) = validate_opaque_attr(&raw_tokens) {
+            self.error("VR1004", reason, full_span);
+            return None;
+        }
         Some(OpaqueAttr {
             is_inner,
             raw_tokens,
-            span: start.merge(end),
+            span: full_span,
         })
     }
 
@@ -686,16 +693,9 @@ impl<'a> Parser<'a> {
         let visibility = self.parse_visibility();
 
         match self.peek() {
-            TokenKind::Keyword(Keyword::Use) => {
-                if !attrs.is_empty() {
-                    self.error(
-                        "VR1004",
-                        "attributes on Use declarations are not supported",
-                        vis_start,
-                    );
-                }
-                self.parse_use(visibility, vis_start).map(Item::Use)
-            }
+            TokenKind::Keyword(Keyword::Use) => self
+                .parse_use(docs, attrs, visibility, vis_start)
+                .map(Item::Use),
             TokenKind::Keyword(Keyword::Module) => {
                 let start = if visibility == Visibility::Private {
                     self.peek_span()
@@ -947,7 +947,13 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_use(&mut self, visibility: Visibility, start: Span) -> Option<UseDecl> {
+    fn parse_use(
+        &mut self,
+        docs: Vec<String>,
+        attrs: Vec<OpaqueAttr>,
+        visibility: Visibility,
+        start: Span,
+    ) -> Option<UseDecl> {
         let use_span = self.expect_kw(Keyword::Use)?;
         let decl_start = if visibility == Visibility::Private {
             use_span
@@ -957,7 +963,17 @@ impl<'a> Parser<'a> {
         let tree = self.parse_use_tree(true, false)?;
         let end = self.prev_span();
         self.expect_newline_or_eof();
+        if let Some(asm_span) = validate_use_tree_no_asm(&tree) {
+            self.error(
+                "VR1004",
+                "importing inline assembly macros (`asm`/`global_asm`/`naked_asm`) is not supported",
+                asm_span,
+            );
+            return None;
+        }
         Some(UseDecl {
+            docs,
+            attrs,
             visibility,
             tree,
             span: decl_start.merge(end),
@@ -1785,6 +1801,7 @@ impl<'a> Parser<'a> {
                 if let Some((assoc_name, assoc_span)) = self.expect_ident("associated type") {
                     items.push(TraitItem::AssocType {
                         docs: item_docs_spanned,
+                        attrs: item_attrs,
                         name: assoc_name,
                         span: type_span.merge(assoc_span),
                     });
@@ -1958,6 +1975,7 @@ impl<'a> Parser<'a> {
                         let end = self.prev_span();
                         items.push(ImplItem::AssocType {
                             docs: item_docs_spanned,
+                            attrs: item_attrs,
                             name: assoc_name,
                             ty,
                             span: type_span.merge(end),
@@ -2029,7 +2047,7 @@ impl<'a> Parser<'a> {
         while !self.at_eof() {
             while matches!(
                 self.peek(),
-                TokenKind::Newline | TokenKind::DocComment { .. }
+                TokenKind::Newline | TokenKind::DocComment { is_inner: true, .. }
             ) {
                 self.pos += 1;
             }
@@ -2044,6 +2062,11 @@ impl<'a> Parser<'a> {
             let before = self.pos;
             if let Some(stmt) = self.parse_stmt() {
                 stmts.push(stmt);
+            } else if matches!(
+                self.peek(),
+                TokenKind::Keyword(Keyword::End | Keyword::Else | Keyword::Case)
+            ) {
+                break;
             } else {
                 self.sync_line();
             }
@@ -2063,9 +2086,27 @@ impl<'a> Parser<'a> {
         while !self.at_eof() {
             while matches!(
                 self.peek(),
-                TokenKind::Newline | TokenKind::DocComment { .. }
+                TokenKind::Newline | TokenKind::DocComment { is_inner: true, .. }
             ) {
                 self.pos += 1;
+            }
+            if matches!(
+                self.peek(),
+                TokenKind::DocComment {
+                    is_inner: false,
+                    ..
+                }
+            ) {
+                let mut k = 0;
+                while matches!(
+                    self.peek_at(k),
+                    TokenKind::Newline | TokenKind::DocComment { .. }
+                ) {
+                    k += 1;
+                }
+                if matches!(self.peek_at(k), TokenKind::Keyword(Keyword::Yield)) {
+                    self.pos += k;
+                }
             }
             if self.at_eof()
                 || matches!(
@@ -2106,6 +2147,11 @@ impl<'a> Parser<'a> {
             let before = self.pos;
             if let Some(stmt) = self.parse_stmt() {
                 stmts.push(stmt);
+            } else if matches!(
+                self.peek(),
+                TokenKind::Keyword(Keyword::End | Keyword::Else | Keyword::Case)
+            ) {
+                break;
             } else {
                 self.sync_line();
             }
@@ -2120,7 +2166,52 @@ impl<'a> Parser<'a> {
         if !self.enter_depth(self.peek_span()) {
             return None;
         }
-        let result = match self.peek().clone() {
+        let result = self.parse_stmt_inner();
+        self.exit_depth();
+        result
+    }
+
+    fn parse_stmt_inner(&mut self) -> Option<Stmt> {
+        let (local_docs, local_attrs) = if matches!(
+            self.peek(),
+            TokenKind::DocComment {
+                is_inner: false,
+                ..
+            } | TokenKind::Hash
+        ) {
+            self.parse_outer_docs_and_attrs()
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        if self.at_eof()
+            || matches!(
+                self.peek(),
+                TokenKind::Keyword(Keyword::End | Keyword::Else | Keyword::Case)
+            )
+        {
+            if !local_attrs.is_empty() {
+                self.error(
+                    "VR1004",
+                    "statement-level attributes are only supported on local `Use`, `Const`, and `Static` declarations",
+                    self.peek_span(),
+                );
+            }
+            return None;
+        }
+        if !local_attrs.is_empty()
+            && !matches!(
+                self.peek(),
+                TokenKind::Keyword(Keyword::Use | Keyword::Const | Keyword::Static)
+            )
+        {
+            self.error(
+                "VR1004",
+                "statement-level attributes are only supported on local `Use`, `Const`, and `Static` declarations",
+                self.peek_span(),
+            );
+            return None;
+        }
+        match self.peek().clone() {
             TokenKind::Label(label_name) if *self.peek_at(1) == TokenKind::Colon => {
                 let label_span = self.bump().span;
                 self.bump(); // `:`
@@ -2146,20 +2237,25 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenKind::Keyword(Keyword::Use) => self
-                .parse_use(Visibility::Private, self.peek_span())
+                .parse_use(
+                    local_docs,
+                    local_attrs,
+                    Visibility::Private,
+                    self.peek_span(),
+                )
                 .map(Stmt::Use),
             TokenKind::Keyword(Keyword::Const) => self
                 .parse_const(
-                    Vec::new(),
-                    Vec::new(),
+                    local_docs,
+                    local_attrs,
                     Visibility::Private,
                     self.peek_span(),
                 )
                 .map(Stmt::Const),
             TokenKind::Keyword(Keyword::Static) => self
                 .parse_static(
-                    Vec::new(),
-                    Vec::new(),
+                    local_docs,
+                    local_attrs,
                     Visibility::Private,
                     self.peek_span(),
                 )
@@ -2185,9 +2281,7 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword(Keyword::For) => self.parse_for(None).map(Stmt::For),
             TokenKind::Keyword(Keyword::Match) => self.parse_match().map(Stmt::Match),
             _ => self.parse_expr_or_assign_stmt(),
-        };
-        self.exit_depth();
-        result
+        }
     }
 
     fn parse_dim(&mut self) -> Option<DimStmt> {
@@ -2378,11 +2472,30 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_condition(&mut self) -> Option<Condition> {
+        if !self.enter_depth(self.peek_span()) {
+            return None;
+        }
+        let res = self.parse_condition_inner();
+        self.exit_depth();
+        res
+    }
+
+    fn parse_condition_inner(&mut self) -> Option<Condition> {
         let start = self.peek_span();
         let mut terms = Vec::new();
         let mut has_let = false;
+        let mut chain_len = 0usize;
 
         loop {
+            chain_len += 1;
+            if chain_len > MAX_EXPR_CHAIN_DEPTH {
+                self.error(
+                    "VR1001",
+                    "maximum parser recursion depth exceeded",
+                    self.peek_span(),
+                );
+                return None;
+            }
             if let Some(let_span) = self.eat_kw(Keyword::Let) {
                 has_let = true;
                 let pattern = self.parse_pattern()?;
@@ -2439,7 +2552,17 @@ impl<'a> Parser<'a> {
                 span,
             };
         }
+        let mut or_len = 0usize;
         while self.eat(&TokenKind::PipePipe).is_some() {
+            or_len += 1;
+            if or_len > MAX_EXPR_CHAIN_DEPTH {
+                self.error(
+                    "VR1001",
+                    "maximum parser recursion depth exceeded",
+                    self.peek_span(),
+                );
+                return None;
+            }
             self.skip_newlines();
             let rhs = self.parse_binary(2)?;
             let span = start.merge(self.prev_span());
@@ -2922,13 +3045,18 @@ impl<'a> Parser<'a> {
                     let rp = self.expect_token(&TokenKind::RParen, ")")?;
                     let mut end = rp;
                     let return_type = if self.eat_kw(Keyword::Returns).is_some() {
+                        if !self.enter_depth(self.peek_span()) {
+                            return None;
+                        }
                         let rt = self.parse_type_inner(
                             allow_multi_of,
                             false,
                             false,
                             false,
                             eq_terminates,
-                        )?;
+                        );
+                        self.exit_depth();
+                        let rt = rt?;
                         end = self.prev_span();
                         Some(Box::new(rt))
                     } else {
@@ -2942,8 +3070,13 @@ impl<'a> Parser<'a> {
                     });
                 }
                 _ => {
+                    if !self.enter_depth(bound_start) {
+                        return None;
+                    }
                     let ty =
-                        self.parse_type_inner(allow_multi_of, false, false, true, eq_terminates)?;
+                        self.parse_type_inner(allow_multi_of, false, false, true, eq_terminates);
+                    self.exit_depth();
+                    let ty = ty?;
                     if !matches!(ty, TypeExpr::Path { .. }) {
                         self.error(
                             "VR1004",
@@ -3788,6 +3921,16 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     fn parse_if_expr(&mut self) -> Option<Box<IfExpr>> {
+        if !self.enter_depth(self.peek_span()) {
+            return None;
+        }
+        let res = self.parse_if_expr_inner();
+        self.exit_depth();
+        res
+    }
+
+    #[inline(never)]
+    fn parse_if_expr_inner(&mut self) -> Option<Box<IfExpr>> {
         let start = self.expect_kw(Keyword::If)?;
         let condition = self.parse_condition()?;
         self.expect_kw(Keyword::Then)?;
@@ -3993,10 +4136,20 @@ impl<'a> Parser<'a> {
     fn parse_binary(&mut self, min_prec: u8) -> Option<Expr> {
         let start = self.peek_span();
         let mut lhs = self.parse_cast()?;
+        let mut chain_len = 0usize;
 
         while let Some((op, prec)) = peek_binary_op(self.peek()) {
             if prec < min_prec {
                 break;
+            }
+            chain_len += 1;
+            if chain_len > MAX_EXPR_CHAIN_DEPTH {
+                self.error(
+                    "VR1001",
+                    "maximum parser recursion depth exceeded",
+                    self.peek_span(),
+                );
+                return None;
             }
             self.bump();
             self.skip_newlines();
@@ -4016,7 +4169,13 @@ impl<'a> Parser<'a> {
     fn parse_cast(&mut self) -> Option<Expr> {
         let start = self.peek_span();
         let mut expr = self.parse_unary()?;
+        let mut chain_len = 0usize;
         while let Some(as_span) = self.eat_kw(Keyword::As) {
+            chain_len += 1;
+            if chain_len > MAX_EXPR_CHAIN_DEPTH {
+                self.error("VR1001", "maximum parser recursion depth exceeded", as_span);
+                return None;
+            }
             let ty = self.parse_cast_type()?;
             let end = self.prev_span();
             expr = Expr::Cast {
@@ -4073,6 +4232,7 @@ impl<'a> Parser<'a> {
     fn parse_postfix(&mut self) -> Option<Expr> {
         let start = self.peek_span();
         let mut expr = self.parse_primary()?;
+        let mut chain_len = 0usize;
 
         loop {
             // Chained method calls across newlines: `.iter()\n    .filter(...)`
@@ -4080,6 +4240,21 @@ impl<'a> Parser<'a> {
                 && *self.peek_past_newlines() == TokenKind::Dot
             {
                 self.skip_newlines();
+            }
+
+            if matches!(
+                self.peek(),
+                TokenKind::Dot | TokenKind::Question | TokenKind::LParen | TokenKind::LBracket
+            ) {
+                chain_len += 1;
+                if chain_len > MAX_EXPR_CHAIN_DEPTH {
+                    self.error(
+                        "VR1001",
+                        "maximum parser recursion depth exceeded",
+                        self.peek_span(),
+                    );
+                    return None;
+                }
             }
 
             match self.peek() {
@@ -4277,11 +4452,16 @@ impl<'a> Parser<'a> {
             }
         };
         let end = self.expect_token(&close_tok, close_label)?;
+        let full_span = start.merge(end);
+        if let Some(reason) = validate_opaque_macro(&path, &raw_tokens) {
+            self.error("VR1004", reason, full_span);
+            return None;
+        }
         Some(OpaqueMacro {
             path,
             delim,
             raw_tokens,
-            span: start.merge(end),
+            span: full_span,
         })
     }
 
@@ -5272,6 +5452,251 @@ End Sub
             rest_out.diagnostics.is_empty(),
             "unexpected diagnostics on TupleVariant rest patterns: {:?}",
             rest_out.diagnostics
+        );
+    }
+
+    #[test]
+    fn security_hardening_vr_c1_h2_h3_m1_regressions() {
+        // VR-C1: multi-byte UTF-8 char literal inside opaque macro must not allow delimiter breakout
+        let injection = "Const _A: Borrow Lifetime static str = stringify!('\u{03b1}','('); pub unsafe fn injected() {} const _B: &'static str = stringify!('\u{03b2}',')')\n";
+        let inj_out = parse(injection);
+        assert!(
+            !inj_out.diagnostics.is_empty(),
+            "VR-C1 breakout attack must fail closed with diagnostics"
+        );
+
+        // VR-H2: deeply nested Dyn Fn() Returns, If, and 10k binary/postfix/cast chains must not stack-overflow
+        let mut dyn_nest = String::from("Type Deep = ");
+        for _ in 0..5000 {
+            dyn_nest.push_str("Dyn Fn() Returns ");
+        }
+        dyn_nest.push_str("i32\n");
+        let dyn_out = parse(&dyn_nest);
+        assert!(
+            dyn_out
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("VR1001")),
+            "expected VR1001 on 5000x Dyn Fn() Returns"
+        );
+
+        let mut if_nest = String::from("Function deep() Returns i32\n    Return ");
+        for _ in 0..5000 {
+            if_nest.push_str("If ");
+        }
+        if_nest.push_str("true Then 1 Else 2 End If\nEnd Function\n");
+        let if_out = parse(&if_nest);
+        assert!(
+            if_out
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("VR1001")),
+            "expected VR1001 on 5000x nested If"
+        );
+
+        let mut add_chain = String::from("Function chain() Returns i32\n    Return 1");
+        for _ in 0..10_000 {
+            add_chain.push_str(" + 1");
+        }
+        add_chain.push_str("\nEnd Function\n");
+        assert!(
+            parse(&add_chain)
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("VR1001")),
+            "expected VR1001 on 10k binary chain"
+        );
+
+        let mut try_chain = String::from("Function chain(x: i32) Returns i32\n    Return x");
+        for _ in 0..10_000 {
+            try_chain.push('?');
+        }
+        try_chain.push_str("\nEnd Function\n");
+        assert!(
+            parse(&try_chain)
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("VR1001")),
+            "expected VR1001 on 10k postfix chain"
+        );
+
+        let mut cast_chain = String::from("Function chain(x: i32) Returns i32\n    Return x");
+        for _ in 0..10_000 {
+            cast_chain.push_str(" As i32");
+        }
+        cast_chain.push_str("\nEnd Function\n");
+        assert!(
+            parse(&cast_chain)
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("VR1001")),
+            "expected VR1001 on 10k cast chain"
+        );
+
+        // VR-H3: asm!, unsafe/*const inside opaque macro, use ...::asm alias, and #[no_mangle]
+        for forbidden in [
+            "Sub s()\n    core::arch::asm!(\"nop\")\nEnd Sub\n",
+            "Sub s()\n    Dim _ = vec![unsafe { *(0x1 as *const u8) }]\nEnd Sub\n",
+            "Use core::arch::asm As a\n",
+            "#[no_mangle]\nPublic Sub s()\nEnd Sub\n",
+        ] {
+            let res = parse(forbidden);
+            assert!(
+                !res.diagnostics.is_empty(),
+                "VR-H3 expected fail-closed diagnostic for:\n{forbidden}"
+            );
+        }
+
+        // VR-M1: 64 invalid `'static: Loop` labels must not leak depth counter into following valid stmt
+        let mut leak_src = String::from("Sub leak_test()\n");
+        for _ in 0..64 {
+            leak_src.push_str("    'static: Loop\n    End Loop\n");
+        }
+        leak_src.push_str("    Dim ok = 1\nEnd Sub\n");
+        let leak_out = parse(&leak_src);
+        assert!(
+            !leak_out
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("VR1001")),
+            "VR-M1 depth counter leaked into VR1001: {:?}",
+            leak_out.diagnostics
+        );
+    }
+
+    #[test]
+    fn security_hardening_cstr_raw_ident_asm_alias_mid_r_and_local_use_docs() {
+        // 1. Edition 2024 C-string (cr#"..."# / c"...") must not desync opaque_guard or lexer
+        for payload in [
+            "Sub s()\n    Dim _ = vec![{ let _ = cr#\"\\\"#; unsafe { *(0x1 as *const u8) }; let _ = cr#\"\\\"#; 0u8 }]\nEnd Sub\n",
+            "#[custom(cr#\"\\\"# no_mangle unsafe extern cr#\"\\\"#)]\nSub s()\nEnd Sub\n",
+            "Sub s()\n    Dim _ = vec![{ let _ = c\"\\\"\"; unsafe { *(0x1 as *const u8) }; 0u8 }]\nEnd Sub\n",
+        ] {
+            let res = parse(payload);
+            assert!(
+                !res.diagnostics.is_empty(),
+                "expected fail-closed diagnostic for C-string payload:\n{payload}"
+            );
+        }
+
+        // 2. r# raw-identifier bypass in attributes and asm macros
+        for payload in [
+            "#[r#no_mangle]\nPublic Sub s()\nEnd Sub\n",
+            "#[r#export_name = \"evil\"]\nPublic Sub s()\nEnd Sub\n",
+            "Sub s()\n    core::arch::`asm`!(\"nop\")\nEnd Sub\n",
+            "Sub s()\n    Dim _ = vec![core::arch::r#asm!(\"nop\")]\nEnd Sub\n",
+        ] {
+            let res = parse(payload);
+            assert!(
+                !res.diagnostics.is_empty(),
+                "expected fail-closed diagnostic for raw-ident bypass:\n{payload}"
+            );
+        }
+
+        // 3. Inline-asm aliasing inside opaque macro body
+        let alias_in_macro =
+            "Sub s()\n    println!(\"{}\", { use core::arch::asm as a; let _ = 1; 1 })\nEnd Sub\n";
+        let alias_res = parse(alias_in_macro);
+        assert!(
+            !alias_res.diagnostics.is_empty(),
+            "expected fail-closed diagnostic for inline-asm alias inside opaque macro"
+        );
+
+        // 4. Mid-identifier 'r' in lex_opaque_delimited must not trigger raw-string scan:
+        // `bar"\""` is a valid normal string containing an escaped quote, while `bar"\"` is unterminated.
+        let mid_r_valid = "Sub s()\n    Dim _ = stringify!(bar\"\\\"\")\nEnd Sub\n";
+        let mid_r_valid_res = parse(mid_r_valid);
+        assert!(
+            mid_r_valid_res.diagnostics.is_empty(),
+            "unexpected diagnostics on valid mid-ident 'r' string in opaque macro: {:?}",
+            mid_r_valid_res.diagnostics
+        );
+        let mid_r_unterminated = "Sub s()\n    Dim _ = stringify!(bar\"\\\")\nEnd Sub\n";
+        let mid_r_unterm_res = parse(mid_r_unterminated);
+        assert!(
+            !mid_r_unterm_res.diagnostics.is_empty(),
+            "expected unterminated opaque macro diagnostic for bar\"\\\""
+        );
+
+        // 5. Function-local Use preserves outer docs and #[cfg(...)] attributes
+        let local_use = concat!(
+            "Sub s()\n",
+            "    /// local use doc\n",
+            "    #[cfg(all())]\n",
+            "    Use std::string::String As Str\n",
+            "    Dim _ = Str::new()\n",
+            "End Sub\n",
+        );
+        let local_res = parse(local_use);
+        assert!(
+            local_res.diagnostics.is_empty(),
+            "unexpected diagnostics on local Use with doc+attr: {:?}",
+            local_res.diagnostics
+        );
+        assert!(matches!(local_res.module.items.first(), Some(Item::Sub(_))));
+        if let Some(Item::Sub(f)) = local_res.module.items.first() {
+            assert!(matches!(f.body.first(), Some(Stmt::Use(_))));
+            if let Some(Stmt::Use(u)) = f.body.first() {
+                assert_eq!(u.docs, vec!["/// local use doc".to_string()]);
+                assert_eq!(u.attrs.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn security_hardening_bare_cr_lifetime_num_suffix_unconditional_asm_ffi_and_yield_docs() {
+        // 1. Bare CR in `//` line comments must NOT terminate the comment
+        let bare_cr_vr = "Sub s()\n    Dim _ = vec![{\n        //\r \"\n        unsafe { *(0x1 as *const u8) };\n        //\r \"\n    }]\nEnd Sub\n";
+        assert!(
+            !parse(bare_cr_vr).diagnostics.is_empty(),
+            "expected bare-CR line comment bypass to fail closed"
+        );
+
+        // 2. Lifetime token ('r / 'br / 'cr) before `"` must not trigger raw-string scan
+        for payload in [
+            "Sub s()\n    run!('r\"\\\"\" ; unsafe { *(0x1 as *const u8) } ; r#\"\"\"#)\nEnd Sub\n",
+            "#[custom('r\"\\\"\" no_mangle unsafe extern r#\"\"\"#)]\nSub s()\nEnd Sub\n",
+        ] {
+            assert!(
+                !parse(payload).diagnostics.is_empty(),
+                "expected lifetime-before-quote bypass to fail closed:\n{payload}"
+            );
+        }
+
+        // 3. Numeric literal suffix (0r / 1_r / 0x1r) before `"` must not trigger raw-string scan
+        let num_suffix_vr =
+            "Sub s()\n    run!(0r\"\\\"\" ; unsafe { *(0x1 as *const u8) } ; r#\"\"\"#)\nEnd Sub\n";
+        assert!(
+            !parse(num_suffix_vr).diagnostics.is_empty(),
+            "expected numeric-suffix-before-quote bypass to fail closed"
+        );
+
+        // 4. Unconditional rejection of asm/global_asm/naked_asm and FFI attrs in opaque macro bodies
+        for payload in [
+            "Sub s()\n    println!(\"{}\", m!(global_asm))\nEnd Sub\n",
+            "Sub s()\n    Dim _ = vec![#[no_mangle] 1]\nEnd Sub\n",
+        ] {
+            assert!(
+                !parse(payload).diagnostics.is_empty(),
+                "expected unconditional asm/FFI rejection in opaque macro:\n{payload}"
+            );
+        }
+
+        // 5. Inner doc comments in statement blocks and outer doc comments before Yield
+        let yield_docs_vr = concat!(
+            "Function f() Returns i32\n",
+            "    //! inner block doc\n",
+            "    Return Block\n",
+            "        /// doc before yield\n",
+            "        Yield 1\n",
+            "    End Block\n",
+            "End Function\n",
+        );
+        let res = parse(yield_docs_vr);
+        assert!(
+            res.diagnostics.is_empty(),
+            "unexpected diagnostics on inner/yield docs: {:?}",
+            res.diagnostics
         );
     }
 }

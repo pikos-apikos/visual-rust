@@ -97,6 +97,7 @@ pub fn map_rustc_diagnostic_for_file(
     let mut mapped_spans = Vec::with_capacity(diag.spans.len());
     let mut notes = Vec::new();
     let mut macro_note_added = false;
+    let mut opaque_note_added = false;
 
     for rspan in &diag.spans {
         let (target_span, expanded_macro) = outermost_call_site(rspan);
@@ -113,21 +114,22 @@ pub fn map_rustc_diagnostic_for_file(
         let rs_byte_span = Span::new(target_span.byte_start, target_span.byte_end);
         let projected = span_map.rs_to_vr(rs_byte_span);
 
-        let is_macro_or_opaque = expanded_macro.is_some()
-            || projected.from_opaque
-            || projected.kind == SegmentKind::Opaque;
+        let is_macro = expanded_macro.is_some();
+        let is_opaque = projected.from_opaque || projected.kind == SegmentKind::Opaque;
+        let is_macro_or_opaque = is_macro || is_opaque;
 
-        if is_macro_or_opaque && !macro_note_added {
-            let note = match expanded_macro {
-                Some(name) => format!(
+        if let Some(name) = expanded_macro {
+            if !macro_note_added {
+                notes.push(format!(
                     "diagnostic originated inside macro expansion `{name}`; mapped to call site"
-                ),
-                None => String::from(
-                    "diagnostic originated inside an opaque Rust attribute or macro; mapped to call site",
-                ),
-            };
-            notes.push(note);
-            macro_note_added = true;
+                ));
+                macro_note_added = true;
+            }
+        } else if is_opaque && !opaque_note_added {
+            notes.push(String::from(
+                "diagnostic originated inside an opaque Rust attribute or macro; mapped to call site",
+            ));
+            opaque_note_added = true;
         }
 
         let suggestion = if !is_macro_or_opaque && projected.single_copied_segment {

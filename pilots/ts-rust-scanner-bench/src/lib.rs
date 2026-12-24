@@ -186,13 +186,57 @@ fn print_usage<W: std::io::Write>(mut out: W) {
 }
 
 fn write_output_file(path: &Path, content: &str) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("refusing to overwrite symlink {}", path.display()));
+    }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create directory for {}: {e}", path.display()))?;
     }
-    fs::write(path, content).map_err(|e| format!("failed to write {}: {e}", path.display()))
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    for attempt in 0u64..64 {
+        let tmp = parent.join(format!(".vr_pilot_tmp_{pid}_{nanos}_{attempt}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!("failed to write {}: {e}", path.display()));
+                }
+                drop(f);
+                if let Err(e) = fs::rename(&tmp, path) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!("failed to rename into {}: {e}", path.display()));
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed to create temp file for {}: {e}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "failed to allocate temp file for {}",
+        path.display()
+    ))
 }
 
 /// CLI entrypoint returning structured exit code (`0` ok, `1` error/fail, `2` usage).

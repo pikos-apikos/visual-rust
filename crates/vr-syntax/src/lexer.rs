@@ -382,7 +382,7 @@ impl<'a> Lexer<'a> {
                 Some(b'/') if self.bytes.get(lookahead + 1) == Some(&b'/') => {
                     lookahead += 2;
                     while let Some(&c) = self.bytes.get(lookahead) {
-                        if c == b'\n' || c == b'\r' {
+                        if c == b'\n' {
                             break;
                         }
                         lookahead += 1;
@@ -448,11 +448,11 @@ impl<'a> Lexer<'a> {
         let mut depth: usize = 1;
 
         while let Some(b) = self.peek_byte() {
-            // Line comment inside opaque Rust block
+            // Line comment inside opaque Rust block (in Rust, only `\n` terminates `//`)
             if b == b'/' && self.peek_byte_at(1) == Some(b'/') {
                 self.pos += 2;
                 while let Some(c) = self.peek_byte() {
-                    if c == b'\n' || c == b'\r' {
+                    if c == b'\n' {
                         break;
                     }
                     self.pos += 1;
@@ -476,9 +476,24 @@ impl<'a> Lexer<'a> {
                 }
                 continue;
             }
-            // Raw string inside opaque Rust block
-            if b == b'r' && self.is_raw_string_start() {
-                self.pos += 1;
+            // Raw string inside opaque Rust block: r#"..."#, br#"..."#, cr#"..."#
+            let raw_prefix_len = if b == b'r' && self.is_raw_string_start() {
+                Some(1usize)
+            } else if matches!(b, b'b' | b'c') && self.peek_byte_at(1) == Some(b'r') {
+                let mut offset = 2usize;
+                while self.peek_byte_at(offset) == Some(b'#') {
+                    offset += 1;
+                }
+                if self.peek_byte_at(offset) == Some(b'"') {
+                    Some(2usize)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(prefix_len) = raw_prefix_len {
+                self.pos += prefix_len;
                 let mut hashes: usize = 0;
                 while self.peek_byte() == Some(b'#') {
                     hashes += 1;
@@ -502,9 +517,9 @@ impl<'a> Lexer<'a> {
                 }
                 continue;
             }
-            // String literal inside opaque Rust block
-            if b == b'"' {
-                self.pos += 1;
+            // String literal (including b"..." and c"...") inside opaque Rust block
+            if b == b'"' || (matches!(b, b'b' | b'c') && self.peek_byte_at(1) == Some(b'"')) {
+                self.pos += if matches!(b, b'b' | b'c') { 2 } else { 1 };
                 while let Some(cur) = self.peek_byte() {
                     self.pos += 1;
                     if cur == b'\\' {
@@ -517,12 +532,88 @@ impl<'a> Lexer<'a> {
                 }
                 continue;
             }
-            // Char literal or Rust lifetime inside opaque Rust block
+            // Byte char literal b'...' inside opaque Rust block
+            if b == b'b' && self.peek_byte_at(1) == Some(b'\'') {
+                if let Some(end_idx) = match_rust_char_literal_end(self.src, self.pos + 1) {
+                    self.pos = end_idx;
+                } else {
+                    self.pos += 2;
+                }
+                continue;
+            }
+            // Raw identifier r#ident inside opaque Rust block
+            if b == b'r'
+                && self.peek_byte_at(1) == Some(b'#')
+                && self
+                    .src
+                    .get(self.pos + 2..)
+                    .and_then(|s| s.chars().next())
+                    .is_some_and(is_ident_start_char)
+            {
+                self.pos += 2;
+                while let Some(ch) = self.peek_char() {
+                    if is_ident_continue_char(ch) {
+                        self.pos += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+            // Consume whole identifiers so mid-identifier `r`/`b`/`c` cannot trigger string prefixes
+            if let Some(ch) = self.peek_char()
+                && is_ident_start_char(ch)
+            {
+                self.pos += ch.len_utf8();
+                while let Some(c) = self.peek_char() {
+                    if is_ident_continue_char(c) {
+                        self.pos += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+            // Consume numeric literals together with any trailing identifier suffix (e.g. 0r, 1_r, 0x1r)
+            if b.is_ascii_digit() {
+                self.pos += 1;
+                while let Some(c) = self.peek_char() {
+                    if is_ident_continue_char(c) {
+                        self.pos += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+            // Char literal or full Rust lifetime token ('a, 'r, 'br, 'r#ident) inside opaque Rust block
             if b == b'\'' {
-                if let Some(end_idx) = match_rust_char_literal_end(self.bytes, self.pos) {
+                if let Some(end_idx) = match_rust_char_literal_end(self.src, self.pos) {
                     self.pos = end_idx;
                 } else {
                     self.pos += 1;
+                    if self.peek_byte() == Some(b'r')
+                        && self.peek_byte_at(1) == Some(b'#')
+                        && self
+                            .src
+                            .get(self.pos + 2..)
+                            .and_then(|s| s.chars().next())
+                            .is_some_and(is_ident_start_char)
+                    {
+                        self.pos += 2;
+                    }
+                    if let Some(ch) = self.peek_char()
+                        && is_ident_start_char(ch)
+                    {
+                        self.pos += ch.len_utf8();
+                        while let Some(c) = self.peek_char() {
+                            if is_ident_continue_char(c) {
+                                self.pos += c.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
                 }
                 continue;
             }
@@ -598,6 +689,9 @@ impl<'a> Lexer<'a> {
 
     fn skip_block_comment(&mut self) {
         let start = self.pos;
+        let is_doc_outer = self.peek_byte_at(2) == Some(b'*')
+            && !matches!(self.peek_byte_at(3), Some(b'*' | b'/'));
+        let is_doc_inner = self.peek_byte_at(2) == Some(b'!');
         self.pos += 2;
         let mut depth: usize = 1;
         while depth > 0 {
@@ -622,8 +716,31 @@ impl<'a> Lexer<'a> {
                         )
                         .with_code("VR0001"),
                     );
-                    break;
+                    return;
                 }
+            }
+        }
+        if is_doc_outer || is_doc_inner {
+            let body = self
+                .src
+                .get(start + 3..self.pos.saturating_sub(2))
+                .unwrap_or_default();
+            let prefix = if is_doc_inner { "//!" } else { "///" };
+            let span = Span::new(start, self.pos);
+            for line in body.lines() {
+                let trimmed = line.trim().trim_start_matches('*').trim();
+                let text = if trimmed.is_empty() {
+                    prefix.to_owned()
+                } else {
+                    format!("{prefix} {trimmed}")
+                };
+                self.tokens.push(Token::new(
+                    TokenKind::DocComment {
+                        is_inner: is_doc_inner,
+                        text,
+                    },
+                    span,
+                ));
             }
         }
     }
@@ -1004,10 +1121,9 @@ impl<'a> Lexer<'a> {
             (b'.', _, _) => (TokenKind::Dot, 1),
             (b'?', _, _) => (TokenKind::Question, 1),
             (b'!', _, _) => {
-                let prev_is_ident = self
-                    .tokens
-                    .last()
-                    .is_some_and(|t| matches!(t.kind, TokenKind::Ident(_)));
+                let prev_is_ident = self.tokens.last().is_some_and(|t| {
+                    matches!(t.kind, TokenKind::Ident(_) | TokenKind::EscapedIdent(_))
+                });
                 self.pos += 1;
                 self.tokens
                     .push(Token::new(TokenKind::Bang, Span::new(start, self.pos)));
@@ -1069,7 +1185,8 @@ impl<'a> Lexer<'a> {
     }
 }
 
-fn match_rust_char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
+pub fn match_rust_char_literal_end(src: &str, start: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
     let first = *bytes.get(start + 1)?;
     if first == b'\\' {
         // Escaped char literal: '\'', '\n', '\x7f', '\u{...}'
@@ -1085,10 +1202,17 @@ fn match_rust_char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
             idx += 1;
         }
         None
-    } else if bytes.get(start + 2) == Some(&b'\'') {
-        Some(start + 3)
     } else {
-        None
+        let ch = src.get(start + 1..)?.chars().next()?;
+        if ch == '\'' || ch == '\n' || ch == '\r' {
+            return None;
+        }
+        let close_idx = start + 1 + ch.len_utf8();
+        if bytes.get(close_idx) == Some(&b'\'') {
+            Some(close_idx + 1)
+        } else {
+            None
+        }
     }
 }
 

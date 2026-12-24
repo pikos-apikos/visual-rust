@@ -639,3 +639,27 @@ End Module
 ";
     compile_vr_warning_free("wave4c_demo", vr)
 }
+
+#[test]
+fn compiles_security_hardening_m2_cast_let_else_and_brace_macro() -> std::io::Result<()> {
+    let vr = "\
+#[derive(PartialEq, Eq)]
+Public Struct BoxedVal
+    Public v: u32
+End Struct
+
+Public Function m2_demo(a: u32, b: u32, c: u32) Returns u32
+    Dim shifted = a As u32 << 1
+    Dim cmp = a + b As u32 < c
+    Dim true = BoxedVal { v: 1 } == BoxedVal { v: shifted } Else
+        Return 0
+    End Dim
+    Dim _ = vec! { 1, 2, 3 }
+    If cmp Then
+        Return shifted
+    End If
+    Return shifted + 1
+End Function
+";
+    compile_vr_warning_free("sec_hardening_m2", vr)
+}

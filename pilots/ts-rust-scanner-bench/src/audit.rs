@@ -76,6 +76,37 @@ pub struct UpstreamAuditReport {
 /// # Errors
 /// Returns an error if the upstream checkout is missing, unreadable, or does not match
 /// `PINNED_UPSTREAM_COMMIT`.
+fn read_bounded_upstream_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    const MAX_UPSTREAM_FILE_BYTES: u64 = 16 * 1024 * 1024;
+    let meta = fs::metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    if meta.len() > MAX_UPSTREAM_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "upstream file exceeds maximum allowed size (16 MiB)",
+        ));
+    }
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(MAX_UPSTREAM_FILE_BYTES + 1)
+        .read_to_end(&mut buf)?;
+    if (buf.len() as u64) > MAX_UPSTREAM_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "upstream file exceeds maximum allowed size (16 MiB)",
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "file is not valid UTF-8")
+    })
+}
+
 pub fn run_upstream_audit(
     upstream_dir: &Path,
     run_tests: bool,
@@ -98,7 +129,7 @@ pub fn run_upstream_audit(
 
     for rel in UPSTREAM_SCANNER_FILES {
         let full_path = upstream_dir.join(rel);
-        let src = fs::read_to_string(&full_path)
+        let src = read_bounded_upstream_file(&full_path)
             .map_err(|e| format!("failed to read upstream file {rel}: {e}"))?;
         let bytes = src.len();
         let line_count = src.lines().count();

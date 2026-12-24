@@ -1313,4 +1313,361 @@ End Function
             }
         }
     }
+
+    #[test]
+    fn security_hardening_all_unlower_and_roundtrip_regressions() {
+        // VR-C1: multi-byte UTF-8 char literal inside macro round-trips cleanly
+        let c1_rs = "pub fn f() -> String {\n    return format!(\"{}{}\", '\u{03b1}', ')');\n}\n";
+        let c1_vr = Unlowerer::new().unlower(c1_rs);
+        assert!(c1_vr.is_ok(), "VR-C1 unlower failed: {c1_vr:?}");
+        if let Ok(vr) = c1_vr {
+            let parsed = vr_syntax::parse(&vr);
+            assert!(
+                parsed.diagnostics.is_empty(),
+                "VR-C1 parse failed: {:?}",
+                parsed.diagnostics
+            );
+            let lowered = Lowerer::new().lower_module(&vr, &parsed.module);
+            assert!(lowered.is_ok(), "VR-C1 lower failed: {lowered:?}");
+        }
+
+        // VR-H1: d=28 nested match inside closure must complete in < 200ms (linear time)
+        let mut h1_rs = String::from("fn f(x: i32) {\n    let _ = || {\n");
+        for _ in 0..28 {
+            h1_rs.push_str("match x { _ => { ");
+        }
+        h1_rs.push_str("a();");
+        for _ in 0..28 {
+            h1_rs.push_str(" } } a();");
+        }
+        h1_rs.push_str(" 1 };\n}\n");
+        let t0 = std::time::Instant::now();
+        let h1_res = Unlowerer::new().unlower(&h1_rs);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "VR-H1 exponential backtracking detected: took {elapsed:?}"
+        );
+        assert!(
+            h1_res.is_ok(),
+            "VR-H1 d=28 match unlower failed: {h1_res:?}"
+        );
+
+        // VR-H2: 5000x nested `if` and 10k `+` / `?` / `as i32` chains must return VR3001 without stack overflow
+        let mut if_rs = String::from("fn deep() -> i32 { ");
+        for _ in 0..5000 {
+            if_rs.push_str("if ");
+        }
+        if_rs.push_str("true { 1 } else { 2 } }\n");
+        assert!(Unlowerer::new().unlower(&if_rs).is_err());
+
+        let mut add_rs = String::from("fn chain() -> i32 { return 1");
+        for _ in 0..10_000 {
+            add_rs.push_str(" + 1");
+        }
+        add_rs.push_str("; }\n");
+        assert!(Unlowerer::new().unlower(&add_rs).is_err());
+
+        let mut try_rs = String::from("fn chain(x: i32) -> i32 { return x");
+        for _ in 0..10_000 {
+            try_rs.push('?');
+        }
+        try_rs.push_str("; }\n");
+        assert!(Unlowerer::new().unlower(&try_rs).is_err());
+
+        let mut cast_rs = String::from("fn chain(x: i32) -> i32 { return x");
+        for _ in 0..10_000 {
+            cast_rs.push_str(" as i32");
+        }
+        cast_rs.push_str("; }\n");
+        assert!(Unlowerer::new().unlower(&cast_rs).is_err());
+
+        // VR-H3: unsafe/*const inside opaque macro, use ...::asm alias, and #[no_mangle] fail closed
+        for bad in [
+            "fn f() { let _ = vec![unsafe { *(0x1 as *const u8) }]; }\n",
+            "use core::arch::asm as a;\n",
+            "#[no_mangle]\npub fn f() {}\n",
+        ] {
+            assert!(
+                Unlowerer::new().unlower(bad).is_err(),
+                "VR-H3 expected VR3001 for: {bad}"
+            );
+        }
+
+        // VR-H4: preserve #[cfg(...)] on use declarations and associated types
+        let h4_rs = concat!(
+            "#[cfg(feature = \"privileged\")]\n",
+            "use crate::admin::sudo;\n",
+            "pub trait T {\n",
+            "    #[cfg(target_os = \"linux\")]\n",
+            "    type Handle;\n",
+            "}\n",
+            "impl T for () {\n",
+            "    #[cfg(target_os = \"linux\")]\n",
+            "    type Handle = i32;\n",
+            "}\n",
+        );
+        let h4_vr = Unlowerer::new().unlower(h4_rs);
+        assert!(h4_vr.is_ok(), "VR-H4 unlower failed: {h4_vr:?}");
+        if let Ok(vr) = h4_vr {
+            assert!(
+                vr.contains("#[cfg(feature = \"privileged\")]\nUse crate::admin::sudo"),
+                "{vr}"
+            );
+            assert!(
+                vr.contains("#[cfg(target_os = \"linux\")]\n    Type Handle"),
+                "{vr}"
+            );
+            let p = vr_syntax::parse(&vr);
+            assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);
+            if let Ok(out) = Lowerer::new().lower_module(&vr, &p.module) {
+                assert!(
+                    out.rs_source
+                        .contains("#[cfg(feature = \"privileged\")]\nuse crate::admin::sudo;")
+                );
+                assert!(
+                    out.rs_source
+                        .contains("#[cfg(target_os = \"linux\")]\n    type Handle;")
+                );
+                assert!(
+                    out.rs_source
+                        .contains("#[cfg(target_os = \"linux\")]\n    type Handle = i32;")
+                );
+            }
+        }
+
+        // VR-H5: Using Borrow precedence in both directions
+        let h5_rs = "fn f(a: i32, b: i32) {\n    {\n        let r = &a + b;\n        let _ = r;\n    }\n}\n";
+        let h5_vr = Unlowerer::new().unlower(h5_rs);
+        assert!(h5_vr.is_ok(), "VR-H5 unlower failed: {h5_vr:?}");
+        if let Ok(vr) = h5_vr {
+            assert!(
+                !vr.contains("Using Borrow"),
+                "must NOT misclassify &a + b as Using Borrow:\n{vr}"
+            );
+            assert!(vr.contains("Dim r = Borrow a + b"), "{vr}");
+        }
+        let h5_vr_in = "Sub f(a: i32, b: i32)\n    Using Borrow r = a + b\n        Dim _ = r\n    End Using\nEnd Sub\n";
+        let h5_p = vr_syntax::parse(h5_vr_in);
+        assert!(h5_p.diagnostics.is_empty());
+        if let Ok(out) = Lowerer::new().lower_module(h5_vr_in, &h5_p.module) {
+            assert!(
+                out.rs_source.contains("let r = &(a + b);"),
+                "{}",
+                out.rs_source
+            );
+        }
+
+        // VR-H6: Expr::Spawn inside Range, Binary, and Borrow preserves AST semantics
+        let h6_rs = concat!(
+            "fn f(w: i32) {\n",
+            "    let _a = std::thread::spawn(|| 1)..;\n",
+            "    let _b = std::thread::spawn(|| 1) == w;\n",
+            "    let _c = &std::thread::spawn(|| 1);\n",
+            "}\n",
+        );
+        let h6_vr = Unlowerer::new().unlower(h6_rs);
+        assert!(h6_vr.is_ok(), "VR-H6 unlower failed: {h6_vr:?}");
+        if let Ok(vr) = h6_vr {
+            assert!(vr.contains("(Spawn Function() => 1).."), "{vr}");
+            assert!(vr.contains("(Spawn Function() => 1) == w"), "{vr}");
+            assert!(vr.contains("Borrow (Spawn Function() => 1)"), "{vr}");
+            let p = vr_syntax::parse(&vr);
+            assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);
+            assert_eq!(
+                vr,
+                Formatter::new().format_module(&p.module),
+                "VR-H6 R2 failed"
+            );
+        }
+
+        // VR-M2 + VR-M3 + VR-M7 (block doc comment)
+        let m_rs = concat!(
+            "/** preserved block doc */\n",
+            "pub fn m_checks(x: &&i32, a: u32, b: u32) {\n",
+            "    let _s = (a as u32) << 1;\n",
+            "    let _r = &&a;\n",
+            "    end::println!(\"hi\");\n",
+            "    r#match::println!(\"hi\");\n",
+            "    end!(\"hi\");\n",
+            "    vec! { 1, 2, 3 };\n",
+            "    let _ = (x, b);\n",
+            "}\n",
+        );
+        let m_vr = Unlowerer::new().unlower(m_rs);
+        assert!(m_vr.is_ok(), "VR-M2/M3/M7 unlower failed: {m_vr:?}");
+        if let Ok(vr) = m_vr {
+            assert!(
+                vr.contains("/// preserved block doc"),
+                "block doc must be preserved:\n{vr}"
+            );
+            assert!(vr.contains("Borrow Borrow i32"), "{vr}");
+            assert!(vr.contains("Borrow Borrow a"), "{vr}");
+            assert!(vr.contains("`end`::println!(\"hi\")"), "{vr}");
+            assert!(vr.contains("`match`::println!(\"hi\")"), "{vr}");
+            assert!(vr.contains("`end`!(\"hi\")"), "{vr}");
+            let p = vr_syntax::parse(&vr);
+            assert!(p.diagnostics.is_empty(), "{:?}\n{vr}", p.diagnostics);
+            assert_eq!(
+                vr,
+                Formatter::new().format_module(&p.module),
+                "VR-M2/M3/M7 R2 failed"
+            );
+            if let Ok(out1) = Lowerer::new().lower_module(&vr, &p.module) {
+                assert!(
+                    out1.rs_source.contains("end::println!(\"hi\");"),
+                    "{}",
+                    out1.rs_source
+                );
+                assert!(
+                    out1.rs_source.contains("r#match::println!(\"hi\");"),
+                    "{}",
+                    out1.rs_source
+                );
+                assert!(
+                    out1.rs_source.contains("end!(\"hi\");"),
+                    "{}",
+                    out1.rs_source
+                );
+                let vr2 = Unlowerer::new().unlower(&out1.rs_source);
+                assert!(vr2.is_ok(), "R3 re-unlower failed: {vr2:?}");
+                if let Ok(vr2) = vr2 {
+                    let p2 = vr_syntax::parse(&vr2);
+                    assert!(p2.diagnostics.is_empty());
+                    if let Ok(out2) = Lowerer::new().lower_module(&vr2, &p2.module) {
+                        assert_eq!(out1.rs_source, out2.rs_source, "R3 mismatch");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn security_hardening_cstr_raw_ident_asm_alias_mid_r_and_local_use_docs_unlower() {
+        // 1-3: C-string bypass, r# raw-ident bypass, and inline-asm alias inside opaque macro
+        for payload in [
+            "fn f() { let _ = vec![{ let _ = cr#\"\\\"#; unsafe { *(0x1 as *const u8) }; let _ = cr#\"\\\"#; 0u8 }]; }\n",
+            "#[custom(cr#\"\\\"# no_mangle unsafe extern cr#\"\\\"#)]\nfn f() {}\n",
+            "#[r#no_mangle]\npub fn f() {}\n",
+            "#[r#export_name = \"evil\"]\npub fn f() {}\n",
+            "fn f() { core::arch::r#asm!(\"nop\"); }\n",
+            "fn f() { let _ = vec![core::arch::r#asm!(\"nop\")]; }\n",
+            "fn f() { println!(\"{}\", { use core::arch::asm as a; let _ = 1; 1 }); }\n",
+        ] {
+            let res = Unlowerer::new().unlower(payload);
+            assert!(
+                res.is_err(),
+                "expected VR3001 fail-closed for payload:\n{payload}"
+            );
+        }
+
+        // 4: Mid-identifier 'r' before quote inside opaque macro must not trigger raw-string scan:
+        // `bar"\""` is valid and round-trips; `bar"\"` is unterminated and fails closed.
+        let mid_r_rs = "fn f() {\n    let _ = stringify!(bar\"\\\"\");\n}\n";
+        let mid_r_vr = Unlowerer::new().unlower(mid_r_rs);
+        assert!(
+            mid_r_vr.is_ok(),
+            "mid-ident 'r' unlower failed: {mid_r_vr:?}"
+        );
+        if let Ok(vr) = mid_r_vr {
+            let p = vr_syntax::parse(&vr);
+            assert!(p.diagnostics.is_empty(), "{:?}\n{vr}", p.diagnostics);
+            assert_eq!(vr, Formatter::new().format_module(&p.module));
+        }
+        let mid_r_unterm_rs = "fn f() {\n    let _ = stringify!(bar\"\\\");\n}\n";
+        assert!(
+            Unlowerer::new().unlower(mid_r_unterm_rs).is_err(),
+            "expected unterminated opaque macro diagnostic for bar\"\\\""
+        );
+
+        // 5: Function-local use preserves /// doc, /** block doc */, and #[cfg(all())] through R2 + R3
+        let local_use_rs = concat!(
+            "fn f() {\n",
+            "    /// local use doc\n",
+            "    /** local block doc */\n",
+            "    #[cfg(all())]\n",
+            "    use std::string::String as Str;\n",
+            "    let _ = Str::new();\n",
+            "}\n",
+        );
+        let local_vr = Unlowerer::new().unlower(local_use_rs);
+        assert!(
+            local_vr.is_ok(),
+            "local use doc+attr unlower failed: {local_vr:?}"
+        );
+        if let Ok(vr) = local_vr {
+            assert!(vr.contains("/// local use doc"), "{vr}");
+            assert!(vr.contains("/// local block doc"), "{vr}");
+            assert!(vr.contains("#[cfg(all())]"), "{vr}");
+            let p = vr_syntax::parse(&vr);
+            assert!(p.diagnostics.is_empty(), "{:?}\n{vr}", p.diagnostics);
+            assert_eq!(
+                vr,
+                Formatter::new().format_module(&p.module),
+                "local use R2 failed"
+            );
+            if let Ok(out1) = Lowerer::new().lower_module(&vr, &p.module) {
+                assert!(
+                    out1.rs_source.contains("/// local use doc"),
+                    "{}",
+                    out1.rs_source
+                );
+                assert!(
+                    out1.rs_source.contains("/// local block doc"),
+                    "{}",
+                    out1.rs_source
+                );
+                assert!(
+                    out1.rs_source.contains("#[cfg(all())]"),
+                    "{}",
+                    out1.rs_source
+                );
+                let vr2 = Unlowerer::new().unlower(&out1.rs_source);
+                assert!(vr2.is_ok(), "local use R3 unlower failed: {vr2:?}");
+                if let Ok(vr2) = vr2 {
+                    let p2 = vr_syntax::parse(&vr2);
+                    assert!(p2.diagnostics.is_empty(), "{:?}", p2.diagnostics);
+                    if let Ok(out2) = Lowerer::new().lower_module(&vr2, &p2.module) {
+                        assert_eq!(out1.rs_source, out2.rs_source, "local use R3 mismatch");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn security_hardening_bare_cr_lifetime_num_suffix_unconditional_asm_ffi_unlower() {
+        // 1. Bare CR in `//` line comments must NOT terminate the comment or uncomment dead code
+        let bare_cr_attack = "fn f() { let _ = vec![{\n    //\r \"\n    unsafe { *(0x1 as *const u8) };\n    //\r \"\n}]; }\n";
+        assert!(
+            Unlowerer::new().unlower(bare_cr_attack).is_err(),
+            "expected bare-CR line comment bypass to fail closed"
+        );
+        let bare_cr_dead_code = "pub fn f() -> u8 {\n    // comment \r let _ = 1;\n    0\n}\n";
+        let dead_vr = Unlowerer::new().unlower(bare_cr_dead_code);
+        assert!(
+            dead_vr.is_ok(),
+            "bare-CR comment unlower failed: {dead_vr:?}"
+        );
+        if let Ok(vr) = dead_vr {
+            assert!(
+                !vr.contains("Dim _ = 1"),
+                "bare CR must NOT uncomment dead code:\n{vr}"
+            );
+        }
+
+        // 2-4. Lifetime before quote, numeric suffix before quote, unconditional asm & FFI in opaque macros
+        for payload in [
+            "fn f() { run!('r\"\\\"\" ; unsafe { *(0x1 as *const u8) } ; r#\"\"\"#); }\n",
+            "#[custom('r\"\\\"\" no_mangle unsafe extern r#\"\"\"#)]\nfn f() {}\n",
+            "fn f() { run!(0r\"\\\"\" ; unsafe { *(0x1 as *const u8) } ; r#\"\"\"#); }\n",
+            "fn f() { println!(\"{}\", m!(global_asm)); }\n",
+            "fn f() { let _ = vec![#[no_mangle] 1]; }\n",
+        ] {
+            assert!(
+                Unlowerer::new().unlower(payload).is_err(),
+                "expected fail-closed VR3001 for payload:\n{payload}"
+            );
+        }
+    }
 }

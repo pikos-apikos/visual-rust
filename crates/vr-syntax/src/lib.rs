@@ -2,6 +2,7 @@
 
 pub mod ast;
 pub mod lexer;
+pub mod opaque_guard;
 pub mod parser;
 pub mod token;
 

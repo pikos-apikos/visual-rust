@@ -115,7 +115,12 @@ impl VrFmt {
     }
 
     fn format_macro(&mut self, mac: &OpaqueMacro) {
-        self.out.push_str(&mac.path.join("::"));
+        for (i, seg) in mac.path.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str("::");
+            }
+            self.push_ident(seg);
+        }
         self.out.push('!');
         let (open, close) = match mac.delim {
             MacroDelim::Paren => ('(', ')'),
@@ -440,8 +445,14 @@ impl VrFmt {
                 self.out.push('\n');
                 for trait_item in &tr.items {
                     match trait_item {
-                        TraitItem::AssocType { docs, name, .. } => {
+                        TraitItem::AssocType {
+                            docs, attrs, name, ..
+                        } => {
                             self.format_spanned_docs(docs, indent + 1);
+                            for attr in attrs {
+                                self.format_attr(attr, indent + 1);
+                                self.out.push('\n');
+                            }
                             self.push_indent(indent + 1);
                             self.out.push_str("Type ");
                             self.push_ident(name);
@@ -481,8 +492,18 @@ impl VrFmt {
                 self.out.push('\n');
                 for impl_item in &im.items {
                     match impl_item {
-                        ImplItem::AssocType { docs, name, ty, .. } => {
+                        ImplItem::AssocType {
+                            docs,
+                            attrs,
+                            name,
+                            ty,
+                            ..
+                        } => {
                             self.format_spanned_docs(docs, indent + 1);
+                            for attr in attrs {
+                                self.format_attr(attr, indent + 1);
+                                self.out.push('\n');
+                            }
                             self.push_indent(indent + 1);
                             self.out.push_str("Type ");
                             self.push_ident(name);
@@ -502,6 +523,11 @@ impl VrFmt {
     }
 
     fn format_use(&mut self, u: &UseDecl, indent: usize) {
+        self.format_docs(&u.docs, indent);
+        for attr in &u.attrs {
+            self.format_attr(attr, indent);
+            self.out.push('\n');
+        }
         self.push_indent(indent);
         self.format_visibility(&u.visibility);
         self.out.push_str("Use ");
@@ -1341,7 +1367,11 @@ impl VrFmt {
                 if let Some(s_expr) = start {
                     let wrap = matches!(
                         s_expr.as_ref(),
-                        Expr::If(_) | Expr::Match(_) | Expr::Block(_)
+                        Expr::If(_)
+                            | Expr::Match(_)
+                            | Expr::Block(_)
+                            | Expr::Spawn { .. }
+                            | Expr::Move { .. }
                     );
                     self.format_expr_with_parens(s_expr, indent, wrap);
                 }
@@ -1349,7 +1379,11 @@ impl VrFmt {
                 if let Some(e_expr) = end {
                     let wrap = matches!(
                         e_expr.as_ref(),
-                        Expr::If(_) | Expr::Match(_) | Expr::Block(_)
+                        Expr::If(_)
+                            | Expr::Match(_)
+                            | Expr::Block(_)
+                            | Expr::Spawn { .. }
+                            | Expr::Move { .. }
                     );
                     self.format_expr_with_parens(e_expr, indent, wrap);
                 }
@@ -1367,7 +1401,8 @@ impl VrFmt {
                 } else {
                     "Borrow "
                 });
-                let wrap = needs_unary_operand_parens(inner);
+                let wrap = needs_unary_operand_parens(inner)
+                    || matches!(inner.as_ref(), Expr::Spawn { .. } | Expr::Move { .. });
                 self.format_expr_with_parens(inner, indent, wrap);
             }
             Expr::Move { inner, .. } => match inner.as_ref() {
@@ -1445,8 +1480,10 @@ impl VrFmt {
                 left, op, right, ..
             } => {
                 let parent_prec = binary_precedence(*op);
-                let wrap_left = needs_binary_child_parens(left, parent_prec, false);
-                let wrap_right = needs_binary_child_parens(right, parent_prec, true);
+                let wrap_left = needs_binary_child_parens(left, parent_prec, false)
+                    || matches!(left.as_ref(), Expr::Spawn { .. } | Expr::Move { .. });
+                let wrap_right = needs_binary_child_parens(right, parent_prec, true)
+                    || matches!(right.as_ref(), Expr::Spawn { .. } | Expr::Move { .. });
                 self.format_expr_with_parens(left, indent, wrap_left);
                 let op_str = match op {
                     BinaryOp::Add => " + ",
@@ -1483,7 +1520,8 @@ impl VrFmt {
                     UnaryOp::Not => "!",
                     UnaryOp::Deref => "*",
                 });
-                let wrap = needs_unary_operand_parens(inner);
+                let wrap = needs_unary_operand_parens(inner)
+                    || matches!(inner.as_ref(), Expr::Spawn { .. } | Expr::Move { .. });
                 self.format_expr_with_parens(inner, indent, wrap);
             }
             Expr::Tuple { elems, .. } => {
@@ -1910,6 +1948,7 @@ mod tests {
                     items: vec![
                         TraitItem::AssocType {
                             docs: vec![],
+                            attrs: vec![],
                             name: String::from("Item"),
                             span: s,
                         },
@@ -1973,6 +2012,7 @@ mod tests {
                     items: vec![
                         ImplItem::AssocType {
                             docs: vec![],
+                            attrs: vec![],
                             name: String::from("Item"),
                             ty: TypeExpr::Path {
                                 roots: vec![],

@@ -11,7 +11,16 @@ use vr_bench::json::{JsonValue, json_escape, parse_json};
 use vr_bench::tasks::find_task;
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args = Vec::new();
+    for raw in env::args_os().skip(1) {
+        match raw.into_string() {
+            Ok(s) => args.push(s),
+            Err(bad) => {
+                eprintln!("error: non-UTF-8 CLI argument `{}`", bad.to_string_lossy());
+                process::exit(2);
+            }
+        }
+    }
     let mut mode = String::from("perfect");
     let mut model_id = String::from("mock-model-v1");
     let mut log_path: Option<String> = None;

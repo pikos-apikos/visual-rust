@@ -78,6 +78,28 @@ pub fn default_fixtures_dir() -> PathBuf {
 /// Returns a structured error string if `dir` cannot be read, any fixture is missing required
 /// files, `negative_unlower` unexpectedly contains `source.vr`, `expected.json` is invalid, or
 /// duplicate fixture IDs are present.
+fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<String, String> {
+    use std::io::Read;
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("{e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(String::from("not a regular file"));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!("file exceeds maximum size ({max_bytes} bytes)"));
+    }
+    let file = fs::File::open(path).map_err(|e| format!("{e}"))?;
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("{e}"))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!("file exceeds maximum size ({max_bytes} bytes)"));
+    }
+    String::from_utf8(buf).map_err(|_| String::from("file is not valid UTF-8"))
+}
+
+const MAX_FIXTURE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
 pub fn load_fixtures_from_dir(dir: &Path) -> Result<Vec<Fixture>, String> {
     let entries = fs::read_dir(dir)
         .map_err(|e| format!("failed to read fixtures directory `{}`: {e}", dir.display()))?;
@@ -85,9 +107,11 @@ pub fn load_fixtures_from_dir(dir: &Path) -> Result<Vec<Fixture>, String> {
     let mut subdirs: Vec<PathBuf> = Vec::new();
     for entry_res in entries {
         let entry = entry_res.map_err(|e| format!("failed to read directory entry: {e}"))?;
-        let path = entry.path();
-        if path.is_dir() {
-            subdirs.push(path);
+        let ftype = entry
+            .file_type()
+            .map_err(|e| format!("failed to inspect directory entry type: {e}"))?;
+        if ftype.is_dir() {
+            subdirs.push(entry.path());
         }
     }
     subdirs.sort();
@@ -132,7 +156,7 @@ fn load_single_fixture(dir: &Path) -> Result<Fixture, String> {
         .to_string();
 
     let expected_path = dir.join("expected.json");
-    let expected_raw = fs::read_to_string(&expected_path)
+    let expected_raw = read_bounded_regular_file(&expected_path, MAX_FIXTURE_FILE_BYTES)
         .map_err(|e| format!("fixture `{dir_name}` missing or unreadable expected.json: {e}"))?;
     if !expected_raw.is_ascii() {
         return Err(format!(
@@ -152,7 +176,7 @@ fn load_single_fixture(dir: &Path) -> Result<Fixture, String> {
     let kind_str = req_nonempty_str(obj, "kind", &dir_name)?;
 
     let rs_path = dir.join("reference.rs");
-    let rs_source = fs::read_to_string(&rs_path)
+    let rs_source = read_bounded_regular_file(&rs_path, MAX_FIXTURE_FILE_BYTES)
         .map_err(|e| format!("fixture `{dir_name}` missing or unreadable reference.rs: {e}"))?;
     let vr_path = dir.join("source.vr");
     let prefix_path = dir.join("prefix.rs");
@@ -160,9 +184,10 @@ fn load_single_fixture(dir: &Path) -> Result<Fixture, String> {
 
     let kind = match kind_str.as_str() {
         "positive" => {
-            let vr_source = fs::read_to_string(&vr_path).map_err(|e| {
-                format!("fixture `{dir_name}` missing or unreadable source.vr: {e}")
-            })?;
+            let vr_source =
+                read_bounded_regular_file(&vr_path, MAX_FIXTURE_FILE_BYTES).map_err(|e| {
+                    format!("fixture `{dir_name}` missing or unreadable source.vr: {e}")
+                })?;
             let prefix_rs = read_optional_ascii_fragment(&prefix_path, "prefix.rs", &dir_name)?;
             let suffix_rs = read_optional_ascii_fragment(&suffix_path, "suffix.rs", &dir_name)?;
             let expected_verdict = req_verdict(obj, VERDICT_POSITIVE_PASS, "positive", &dir_name)?;
@@ -182,9 +207,10 @@ fn load_single_fixture(dir: &Path) -> Result<Fixture, String> {
                     "fixture `{dir_name}` has kind `negative_compile` and must not contain prefix.rs or suffix.rs"
                 ));
             }
-            let vr_source = fs::read_to_string(&vr_path).map_err(|e| {
-                format!("fixture `{dir_name}` missing or unreadable source.vr: {e}")
-            })?;
+            let vr_source =
+                read_bounded_regular_file(&vr_path, MAX_FIXTURE_FILE_BYTES).map_err(|e| {
+                    format!("fixture `{dir_name}` missing or unreadable source.vr: {e}")
+                })?;
             let expected_verdict = req_verdict(
                 obj,
                 VERDICT_NEGATIVE_COMPILE_PASS,
@@ -270,7 +296,7 @@ fn read_optional_ascii_fragment(
     if !path.exists() {
         return Ok(None);
     }
-    let content = fs::read_to_string(path)
+    let content = read_bounded_regular_file(path, MAX_FIXTURE_FILE_BYTES)
         .map_err(|e| format!("fixture `{dir_name}` unreadable {name}: {e}"))?;
     if !content.is_ascii() {
         return Err(format!("fixture `{dir_name}` {name} must be pure ASCII"));

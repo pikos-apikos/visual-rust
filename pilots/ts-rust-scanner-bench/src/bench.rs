@@ -501,17 +501,18 @@ fn run_binary_with_args(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
+    const MAX_CHILD_PIPE_BYTES: u64 = 16 * 1024 * 1024;
     let stdout_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buf);
+        if let Some(pipe) = stdout_pipe {
+            let _ = pipe.take(MAX_CHILD_PIPE_BYTES).read_to_end(&mut buf);
         }
         buf
     });
     let stderr_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf);
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe.take(MAX_CHILD_PIPE_BYTES).read_to_end(&mut buf);
         }
         buf
     });

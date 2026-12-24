@@ -484,14 +484,91 @@ fn parse_merge_args(args: &[String]) -> Result<BenchCommand, String> {
     })
 }
 
+fn read_bounded_json_file(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read;
+    const MAX_RECEIPT_BYTES: u64 = 64 * 1024 * 1024;
+    let meta = fs::metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    if meta.len() > MAX_RECEIPT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "receipt exceeds maximum size (64 MiB)",
+        ));
+    }
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(MAX_RECEIPT_BYTES + 1).read_to_end(&mut buf)?;
+    if (buf.len() as u64) > MAX_RECEIPT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "receipt exceeds maximum size (64 MiB)",
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "file is not valid UTF-8")
+    })
+}
+
 fn write_file_creating_parents(path: &PathBuf, content: &str) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing to overwrite symlink `{}`",
+            path.display()
+        ));
+    }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create directory `{}`: {e}", parent.display()))?;
     }
-    fs::write(path, content).map_err(|e| format!("failed to write `{}`: {e}", path.display()))
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    for attempt in 0u64..64 {
+        let tmp = parent.join(format!(".vr_bench_tmp_{pid}_{nanos}_{attempt}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!("failed to write `{}`: {e}", path.display()));
+                }
+                drop(f);
+                if let Err(e) = fs::rename(&tmp, path) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!("failed to rename into `{}`: {e}", path.display()));
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed to create temp file for `{}`: {e}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "failed to allocate temp file for `{}`",
+        path.display()
+    ))
 }
 
 pub fn run<I, S, WOut, WErr>(args: I, stdout: &mut WOut, stderr: &mut WErr) -> u8
@@ -636,7 +713,7 @@ where
         } => {
             let mut loaded = Vec::with_capacity(inputs.len());
             for p in &inputs {
-                let raw = match fs::read_to_string(p) {
+                let raw = match read_bounded_json_file(p) {
                     Ok(s) => s,
                     Err(e) => {
                         let _ = writeln!(stderr, "error: failed to read `{}`: {e}", p.display());

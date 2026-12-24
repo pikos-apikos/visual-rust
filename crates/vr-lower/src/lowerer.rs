@@ -172,6 +172,12 @@ impl<'a> RsEmitter<'a> {
     }
 
     fn emit_attr(&mut self, attr: &OpaqueAttr) {
+        if let Some(reason) = vr_syntax::opaque_guard::validate_opaque_attr(&attr.raw_tokens) {
+            self.diagnostics.push(
+                Diagnostic::error(DiagnosticOrigin::Lower, reason, attr.span).with_code("VR2003"),
+            );
+            return;
+        }
         self.push_indent(attr.span.start);
         let prefix = if attr.is_inner { "#![" } else { "#[" };
         let rendered = format!("{prefix}{}]", attr.raw_tokens);
@@ -179,7 +185,20 @@ impl<'a> RsEmitter<'a> {
     }
 
     fn emit_macro(&mut self, mac: &OpaqueMacro) {
-        let path = mac.path.join("::");
+        if let Some(reason) =
+            vr_syntax::opaque_guard::validate_opaque_macro(&mac.path, &mac.raw_tokens)
+        {
+            self.diagnostics.push(
+                Diagnostic::error(DiagnosticOrigin::Lower, reason, mac.span).with_code("VR2003"),
+            );
+            return;
+        }
+        let path = mac
+            .path
+            .iter()
+            .map(|seg| lower_ident(seg))
+            .collect::<Vec<_>>()
+            .join("::");
         let (open, close) = match mac.delim {
             MacroDelim::Paren => ("(", ")"),
             MacroDelim::Bracket => ("[", "]"),
@@ -269,6 +288,11 @@ impl<'a> RsEmitter<'a> {
     }
 
     fn emit_use(&mut self, u: &UseDecl) {
+        self.emit_docs(&u.docs, u.span.start);
+        for attr in &u.attrs {
+            self.emit_attr(attr);
+            self.push_synth("\n", attr.span.end);
+        }
         self.push_indent(u.span.start);
         self.emit_visibility(&u.visibility, u.span);
         self.push_seg("use ", u.span, SegmentKind::Rewritten);
@@ -775,8 +799,17 @@ impl<'a> RsEmitter<'a> {
         self.indent += 1;
         for item in &tr.items {
             match item {
-                TraitItem::AssocType { docs, name, span } => {
+                TraitItem::AssocType {
+                    docs,
+                    attrs,
+                    name,
+                    span,
+                } => {
                     self.emit_spanned_docs(docs);
+                    for attr in attrs {
+                        self.emit_attr(attr);
+                        self.push_synth("\n", attr.span.end);
+                    }
                     self.push_indent(span.start);
                     self.push_seg(
                         &format!("type {}", lower_ident(name)),
@@ -822,11 +855,16 @@ impl<'a> RsEmitter<'a> {
             match item {
                 ImplItem::AssocType {
                     docs,
+                    attrs,
                     name,
                     ty,
                     span,
                 } => {
                     self.emit_spanned_docs(docs);
+                    for attr in attrs {
+                        self.emit_attr(attr);
+                        self.push_synth("\n", attr.span.end);
+                    }
                     self.push_indent(span.start);
                     self.push_seg(
                         &format!("type {} = ", lower_ident(name)),
@@ -1000,7 +1038,8 @@ impl<'a> RsEmitter<'a> {
         self.emit_ident(&u.binding, u.binding_span);
         let borrow_op = if u.is_mutable { " = &mut " } else { " = &" };
         self.push_synth(borrow_op, target_start);
-        self.emit_expr(&u.target);
+        let wrap_target = needs_unary_operand_parens(&u.target);
+        self.emit_expr_with_parens(&u.target, wrap_target);
         self.push_synth(";\n", target_start);
         for stmt in &u.body {
             self.emit_stmt(stmt);
@@ -1605,8 +1644,8 @@ impl<'a> RsEmitter<'a> {
             } => {
                 let parent_prec = binary_precedence(*op);
                 let wrap_left = needs_binary_child_parens(left, parent_prec, false)
-                    || (matches!(op, BinaryOp::Lt | BinaryOp::Le)
-                        && matches!(left.as_ref(), Expr::Cast { .. }));
+                    || (matches!(op, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Shl)
+                        && ends_with_cast(left));
                 let wrap_right = needs_binary_child_parens(right, parent_prec, true);
                 self.emit_expr_with_parens(left, wrap_left);
                 let op_str = match op {
@@ -1903,13 +1942,35 @@ pub(crate) fn needs_postfix_receiver_parens(receiver: &Expr) -> bool {
     )
 }
 
+fn ends_with_cast(expr: &Expr) -> bool {
+    match expr {
+        Expr::Cast { .. } => true,
+        Expr::Binary { right, .. } => ends_with_cast(right),
+        Expr::Unary { inner, .. } | Expr::Borrow { inner, .. } => {
+            !needs_unary_operand_parens(inner) && ends_with_cast(inner)
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn needs_let_else_init_parens(expr: &Expr) -> bool {
     match expr {
         Expr::If(_) | Expr::Match(_) | Expr::Block(_) | Expr::StructLit { .. } => true,
-        Expr::Closure(c) => !matches!(c.kind, ClosureKind::ExprFunction(_)),
+        Expr::Closure(c) => match &c.kind {
+            ClosureKind::ExprFunction(body) => needs_let_else_init_parens(body),
+            ClosureKind::BlockFunction { .. } | ClosureKind::Sub(_) => true,
+        },
         Expr::Move { inner, .. } => needs_let_else_init_parens(inner),
         Expr::Borrow { inner, .. } | Expr::Unary { inner, .. } => {
             !needs_unary_operand_parens(inner) && needs_let_else_init_parens(inner)
+        }
+        Expr::Binary { op, right, .. } => {
+            !needs_binary_child_parens(right, binary_precedence(*op), true)
+                && needs_let_else_init_parens(right)
+        }
+        Expr::Range { end: Some(e), .. } => {
+            !matches!(e.as_ref(), Expr::If(_) | Expr::Match(_) | Expr::Block(_))
+                && needs_let_else_init_parens(e)
         }
         Expr::OpaqueMacro(m) => m.delim == MacroDelim::Brace,
         _ => false,
@@ -2126,6 +2187,7 @@ mod tests {
                 items: vec![
                     TraitItem::AssocType {
                         docs: vec![],
+                        attrs: vec![],
                         name: String::from("Item"),
                         span: s,
                     },
