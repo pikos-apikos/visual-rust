@@ -1,6 +1,6 @@
 # Visual Rust Real-World Pilot: Authoritative `.vr` TypeScript Scanner & `pingdotgg/ts-rust` Audit
 
-> **Scope & Honesty Statement:** This pilot separates three distinct artifacts: (1) unmodified upstream `pingdotgg/ts-rust` baseline tests and a 10-file fail-closed `.rs -> .vr` conversion audit (Wave 3 status: **`5/10` unmodified upstream files converted** -- `mod.rs`, `scanner_ls.rs`, `unicode_properties.rs`, `js_case_tables.rs`, and `scanner_test.rs` round-trip `.rs -> .vr -> .rs` with zero hand edits and pass upstream `go_baselines units_emit::scanner_parser` 17/17 and `goport_core --lib scanner_test` 3/3 identically -- while `5/10` remain blocked with `0` lossy conversions and `2431` raw `VR3001` diagnostics, down `-24.2%` from the preserved M2 baseline of `3206`); (2) 9 **authoritative, version-controlled Visual Rust (`.vr`) modules** under `pilots/ts-rust-scanner/src/*.vr` compiled directly via `build.rs -> $OUT_DIR/generated/*.rs -> rustc` with **zero opaque Rust attributes/macros** and **zero embedded source strings**, accompanied by a formal Allium v3 specification in `specs/ts-rust-scanner.allium`; and (3) isolated `-C opt-level=3` differential correctness and ABBA performance benchmarks against standalone native Rust reference modules in `pilots/ts-rust-scanner/reference/*.rs`. Compiler conformance, runtime performance, and AI-agent productivity are kept strictly separate: **LLM/agent productivity was not evaluated (zero LLM claims)**, this is **not** formal verification, and contract syntax (`Requires`/`Ensures`/`Invariant`) is not implemented.
+> **Scope & Honesty Statement:** This pilot separates three distinct artifacts: (1) unmodified upstream `pingdotgg/ts-rust` baseline tests and a 10-file fail-closed `.rs -> .vr` conversion audit (Wave 4 status: **`10/10` unmodified upstream files converted (11,586 lines)** -- all 10 files round-trip `.rs -> .vr -> .rs` with zero hand edits, `0` raw `VR3001` diagnostics, `0` lossy conversions, `R2` formatter idempotence, and `R3` byte-exact lowering stability, down `-100.0%` from the preserved M2 baseline of `3206`, and pass upstream `go_baselines units_emit::scanner_parser` 17/17 and `goport_core --lib scanner_test` 3/3 identically); (2) 9 **authoritative, version-controlled Visual Rust (`.vr`) modules** under `pilots/ts-rust-scanner/src/*.vr` compiled directly via `build.rs -> $OUT_DIR/generated/*.rs -> rustc` with **zero opaque Rust attributes/macros** and **zero embedded source strings**, accompanied by a formal Allium v3 specification in `specs/ts-rust-scanner.allium`; and (3) isolated `-C opt-level=3` differential correctness and ABBA performance benchmarks against standalone native Rust reference modules in `pilots/ts-rust-scanner/reference/*.rs`. Compiler conformance, runtime performance, and AI-agent productivity are kept strictly separate: **LLM/agent productivity was not evaluated (zero LLM claims)**, this is **not** formal verification, and contract syntax (`Requires`/`Ensures`/`Invariant`) is not implemented.
 
 ## 1. Upstream Module Lineage & Status
 
@@ -9,13 +9,13 @@ Formal behavioral specification: [`specs/ts-rust-scanner.allium`](../../specs/ts
 | Upstream `pingdotgg/ts-rust` File | Authoritative `.vr` Module | Status | Notes |
 | --- | --- | --- | --- |
 | `crates/ts_goport/src/frontend/scanner/mod.rs` | `pilots/ts-rust-scanner/src/lib.rs` | `CONVERTED_UNMODIFIED` (Wave 3) | Unmodified upstream module-wiring file converts `.rs -> .vr -> .rs` with 0 hand edits (`R2`/`R3` stable); pilot crate wiring in `src/lib.rs`. |
-| `crates/ts_goport/src/frontend/scanner/comment_ranges.rs` | `pilots/ts-rust-scanner/src/comment_ranges.vr` | `PARTIAL_SUBSET` | Leading/trailing `//` and `/* */` extraction + unterminated block comment fault. |
-| `crates/ts_goport/src/frontend/scanner/regexp.rs` | `pilots/ts-rust-scanner/src/regexp.vr` | `PARTIAL_SUBSET` | Regex literal scanning (char classes, escapes, flags, newline/unterminated fault) + keyword slash rules. |
-| `crates/ts_goport/src/frontend/scanner/scanner_p1.rs` | `pilots/ts-rust-scanner/src/scanner_p1.vr` | `PARTIAL_SUBSET` | Core lexical scan: whitespace/trivia, identifiers, numbers, strings, templates, regex-vs-division, JSX tags, fault recovery, EOF. |
-| `crates/ts_goport/src/frontend/scanner/scanner_p2.rs` | `pilots/ts-rust-scanner/src/scanner_p2.vr` | `PARTIAL_SUBSET` | Context-sensitive slash, template continuation, and JSX text rescan helpers per `LanguageVariant`. |
+| `crates/ts_goport/src/frontend/scanner/comment_ranges.rs` | `pilots/ts-rust-scanner/src/comment_ranges.vr` | `CONVERTED_UNMODIFIED` (Wave 4a) | Unmodified upstream file converts `.rs -> .vr -> .rs` with 0 hand edits (`R2`/`R3` stable, 5856 B -> 4901 B `.vr` -> 4654 B `.rs`). |
+| `crates/ts_goport/src/frontend/scanner/regexp.rs` | `pilots/ts-rust-scanner/src/regexp.vr` | `CONVERTED_UNMODIFIED` (Wave 4b) | Unmodified upstream file converts `.rs -> .vr -> .rs` with 0 hand edits (`R2`/`R3` stable, 76568 B -> 56392 B `.vr` -> 55301 B `.rs`). |
+| `crates/ts_goport/src/frontend/scanner/scanner_p1.rs` | `pilots/ts-rust-scanner/src/scanner_p1.vr` | `CONVERTED_UNMODIFIED` (Wave 4c) | Unmodified upstream file converts `.rs -> .vr -> .rs` with 0 hand edits (`R2`/`R3` stable, 88139 B -> 76035 B `.vr` -> 72412 B `.rs`). |
+| `crates/ts_goport/src/frontend/scanner/scanner_p2.rs` | `pilots/ts-rust-scanner/src/scanner_p2.vr` | `CONVERTED_UNMODIFIED` (Wave 4c) | Unmodified upstream file converts `.rs -> .vr -> .rs` with 0 hand edits (`R2`/`R3` stable, 76188 B -> 62130 B `.vr` -> 59331 B `.rs`). |
 | `crates/ts_goport/src/frontend/scanner/scanner_ls.rs` | `pilots/ts-rust-scanner/src/scanner_ls.vr` | `CONVERTED_UNMODIFIED` (Wave 2) | Unmodified upstream file converts `.rs -> .vr -> .rs` with 0 hand edits (`R2`/`R3` stable); authoritative pilot driver also maintained in `scanner_ls.vr`. |
 | `crates/ts_goport/src/frontend/scanner/unicode_properties.rs` | `pilots/ts-rust-scanner/src/unicode_properties.vr` | `CONVERTED_UNMODIFIED` (Wave 3) | Unmodified upstream file converts `.rs -> .vr -> .rs` with 0 hand edits (`R2`/`R3` stable, 10697 B -> 9686 B `.vr` -> 7422 B `.rs`). |
-| `crates/ts_goport/src/scanner_util.rs` | `pilots/ts-rust-scanner/src/scanner_util.vr` | `REDUCED_SUBSET` | Position/line-offset indexing and ASCII case-folding subset. |
+| `crates/ts_goport/src/scanner_util.rs` | `pilots/ts-rust-scanner/src/scanner_util.vr` | `CONVERTED_UNMODIFIED` (Wave 4c) | Unmodified upstream file converts `.rs -> .vr -> .rs` with 0 hand edits (`R2`/`R3` stable, 156643 B -> 137700 B `.vr` -> 122896 B `.rs`). |
 | `crates/ts_goport/src/scanner_util/js_case_tables.rs` | _(converted in Wave 2 proof)_ | `CONVERTED_UNMODIFIED` (Wave 2) | Unmodified upstream static lookup table converts `.rs -> .vr -> .rs` with 0 hand edits (`R2`/`R3` stable, 16110 B -> 16153 B `.vr` -> 14431 B `.rs`). |
 | `crates/ts_goport/src/scanner_util/scanner_test.rs` | `pilots/ts-rust-scanner/tests/differential.rs` | `CONVERTED_UNMODIFIED` (Wave 3) | Unmodified upstream test file converts `.rs -> .vr -> .rs` with 0 hand edits (`R2`/`R3` stable, passes `goport_core --lib scanner_test` 3/3). |
 | _(support modules)_ | `char_codes.vr`, `token_kinds.vr` | `SUPPORT_MODULES` | Authoritative `.vr` character predicates, checksum helper, and token/comment/fault AST data types. |
@@ -37,7 +37,7 @@ Formal behavioral specification: [`specs/ts-rust-scanner.allium`](../../specs/ts
 ### Preserved M2 Baseline Audit (before Wave 1/Wave 2)
 
 - **Files Audited:** 10 (436859 bytes, 11586 lines)
-- **Files Converted (M2 baseline):** 0/10 (`0` lossy conversions -- strict fail-closed behavior; see Wave 2 section below for current `2/10` conversion status)
+- **Files Converted (M2 baseline):** 0/10 (`0` lossy conversions -- strict fail-closed behavior; see Wave 4 section below for current `10/10` conversion status)
 - **Total Raw `VR3001` Diagnostics (M2 baseline):** 3206 _(includes parser-recovery cascades after initial unsupported constructs; preserved in `docs/pilots/ts-rust-scanner-pilot-receipt.json`)_
 
 | Relative Path | Bytes | Lines | Converted | Raw VR3001 | Top Blocker Classes |
@@ -151,6 +151,43 @@ In a clean read-only export of `<upstream-checkout>` at pinned commit `91f3d021c
 
 See the `wave3_upstream_conversion_proof` object in [`docs/pilots/ts-rust-scanner-pilot-receipt.json`](ts-rust-scanner-pilot-receipt.json) for machine-readable hashes and audit totals.
 
+### Wave 4 Empirical Upstream Delta & 10/10 Unmodified Upstream Conversion Proof
+
+Following Wave 4 language extensions (PR 4a: lexer keyword-before-`!` fix, bitwise ops/compound assigns, labeled loops/blocks with `Break`/`Continue`, `If Let`/Rust Edition 2024 let-chains/`Dim..Else`, or/range/double-ref patterns, generalized parameter patterns, value-position `If`, block-bodied closures with `Yield`; PR 4b: value-position `Match` and `Block` expressions, uninitialized `Dim`, expression turbofish, struct functional update `..expr`, brace-macro statements; PR 4c: top-level `Type` aliases, `Const Function`/`Const Sub`, const arithmetic/shift array lengths, `Dyn` trait objects, never type `!`, Rust inline generic bounds normalized to `Where`, function-local `Use`/`Const`/`Static`, inline `Module name Block ... End Module`, associated-type bindings `Of Item = T`, and tuple rest patterns `..`), 11 new runnable positive differential fixtures (`P27..P37`) were added (56 total conformance fixtures: 37 positive `P01..P37`, 8 negative compile `N01..N08`, 11 fail-closed unlower `U01..U11`):
+
+| Metric (10 Unmodified Upstream Files, 11586 Lines) | Baseline (M2) | Wave 1 | Wave 2 | Wave 3 | Wave 4 | Delta vs M2 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Files converted (fail-closed, 0 lossy) | `0/10` | `0/10` | `2/10` | `5/10` | **`10/10`** | **`+10` files (100%)** |
+| Total raw `VR3001` diagnostics | `3206` | `2783` | `2554` | `2431` | **`0`** | **`-3206` (`-100.0%`)** |
+
+#### Converted Unmodified Upstream Files (Wave 4: 10/10, Zero Hand Edits)
+
+All 10 unmodified upstream files were round-tripped end-to-end via `vr from-rs <file>` -> `.vr` -> `vr fmt --check` (`R2`) -> `vr emit-rs` -> `.rs` (`R3`) with zero hand edits:
+
+| Upstream File | Orig `.rs` Bytes / SHA-256 | Generated `.vr` Bytes / SHA-256 | Emitted `.rs` Bytes / SHA-256 | R2 / R3 |
+| --- | --- | --- | --- | --- |
+| `crates/ts_goport/src/frontend/scanner/comment_ranges.rs` | `5856` / `f772a1a0131795cc9ea4c1709978c2f3b05d5f4d3f37c06d08a4c0a218893dcb` | `4901` / `b02776f567caf2d96f3f590e42c3bdac54ad6b34435e194663e3eb8a4df2aa31` | `4654` / `ad095973e8607054fa3dd49dbb964ae7be62592c54e5f61d324f5a62583a1c12` | `true` / `true` |
+| `crates/ts_goport/src/frontend/scanner/mod.rs` | `412` / `ee68183988d2988057ef7459d7340c7aee51a91009cdddfa6f61ef97602eceff` | `406` / `e121e9f87f82638801fc70ced66c2041cdcc152cd6e2bbd3d2eceabe6942ec4e` | `366` / `3d11e374a16f50bd6445f7a01c3d36ff2c03cd4878303131ca13a62d2bb8f5ec` | `true` / `true` |
+| `crates/ts_goport/src/frontend/scanner/regexp.rs` | `76568` / `fb7d83e1a10c7d9dcbeef45bf46bd3e29859e0914667ab42abc8f57bd562f794` | `56392` / `5bc71dcc964c87dd2df56e80e199b6926cd4f3ead6295c3d683a4b959a900065` | `55301` / `4f4f009a75cb6ad24fc9e3033c6fb6edcafcd40171a366ce396b11053038ee36` | `true` / `true` |
+| `crates/ts_goport/src/frontend/scanner/scanner_ls.rs` | `1480` / `9e8911dca2c2b4228c27fca2f932a48121a48bd3b4bdd936278615f6c52c33ce` | `1220` / `ad75bfab0e328cf4799268ca0d88759c60c022354b27f17cde8d76ede896b336` | `1156` / `827ef4e68a0dab1105c430cef934e75a13bd19698145c566132f36e0fa3baf1d` | `true` / `true` |
+| `crates/ts_goport/src/frontend/scanner/scanner_p1.rs` | `88139` / `7a26d2792dc601f7a4652381074342b120f538548dd7259626c3906dbc601b0e` | `76035` / `1e67260627c5bcce46177e4363119e9949fe20e2ad4e01c97647ce7f42e19861` | `72412` / `fca0c3dc3ebef34dd068be6ab879d2684b38cea00bddffeac8181e9a9b211d74` | `true` / `true` |
+| `crates/ts_goport/src/frontend/scanner/scanner_p2.rs` | `76188` / `da1faa266d7668b8c15425afdbb295061751cb0ea5755dffcc86a0b9b4f8b216` | `62130` / `eb314f633d2722542a7f2091886ed2743d3253917d7360207407cdc2a015e2dd` | `59331` / `5b5baba71d92a7f9baa3015459b23d821720aad1f82d37071bf83ade5fe4611f` | `true` / `true` |
+| `crates/ts_goport/src/frontend/scanner/unicode_properties.rs` | `10697` / `5b4222ed949103f41db144740676c25e451b7a7f489512a5eb679365380cce80` | `9686` / `a3954811ff46ebd88277dce642414a10be4aacf157d20e2378d3b3e75a72b9ef` | `7422` / `dae7d8d5c141d40e0a4c88e32fed871b870f9b803a4f87316cd16fa728078370` | `true` / `true` |
+| `crates/ts_goport/src/scanner_util.rs` | `156643` / `2c35a008d99f3ae0e047177d783dd90ac8d3174321bf49eaa3b465d15d4813d9` | `137700` / `3ed0d933d91012ec3ac869959ec37b797862294e086d19b888c00ef346e30631` | `122896` / `501cbd4f621a47fe5c79657b4b02f8e9ab1462cd32bfe024d164e25c2f3cf522` | `true` / `true` |
+| `crates/ts_goport/src/scanner_util/js_case_tables.rs` | `16110` / `7913e856ef2d50781fb2c72d89c0fc72d1cbada948a4f9a7fe2984afdb12d515` | `16153` / `6afa5062553c518fa92197ed09923dc287b4d7e27051b2823c4de79f2526f1d2` | `14431` / `4d15dfd5746d1c3fbeb5cba02139b9ef66ba48ee08dc0c69b2fed7cf928fd390` | `true` / `true` |
+| `crates/ts_goport/src/scanner_util/scanner_test.rs` | `4766` / `d22c430914db05b1ad02b36881a701b60a94933d304095678135084ed00e2b0f` | `4158` / `394e89d1009f64d920df9364380bbbd6b53d739dd77e2a20f702dca3df2e10fc` | `3831` / `1c6bc7e72b787ecc405ce431e3d1f224593b6d3ef37bff7ccbc987602d6a6bc9` | `true` / `true` |
+
+#### Isolated Upstream Behavioral Proof (Wave 4: All 10/10 Files Replaced via `.vr`)
+
+In an isolated copy of `<upstream-checkout>` at pinned commit `91f3d021c4f1f102cebee704ac285e85ae0c8ff5`, ALL 10 upstream scanner/utility files were replaced with `.vr`-emitted `.rs` (zero hand edits) and tested:
+
+| Upstream Suite | Converted (All 10/10 files via `.vr`) | Parity |
+| --- | --- | --- |
+| `cargo test -p ts_goport --no-default-features --test go_baselines units_emit::scanner_parser` | `17 passed; 0 failed; 1776 filtered out` (exit `0`) | **Exact 17/17 PASS** |
+| `cargo test -p goport_core --no-default-features --lib scanner_test` | `3 passed; 0 failed; 579 filtered out` (exit `0`) | **Exact 3/3 PASS** |
+
+See the `wave4_upstream_conversion_proof` object in [`docs/pilots/ts-rust-scanner-pilot-receipt.json`](ts-rust-scanner-pilot-receipt.json) for machine-readable SHA-256 hashes and audit totals.
+
 ## 3. Authoritative Visual Rust (`.vr`) Scanner Modules & Differential Benchmark
 
 - **Toolchain:** `rustc 1.100.1 (20ddd0171 2026-11-25)`
@@ -259,7 +296,7 @@ Cold runs: 5 fresh process invocations per binary (`warmup=0, iters=1`). Warmed 
 # Build and run differential tests on the authoritative .vr scanner crate
 cargo test -p ts-rust-scanner --all-features
 
-# Run the 45-fixture adversarial conformance gate (including P12..P26)
+# Run the 56-fixture adversarial conformance gate (including P12..P37)
 cargo run -p vr-conformance -- run
 
 # Run the isolated .vr vs reference benchmark

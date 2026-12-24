@@ -129,6 +129,22 @@ contract DeterministicTranspiler {
         -- higher-ranked dyn/generic bounds (for<...>), relaxed bounds (?Trait), and const
         -- async/unsafe/extern functions fail-closed.
 
+    @invariant Wave4SyntaxFidelity
+        -- Full Wave 4 surface (bitwise binary and compound-assignment operators, labeled
+        -- Loop/While/For/Block with Break/Continue, If/Else If/While Let-chains and Dim-Else,
+        -- or/range/double-ref/tuple-rest patterns, generalized parameter patterns, value-position
+        -- If/Match/Block expressions and inferred/explicit block closures with Yield, uninitialized
+        -- identifier Dim bindings, expression-position turbofish, struct functional update (..expr),
+        -- semicolon-free brace-macro statements, top-level Type aliases, Const Function/Sub,
+        -- constant array length expressions, Dyn trait objects, never type (!), Rust inline
+        -- generic bounds normalized to Where on unlower, function-local Use/Const/Static,
+        -- inline Module blocks, and associated-type bindings) round-trips deterministically
+        -- (R2 formatter idempotence and R3 byte-exact lowering) across all 10/10 unmodified
+        -- upstream ts-rust scanner files with 0 lossy conversions while keeping unsafe, raw
+        -- pointers, inline asm, extern, const generics, HRTB (for<...>), relaxed bounds (?Trait),
+        -- nested impl Trait, function-local mod blocks, and value-position loop expressions
+        -- strictly fail-closed.
+
     @invariant ZeroRuntimeSemantics
         -- Lowered Rust uses native rustc borrow checking with no custom runtime.
 }

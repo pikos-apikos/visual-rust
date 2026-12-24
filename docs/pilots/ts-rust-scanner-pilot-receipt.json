@@ -643,5 +643,148 @@
         "exact_parity": true
       }
     }
+  },
+  "wave4_upstream_conversion_proof": {
+    "repo": "https://github.com/pingdotgg/ts-rust",
+    "pinned_commit": "91f3d021c4f1f102cebee704ac285e85ae0c8ff5",
+    "files_audited": 10,
+    "files_converted": 10,
+    "lossy_conversions": 0,
+    "total_lines": 11586,
+    "total_orig_rs_bytes": 436859,
+    "total_generated_vr_bytes": 368781,
+    "total_emitted_rs_bytes": 341800,
+    "total_raw_vr3001_m2_baseline": 3206,
+    "total_raw_vr3001_wave1": 2783,
+    "total_raw_vr3001_wave2": 2554,
+    "total_raw_vr3001_wave3": 2431,
+    "total_raw_vr3001_wave4": 0,
+    "aggregate_blockers_wave4": {},
+    "converted_files": [
+      {
+        "relative_path": "crates/ts_goport/src/frontend/scanner/comment_ranges.rs",
+        "orig_rs_bytes": 5856,
+        "orig_rs_sha256": "f772a1a0131795cc9ea4c1709978c2f3b05d5f4d3f37c06d08a4c0a218893dcb",
+        "generated_vr_bytes": 4901,
+        "generated_vr_sha256": "b02776f567caf2d96f3f590e42c3bdac54ad6b34435e194663e3eb8a4df2aa31",
+        "emitted_rs_bytes": 4654,
+        "emitted_rs_sha256": "ad095973e8607054fa3dd49dbb964ae7be62592c54e5f61d324f5a62583a1c12",
+        "r2_vr_exact": true,
+        "r3_rs_stable": true
+      },
+      {
+        "relative_path": "crates/ts_goport/src/frontend/scanner/mod.rs",
+        "orig_rs_bytes": 412,
+        "orig_rs_sha256": "ee68183988d2988057ef7459d7340c7aee51a91009cdddfa6f61ef97602eceff",
+        "generated_vr_bytes": 406,
+        "generated_vr_sha256": "e121e9f87f82638801fc70ced66c2041cdcc152cd6e2bbd3d2eceabe6942ec4e",
+        "emitted_rs_bytes": 366,
+        "emitted_rs_sha256": "3d11e374a16f50bd6445f7a01c3d36ff2c03cd4878303131ca13a62d2bb8f5ec",
+        "r2_vr_exact": true,
+        "r3_rs_stable": true
+      },
+      {
+        "relative_path": "crates/ts_goport/src/frontend/scanner/regexp.rs",
+        "orig_rs_bytes": 76568,
+        "orig_rs_sha256": "fb7d83e1a10c7d9dcbeef45bf46bd3e29859e0914667ab42abc8f57bd562f794",
+        "generated_vr_bytes": 56392,
+        "generated_vr_sha256": "5bc71dcc964c87dd2df56e80e199b6926cd4f3ead6295c3d683a4b959a900065",
+        "emitted_rs_bytes": 55301,
+        "emitted_rs_sha256": "4f4f009a75cb6ad24fc9e3033c6fb6edcafcd40171a366ce396b11053038ee36",
+        "r2_vr_exact": true,
+        "r3_rs_stable": true
+      },
+      {
+        "relative_path": "crates/ts_goport/src/frontend/scanner/scanner_ls.rs",
+        "orig_rs_bytes": 1480,
+        "orig_rs_sha256": "9e8911dca2c2b4228c27fca2f932a48121a48bd3b4bdd936278615f6c52c33ce",
+        "generated_vr_bytes": 1220,
+        "generated_vr_sha256": "ad75bfab0e328cf4799268ca0d88759c60c022354b27f17cde8d76ede896b336",
+        "emitted_rs_bytes": 1156,
+        "emitted_rs_sha256": "827ef4e68a0dab1105c430cef934e75a13bd19698145c566132f36e0fa3baf1d",
+        "r2_vr_exact": true,
+        "r3_rs_stable": true
+      },
+      {
+        "relative_path": "crates/ts_goport/src/frontend/scanner/scanner_p1.rs",
+        "orig_rs_bytes": 88139,
+        "orig_rs_sha256": "7a26d2792dc601f7a4652381074342b120f538548dd7259626c3906dbc601b0e",
+        "generated_vr_bytes": 76035,
+        "generated_vr_sha256": "1e67260627c5bcce46177e4363119e9949fe20e2ad4e01c97647ce7f42e19861",
+        "emitted_rs_bytes": 72412,
+        "emitted_rs_sha256": "fca0c3dc3ebef34dd068be6ab879d2684b38cea00bddffeac8181e9a9b211d74",
+        "r2_vr_exact": true,
+        "r3_rs_stable": true
+      },
+      {
+        "relative_path": "crates/ts_goport/src/frontend/scanner/scanner_p2.rs",
+        "orig_rs_bytes": 76188,
+        "orig_rs_sha256": "da1faa266d7668b8c15425afdbb295061751cb0ea5755dffcc86a0b9b4f8b216",
+        "generated_vr_bytes": 62130,
+        "generated_vr_sha256": "eb314f633d2722542a7f2091886ed2743d3253917d7360207407cdc2a015e2dd",
+        "emitted_rs_bytes": 59331,
+        "emitted_rs_sha256": "5b5baba71d92a7f9baa3015459b23d821720aad1f82d37071bf83ade5fe4611f",
+        "r2_vr_exact": true,
+        "r3_rs_stable": true
+      },
+      {
+        "relative_path": "crates/ts_goport/src/frontend/scanner/unicode_properties.rs",
+        "orig_rs_bytes": 10697,
+        "orig_rs_sha256": "5b4222ed949103f41db144740676c25e451b7a7f489512a5eb679365380cce80",
+        "generated_vr_bytes": 9686,
+        "generated_vr_sha256": "a3954811ff46ebd88277dce642414a10be4aacf157d20e2378d3b3e75a72b9ef",
+        "emitted_rs_bytes": 7422,
+        "emitted_rs_sha256": "dae7d8d5c141d40e0a4c88e32fed871b870f9b803a4f87316cd16fa728078370",
+        "r2_vr_exact": true,
+        "r3_rs_stable": true
+      },
+      {
+        "relative_path": "crates/ts_goport/src/scanner_util.rs",
+        "orig_rs_bytes": 156643,
+        "orig_rs_sha256": "2c35a008d99f3ae0e047177d783dd90ac8d3174321bf49eaa3b465d15d4813d9",
+        "generated_vr_bytes": 137700,
+        "generated_vr_sha256": "3ed0d933d91012ec3ac869959ec37b797862294e086d19b888c00ef346e30631",
+        "emitted_rs_bytes": 122896,
+        "emitted_rs_sha256": "501cbd4f621a47fe5c79657b4b02f8e9ab1462cd32bfe024d164e25c2f3cf522",
+        "r2_vr_exact": true,
+        "r3_rs_stable": true
+      },
+      {
+        "relative_path": "crates/ts_goport/src/scanner_util/js_case_tables.rs",
+        "orig_rs_bytes": 16110,
+        "orig_rs_sha256": "7913e856ef2d50781fb2c72d89c0fc72d1cbada948a4f9a7fe2984afdb12d515",
+        "generated_vr_bytes": 16153,
+        "generated_vr_sha256": "6afa5062553c518fa92197ed09923dc287b4d7e27051b2823c4de79f2526f1d2",
+        "emitted_rs_bytes": 14431,
+        "emitted_rs_sha256": "4d15dfd5746d1c3fbeb5cba02139b9ef66ba48ee08dc0c69b2fed7cf928fd390",
+        "r2_vr_exact": true,
+        "r3_rs_stable": true
+      },
+      {
+        "relative_path": "crates/ts_goport/src/scanner_util/scanner_test.rs",
+        "orig_rs_bytes": 4766,
+        "orig_rs_sha256": "d22c430914db05b1ad02b36881a701b60a94933d304095678135084ed00e2b0f",
+        "generated_vr_bytes": 4158,
+        "generated_vr_sha256": "394e89d1009f64d920df9364380bbbd6b53d739dd77e2a20f702dca3df2e10fc",
+        "emitted_rs_bytes": 3831,
+        "emitted_rs_sha256": "1c6bc7e72b787ecc405ce431e3d1f224593b6d3ef37bff7ccbc987602d6a6bc9",
+        "r2_vr_exact": true,
+        "r3_rs_stable": true
+      }
+    ],
+    "isolated_upstream_tests": {
+      "go_baselines_scanner_parser": {
+        "command": "(in <upstream-checkout>) cargo test -p ts_goport --no-default-features --test go_baselines units_emit::scanner_parser",
+        "converted_exit_code": 0,
+        "converted_summary": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 1776 filtered out",
+        "exact_parity": true
+      },
+      "goport_core_scanner_test": {
+        "command": "(in <upstream-checkout>) cargo test -p goport_core --no-default-features --lib scanner_test",
+        "converted_exit_code": 0,
+        "converted_summary": "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 579 filtered out",
+        "exact_parity": true
+      }
+    }
   }
 }

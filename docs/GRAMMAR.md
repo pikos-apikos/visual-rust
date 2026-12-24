@@ -1,6 +1,6 @@
-# Visual Rust (.vr) Normative Grammar (Milestone 0)
+# Visual Rust (.vr) Normative Grammar
 
-This document defines the normative lexical rules, grammar, and syntactic conventions for Visual Rust (`.vr`) Milestone 0.
+This document defines the normative lexical rules, grammar, and syntactic conventions for Visual Rust (`.vr`) through Wave 4 (Rust Edition 2024 target).
 
 ## 1. Lexical Rules
 
@@ -24,7 +24,8 @@ Async      Function   Sub        Dim        Struct     Enum
 Trait      Impl       Type       Const      Static     Returns
 Of         Lifetime   Where      Implements Outlives   If
 Then       Else       Match      Case       While      Let
-In         For        Return     Mutable    Move       Borrow
+In         For        Loop       Block      Break      Continue
+Yield      Dyn        Return     Mutable    Move       Borrow
 Using      Spawn      Channel    End        Self       self
 ```
 
@@ -42,8 +43,9 @@ Using      Spawn      Channel    End        Self       self
 - Byte literals (Wave 1): ASCII byte char literals `b'x'`, `b'\n'`, `b'\x00'` and ASCII byte string literals `b"..."` (raw byte strings `br"..."` / `br#"..."#` remain fail-closed).
 - Boolean literals: `true`, `false`.
 
-### 1.6 Operators and Punctuation
-- Assignment and compound assignment: `=`, `+=`, `-=`, `*=`, `/=`, `%=`
+### 1.6 Labels, Operators, and Punctuation
+- Loop/block labels (Wave 4): leading `'` followed by an identifier start and continue characters where the next byte is NOT `'` lexes as `Label(ident)` (e.g., `'outer`, `'blk`). Otherwise `'` lexes as a character literal (`'a'`, `'0'`, `'\n'`). Reserved names `'_` and `'static` are rejected as labels. Lifetimes always use `Lifetime <ident>`, never `'<ident>`.
+- Assignment and compound assignment: `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`
 - Comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`
 - Logical: `&&`, `||`, `!`
 - Arithmetic and bitwise: `+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`
@@ -52,9 +54,9 @@ Using      Spawn      Channel    End        Self       self
 ### 1.7 Statement Separation and Line Continuation
 - A newline terminates the current statement unless the parser is inside:
   1. Parentheses `(...)`, brackets `[...]`, or braces `{...}` (including struct literals and opaque macro bodies).
-  2. Immediately after a binary operator (`+`, `-`, `*`, `/`, `%`, `&&`, `||`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `=`, `=>`, `,`).
+  2. Immediately after any binary operator (`+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`, `&&`, `||`, `==`, `!=`, `<`, `<=`, `>`, `>=`) or assignment/compound-assignment operator (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`), or `=>`, `,`.
   3. Immediately before a leading `.` on the next non-blank line (chained method calls such as `.iter()\n    .filter(...)\n    .collect()`).
-  4. Immediately before a leading `Where` on the next non-blank line continuing a `Function`, `Sub`, `Struct`, `Enum`, `Trait`, or `Impl` header.
+  4. Immediately before a leading `Where` on the next non-blank line continuing a `Function`, `Sub`, `Type`, `Struct`, `Enum`, `Trait`, or `Impl` header.
 - Blank lines and comment-only lines are ignored between statements.
 
 ## 2. Named Block Terminators
@@ -63,11 +65,15 @@ Every block-structured construct closes with an explicit named `End` terminator:
 
 | Construct | Opening Keyword(s) | Closing Terminator |
 |-----------|--------------------|--------------------|
-| Function | `[Public] [Async] Function` | `End Function` |
-| Subroutine | `[Public] [Async] Sub` | `End Sub` |
+| Function | `[Public] [Const \| Async] Function` | `End Function` |
+| Subroutine | `[Public] [Const \| Async] Sub` | `End Sub` |
+| Inline Module | `[Public] Module <name> Block` | `End Module` |
 | Conditional | `If <cond> Then` | `End If` |
-| While / While Let | `While <cond>` / `While Let <pat> = <expr>` | `End While` |
-| For loop | `For <pat> In <expr>` | `End For` |
+| Let-Else | `Dim [Mutable] <pat> [: <ty>] = <expr> Else` | `End Dim` |
+| Loop | `[<label>:] Loop` | `End Loop` |
+| While / While Let | `[<label>:] While <cond>` | `End While` |
+| For loop | `[<label>:] For <pat> In <expr>` | `End For` |
+| Block | `[<label>:] Block` | `End Block` |
 | Pattern match | `Match <expr>` | `End Match` |
 | Scoped borrow | `Using Borrow [Mutable] <ident> = <expr>` | `End Using` |
 | Struct | `[Public] Struct` | `End Struct` |
@@ -75,7 +81,7 @@ Every block-structured construct closes with an explicit named `End` terminator:
 | Trait | `[Public] Trait` | `End Trait` |
 | Impl | `Impl` | `End Impl` |
 
-## 3. Normative EBNF Grammar (M0)
+## 3. Normative EBNF Grammar (Wave 4)
 
 ```ebnf
 Module          := { OuterAttr | InnerAttr | Item | NEWLINE } EOF ;
@@ -85,6 +91,7 @@ VisPath         := ( "crate::" | "super::" { "super::" } ) Ident { "::" Ident } 
 
 Item            := UseDecl
                  | ModuleDecl
+                 | TypeAliasDecl
                  | ConstDecl
                  | StaticDecl
                  | FunctionDecl
@@ -95,12 +102,18 @@ Item            := UseDecl
                  | ImplDecl
                  | OpaqueMacro ;
 
-ModuleDecl      := { OuterAttr } [ Visibility ] "Module" Ident NEWLINE ;
-(* Inline module blocks (`Module name { ... }`) are rejected. *)
+ModuleDecl      := { OuterAttr } [ Visibility ] "Module" Ident NEWLINE
+                 | { OuterAttr } [ Visibility ] "Module" Ident "Block" NEWLINE
+                   { Item }
+                   "End" "Module" NEWLINE ;
+(* Function-local `mod` declarations inside blocks remain rejected. *)
+
+TypeAliasDecl   := { OuterAttr } [ Visibility ] "Type" Ident
+                   [ GenericParams ] [ [ NEWLINE ] WhereClause ] "=" TypeExpr NEWLINE ;
 
 ConstDecl       := { OuterAttr } [ Visibility ] "Const" Ident ":" TypeExpr "=" Expr NEWLINE ;
 StaticDecl      := { OuterAttr } [ Visibility ] "Static" Ident ":" TypeExpr "=" Expr NEWLINE ;
-(* `Static Mutable` and `Const Function` / `Const Sub` are rejected. *)
+(* `Static Mutable` and `Const Async` / `Const unsafe` / `Const extern` are rejected. *)
 
 UseDecl         := [ Visibility ] "Use" UseTree NEWLINE ;
 UseTree         := UsePath [ "As" Ident ]
@@ -113,25 +126,27 @@ UseTree         := UsePath [ "As" Ident ]
 UsePath         := [ PathRoots ] Ident { "::" Ident } ;
 PathRoots       := "crate::" | "self::" | "super::" { "super::" } ;
 
-FunctionDecl    := { OuterAttr } [ Visibility ] [ "Async" ] "Function" Ident
+FunctionDecl    := { OuterAttr } [ Visibility ] [ "Const" | "Async" ] "Function" Ident
                    [ GenericParams ] "(" [ ParamList ] ")" "Returns" TypeExpr
                    [ [ NEWLINE ] WhereClause ] NEWLINE
                    { Stmt }
                    "End" "Function" NEWLINE ;
 
-SubDecl         := { OuterAttr } [ Visibility ] [ "Async" ] "Sub" Ident
+SubDecl         := { OuterAttr } [ Visibility ] [ "Const" | "Async" ] "Sub" Ident
                    [ GenericParams ] "(" [ ParamList ] ")"
                    [ [ NEWLINE ] WhereClause ] NEWLINE
                    { Stmt }
                    "End" "Sub" NEWLINE ;
 
 ParamList       := Param { "," Param } [ "," ] ;
-Param           := SelfParam | Ident ":" TypeExpr ;
+Param           := SelfParam | Pattern ":" TypeExpr ;
 SelfParam       := [ "Borrow" [ "Mutable" ] ] "self" | "Mutable" "self" ;
 
 GenericParams   := "Of" GenericParam { "," GenericParam } ;
 GenericParam    := "Lifetime" Ident | Ident ;
-(* Constraint: all Lifetime params MUST precede all type params. *)
+(* Constraint: all Lifetime params MUST precede all type params.
+   Rust inline generic bounds (`<T: Clone + Default>`) normalize to `Of T Where T Implements Clone + Default`
+   on unlower; angle brackets remain banned in `.vr` declarations (VR1002). *)
 
 WhereClause     := "Where" WherePred { "," WherePred } ;
 WherePred       := Ident "Implements" TraitBound { "+" TraitBound }
@@ -172,17 +187,28 @@ ImplDecl        := { OuterAttr } "Impl" [ GenericParams ]
 ImplItem        := AssocTypeDef | FunctionDecl | SubDecl ;
 AssocTypeDef    := "Type" Ident "=" TypeExpr NEWLINE ;
 
-Stmt            := DimStmt
+Stmt            := UseDecl
+                 | ConstDecl
+                 | StaticDecl
+                 | DimStmt
                  | UsingStmt
                  | ReturnStmt
+                 | BreakStmt
+                 | ContinueStmt
                  | IfStmt
+                 | LoopStmt
                  | WhileStmt
                  | ForStmt
+                 | BlockStmt
                  | MatchStmt
                  | AssignStmt
                  | ExprStmt ;
 
-DimStmt         := "Dim" [ "Mutable" ] Pattern [ ":" TypeExpr ] "=" Expr NEWLINE ;
+DimStmt         := "Dim" [ "Mutable" ] Ident [ ":" TypeExpr ] NEWLINE
+                 | "Dim" [ "Mutable" ] Pattern [ ":" TypeExpr ] "=" Expr NEWLINE
+                 | "Dim" [ "Mutable" ] Pattern [ ":" TypeExpr ] "=" Expr "Else" NEWLINE
+                   { Stmt } "End" "Dim" NEWLINE ;
+(* Uninitialized `Dim` requires a single immutable/mutable identifier; non-identifier patterns are rejected. *)
 
 UsingStmt       := "Using" "Borrow" [ "Mutable" ] Ident "=" Expr NEWLINE
                    { Stmt }
@@ -191,31 +217,49 @@ UsingStmt       := "Using" "Borrow" [ "Mutable" ] Ident "=" Expr NEWLINE
 ReturnStmt      := "Return" [ Expr ] NEWLINE ;
 (* In Function: Expr is required. In Sub: Expr must be omitted (bare Return). *)
 
-IfStmt          := "If" Expr "Then" NEWLINE
+BreakStmt       := "Break" [ Label ] [ Expr ] NEWLINE ;
+ContinueStmt    := "Continue" [ Label ] NEWLINE ;
+(* `Continue <expr>` is rejected. *)
+
+Condition       := ConditionTerm { "&&" ConditionTerm } | Expr ;
+ConditionTerm   := "Let" Pattern "=" Expr | Expr ;
+(* Rust Edition 2024 let-chains: `If`, `Else If`, and `While` all accept `Condition`. *)
+
+IfStmt          := "If" Condition "Then" NEWLINE
                    { Stmt }
-                   { "Else" "If" Expr "Then" NEWLINE { Stmt } }
+                   { "Else" "If" Condition "Then" NEWLINE { Stmt } }
                    [ "Else" NEWLINE { Stmt } ]
                    "End" "If" NEWLINE ;
 
-WhileStmt       := "While" ( "Let" Pattern "=" Expr | Expr ) NEWLINE
+LoopStmt        := [ Label ":" ] "Loop" NEWLINE { Stmt } "End" "Loop" NEWLINE ;
+
+WhileStmt       := [ Label ":" ] "While" Condition NEWLINE
                    { Stmt }
                    "End" "While" NEWLINE ;
 
-ForStmt         := "For" Pattern "In" Expr NEWLINE
+ForStmt         := [ Label ":" ] "For" Pattern "In" Expr NEWLINE
                    { Stmt }
                    "End" "For" NEWLINE ;
+
+BlockStmt       := [ Label ":" ] "Block" NEWLINE { Stmt } "End" "Block" NEWLINE ;
 
 MatchStmt       := "Match" Expr NEWLINE
                    { CaseArm }
                    "End" "Match" NEWLINE ;
 CaseArm         := "Case" Pattern [ "If" Expr ] "=>" Expr NEWLINE
-                 | "Case" Pattern [ "If" Expr ] NEWLINE { Stmt } ;
-(* Expression-bodied `Case` arms cannot contain `Return`; use a block-bodied `Case` arm instead. *)
+                 | "Case" Pattern [ "If" Expr ] NEWLINE { Stmt } [ "Yield" Expr NEWLINE ] ;
+(* `Yield` is permitted only as the final statement of a value-position `Match` arm, `If` branch,
+   `Block` expression, or block-bodied `Function` closure; statement-position `Match` rejects `Yield`.
+   Expression-bodied `Case` arms cannot contain `Return`; use a block-bodied `Case` arm instead. *)
 
-AssignStmt      := Expr ( "=" | "+=" | "-=" | "*=" | "/=" | "%=" ) Expr NEWLINE ;
+AssignStmt      := Expr AssignOp Expr NEWLINE ;
+AssignOp        := "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
 ExprStmt        := Expr NEWLINE ;
+(* Statement-position brace-delimited macros (`path! { ... }`) lower without a trailing `;`. *)
 
-TypeExpr        := "Impl" ImplBound { "+" ImplBound }
+TypeExpr        := "!"
+                 | "Dyn" ImplBound { "+" ImplBound }
+                 | "Impl" ImplBound { "+" ImplBound }
                  | "Borrow" [ "Lifetime" ( Ident | "_" ) ] [ "Mutable" ] TypeExpr
                  | "(" [ TypeExpr { "," TypeExpr } [ "," ] ] ")"
                  | "[" TypeExpr [ ";" ArrayLength ] "]"
@@ -224,18 +268,26 @@ ImplBound       := "Lifetime" Ident
                  | ( "Fn" | "FnMut" | "FnOnce" ) "(" [ TypeExpr { "," TypeExpr } [ "," ] ] ")" [ "Returns" TypeExpr ]
                  | TypePath [ "Of" TypeArg { "," TypeArg } ] ;
 TypePath        := [ PathRoots ] ( "Self" | Ident ) { ( "::" | "." ) Ident } ;
-TypeArg         := "Lifetime" ( Ident | "_" ) | TypeExpr ;
-ArrayLength     := IntLit | Path ;
-(* Anonymous `Lifetime _` is permitted in Borrow types and TypeArgs, and rejected in GenericParams, WhereClause, and ImplBound.
-   `Impl` trait types are permitted ONLY as top-level Function/Sub parameter types or top-level Function return types,
-   must include at least one trait bound, and disallow duplicate lifetimes, `For`, `?Trait`, `dyn`, and qualified `Fn` bounds. *)
+TypeArg         := "Lifetime" ( Ident | "_" )
+                 | Ident "=" TypeExpr
+                 | TypeExpr ;
+ArrayLength     := Expr ;
+(* `Ident = TypeExpr` associated-type bindings (e.g. `IntoIterator Of Item = T`) are permitted inside
+   trait-bound positions (`Impl`, `Dyn`, `Where ... Implements`), and parenthesized when preceding an
+   outer `=` in `Dim`/`Const`/`Static`/`Type` alias headers.
+   Anonymous `Lifetime _` is permitted in Borrow types and TypeArgs, and rejected in GenericParams, WhereClause, and ImplBound.
+   `Dyn` trait objects are permitted in any type position; `Impl` trait types remain restricted to top-level
+   Function/Sub parameter or Function return positions. Both disallow duplicate lifetimes, `For`, `?Trait`,
+   nested `Dyn`/`Impl`, and qualified `Fn` bounds. *)
 
-Pattern         := "_"
-                 | Literal
-                 | "Borrow" [ "Mutable" ] Pattern
+Pattern         := PatternAtom { "|" PatternAtom } ;
+PatternAtom     := "_"
+                 | Literal [ ( ".." | "..=" ) Literal ]
+                 | "Borrow" [ "Mutable" ] PatternAtom
                  | [ "Mutable" ] Ident
-                 | Path [ "(" [ Pattern { "," Pattern } [ "," ] ] ")" ]
-                 | "(" [ Pattern { "," Pattern } [ "," ] ] ")" ;
+                 | Path [ "(" [ TuplePatElem { "," TuplePatElem } [ "," ] ] ")" ]
+                 | "(" [ TuplePatElem { "," TuplePatElem } [ "," ] ] ")" ;
+TuplePatElem    := ".." | Pattern ;
 
 Expr            := ClosureExpr
                  | SpawnExpr
@@ -249,21 +301,33 @@ RangeExpr       := BinaryExpr [ ( ".." | "..=" ) [ BinaryExpr ] ]
 
 BinaryExpr      := CastExpr { BinaryOp CastExpr } ;
 CastExpr        := UnaryExpr { "As" CastType } ;
-(* CastType uses single-arg Of mode; `<` and `>` terminate CastType so `x As i32 < y` parses cleanly. *)
+(* CastType uses single-arg Of mode; `<` and `>` terminate CastType so `x As i32 < y` parses cleanly.
+   Operator precedence matches Rust:
+   `||` (1) < `&&` (2) < comparisons (3) < `|` (4) < `^` (5) < `&` (6) < `<<`/`>>` (7) < `+`/`-` (8) < `*`/`/`/`%` (9) < `As` < unary. *)
 BinaryOp        := "||" | "&&" | "==" | "!=" | "<" | "<=" | ">" | ">="
+                 | "|" | "^" | "&" | "<<" | ">>"
                  | "+" | "-" | "*" | "/" | "%" ;
 
 ClosureExpr     := [ "Move" ] "Function" "(" [ ClosureParams ] ")" "=>" Expr
-                 | [ "Move" ] "Function" "(" [ ClosureParams ] ")" "Returns" TypeExpr NEWLINE
-                   { Stmt } "End" "Function"
+                 | [ "Move" ] "Function" "(" [ ClosureParams ] ")" [ "Returns" TypeExpr ] NEWLINE
+                   { Stmt } [ "Yield" Expr NEWLINE ] "End" "Function"
                  | [ "Move" ] "Sub" "(" [ ClosureParams ] ")" NEWLINE
                    { Stmt } "End" "Sub" ;
 ClosureParams   := ClosureParam { "," ClosureParam } [ "," ] ;
 ClosureParam    := Pattern [ ":" TypeArg ] ;
 (* Zero-heuristic `Of` disambiguation: in comma-separated `TypeArg` positions (`Of` arguments,
-   `Impl Fn(...)` arguments, tuple elements, and `ClosureParam` type annotations), multi-arg `Of`
-   types are parenthesized `(Result Of i32, String)`, and tuples whose first element ends in `Of`
-   parenthesize their first element `((Option Of i32), String)`. *)
+   `Impl`/`Dyn Fn(...)` arguments, tuple elements, and `ClosureParam` type annotations), multi-arg `Of`
+   types and `Dyn` types containing multiple bounds/associated bindings are parenthesized, and tuples
+   whose first element ends in `Of` parenthesize their first element `((Option Of i32), String)`. *)
+
+IfExpr          := "If" Condition "Then" IfBranch
+                   { "Else" "If" Condition "Then" IfBranch }
+                   "Else" IfBranch "End" "If" ;
+IfBranch        := Expr
+                 | NEWLINE { Stmt } [ "Yield" Expr NEWLINE ] ;
+
+MatchExpr       := "Match" Expr NEWLINE { CaseArm } "End" "Match" ;
+BlockExpr       := [ Label ":" ] "Block" NEWLINE { Stmt } [ "Yield" Expr NEWLINE ] "End" "Block" ;
 
 SpawnExpr       := "Spawn" Expr ;
 ChannelExpr     := "Channel" "(" [ Expr ] ")" ;
@@ -272,7 +336,7 @@ MoveExpr        := "Move" ClosureExpr ;
 UnaryExpr       := ( "-" | "!" | "*" ) UnaryExpr | PostfixExpr ;
 
 PostfixExpr     := PrimaryExpr { PostfixOp } ;
-PostfixOp       := "." Ident "(" [ ArgList ] ")"
+PostfixOp       := "." Ident [ "::" "<" TypeArg { "," TypeArg } ">" ] "(" [ ArgList ] ")"
                  | "." Ident
                  | ".await"
                  | "?"
@@ -280,15 +344,19 @@ PostfixOp       := "." Ident "(" [ ArgList ] ")"
                  | "[" Expr "]" ;
 ArgList         := Expr { "," Expr } [ "," ] ;
 
-PrimaryExpr     := Path [ StructLitBody ]
+PrimaryExpr     := IfExpr
+                 | MatchExpr
+                 | BlockExpr
+                 | Path [ StructLitBody ]
                  | Literal
                  | "(" Expr ")"
                  | "(" [ Expr "," { Expr "," } [ Expr ] ] ")"
                  | "[" [ Expr ";" ArrayLength | Expr { "," Expr } [ "," ] ] "]"
                  | OpaqueMacro ;
-StructLitBody   := "{" [ StructLitField { "," StructLitField } [ "," ] ] "}" ;
+StructLitBody   := "{" [ StructLitField { "," StructLitField } [ "," ] ] [ ".." Expr [ "," ] ] "}" ;
 StructLitField  := Ident [ ":" Expr ] ;
-Path            := [ PathRoots ] ( "Self" | "self" | Ident ) { "::" Ident } ;
+Path            := [ PathRoots ] ( "Self" | "self" | Ident ) { "::" ( Ident | "<" TypeArg { "," TypeArg } ">" ) } ;
+(* Expression-position turbofish `::<TypeArg, ...>` requires at least one non-empty TypeArg using canonical `.vr` syntax. *)
 
 OpaqueAttr      := "#" [ "!" ] "[" RawRustTokenTree "]" ;
 OpaqueMacro     := Path "!" ( "(" RawRustTokenTree ")"

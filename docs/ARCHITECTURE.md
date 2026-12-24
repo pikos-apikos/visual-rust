@@ -15,11 +15,11 @@ The workspace is structured into four minimal, `#![forbid(unsafe_code)]`, zero-p
 | Crate | Responsibility |
 |-------|----------------|
 | `vr-spans` | Byte-offset `Span`, UTF-8 `LineIndex` (1-based line, Unicode scalar column), `SourceFile`, structured `Diagnostic`, deterministic `SpanMap`, bidirectional `.vr <-> .rs` span projection, and `rustc --message-format=json` diagnostic translation. |
-| `vr-syntax` | Case-sensitive PascalCase `Keyword` table, `Token`/`TokenKind`, deterministic `Lexer` (with case-insensitive keyword collision detection and newline statement handling), and M0 AST types (`AstModule`, `Item`, `Stmt`, `Expr`, `TypeExpr`, `Pattern`, `WhereClause`, `OpaqueAttr`, `OpaqueMacro`). |
+| `vr-syntax` | Case-sensitive PascalCase `Keyword` table, `Token`/`TokenKind`, deterministic `Lexer` (with case-insensitive keyword collision detection and newline statement handling), recursive-descent `Parser`, and AST types (`AstModule`, `Item`, `Stmt`, `Expr`, `TypeExpr`, `Pattern`, `WhereClause`, `OpaqueAttr`, `OpaqueMacro`). |
 | `vr-lower` | Deterministic `.vr -> .rs` `Lowerer` (emitting `.rs` + `SpanMap`), `.rs -> .vr` `Unlowerer` (with structured `UnsupportedRust` diagnostics), and canonical `.vr` `Formatter`. |
 | `vr-cli` | The `vr` binary (`check`, `build`, `emit-rs`, `from-rs`, `fmt`, `version`, `--help`) with deterministic exit codes and structured error reporting. |
 
-**Milestone 0 Implementation Status:** The `vr-spans` span/diagnostic engine, `vr-syntax` lexer and AST, `vr-lower` AST lowerer/formatter and M0 unlowering guard, and `vr-cli` command surface are implemented and tested. Full `.vr` source parsing and full `.rs -> .vr` AST unlowering are scheduled for Milestone 1; accordingly, `vr build`, `vr emit-rs`, and `vr fmt` return a structured `VR4001` diagnostic with non-zero exit status until Milestone 1 lands.
+**Implementation Status (Wave 4 / Rust Edition 2024):** The full `.vr <-> .rs` pipeline (`vr-spans`, `vr-syntax`, `vr-lower`, `vr-cli`, `vr-conformance`, `vr-bench`, and the `ts-rust-scanner` real-world pilot) is implemented, tested, and verified on Rust Edition 2024. All 10/10 unmodified upstream `pingdotgg/ts-rust` scanner files (11,586 lines) convert with `0` `VR3001` diagnostics, `0` lossy conversions, `R2` formatter idempotence, `R3` byte-exact round-trip stability, and full upstream behavioral test parity (`17/17` `go_baselines units_emit::scanner_parser` and `3/3` `goport_core --lib scanner_test`).
 
 ## 3. `Using Borrow` vs Rust NLL Contract
 
@@ -66,12 +66,20 @@ Key deterministic lowering rules:
 - Qualified path roots & `Use` trees (Wave 1): `crate::`, `super::` (repeatable), `self::`, grouped `{...}`, aliased `As`, and glob `::*` lower losslessly to Rust paths and `use` trees.
 - Lossless backtick-escaped identifiers (Wave 1): `` `ident` `` lowers via `lower_ident` to plain `ident` for non-Rust keywords (`` `end` `` -> `end`, `` `dim` `` -> `dim`) and to `r#ident` for strict/reserved Rust keywords (`` `match` `` -> `r#match`, `` `type` `` -> `r#type`). Canonical formatting (`canonical_vr_ident`) escapes any identifier colliding case-insensitively with a `.vr` keyword or requiring `r#` in Rust.
 - Byte literals & `As` casts (Wave 1): `b'x'`/`b"..."` lower verbatim as `Copied` segments; `expr As Type` lowers to `expr as Type`, and casts on the left-hand side of `<`/`<=` are automatically parenthesized as `(expr as Type) < rhs` so `rustc` never misinterprets `<` as generic arguments.
-- `Const`, `Static`, fixed arrays, anonymous `Lifetime _`, and expression-bodied `Case` arms (Wave 2): `Const NAME: Type = Expr` / `Static NAME: Type = Expr` lower to `const` / `static` (`Static Mutable` / `static mut` and `Const Function` / `const fn` remain fail-closed); `[T; N]` and `[e; N]` / `[e1, ...]` lower deterministically (arrays with `> 4` elements format multiline with trailing comma for R2 idempotence); `Lifetime _` lowers to `'_` in borrow and generic type-arg positions (rejected in generic decls and `Where` bounds); `Case pat => expr` lowers to `pat => expr,` with trailing `;` on `match { ... };`; Rust implicit tail expressions in `fn -> T`, `fn ()`, and `|...| -> T` normalize to explicit `Return` / statement in `.vr` during unlowering.
+- `Const`, `Static`, fixed arrays, anonymous `Lifetime _`, and expression-bodied `Case` arms (Wave 2): `Const NAME: Type = Expr` / `Static NAME: Type = Expr` lower to `const` / `static` (`Static Mutable` / `static mut` remains fail-closed; `Const Function` / `Const Sub` are supported in Wave 4 below); `[T; N]` and `[e; N]` / `[e1, ...]` lower deterministically (arrays with `> 4` elements format multiline with trailing comma for R2 idempotence); `Lifetime _` lowers to `'_` in borrow and generic type-arg positions (rejected in generic decls and `Where` bounds); `Case pat => expr` lowers to `pat => expr,` with trailing `;` on `match { ... };`; Rust implicit tail expressions in `fn -> T`, `fn ()`, and `|...| -> T` normalize to explicit `Return` / statement in `.vr` during unlowering.
 - External `Module` declarations, closure parameter patterns, value-position tail `match`/`if` normalization, and argument/return-position `Impl Trait` types (Wave 3):
-  - `[Visibility] Module name` lowers to `[vis ]mod name;` with exact `SpanMap` segments; inline `Module name { ... }` / `mod name { ... }` and nested `mod` inside blocks remain fail-closed (`VR1004`/`VR3001` at exact `mod` span).
+  - `[Visibility] Module name` lowers to `[vis ]mod name;` with exact `SpanMap` segments (inline `Module name Block ... End Module` is supported in Wave 4 below, while function-local `mod` inside blocks remains fail-closed `VR3001`).
   - Closure parameters accept full `Pattern` syntax including `Borrow [Mutable] pat` (`&[mut ]pat`), tuple/wildcard/typed patterns; Rust `ref`/`ref mut` binding patterns remain fail-closed (`VR3001`).
-  - Value-position tail `match` (no trailing `;`) and `if ... else` chains (no trailing `;`, final `else` required) at the end of `fn -> T` or typed block closures normalize into block-bodied `Case`/`If` branches with explicit `Return` statements in `.vr` (non-tail value `if`/`match`, tail `if` without `else`, and nested value `if`/`match` inside arms/branches remain fail-closed `VR3001`).
+  - Value-position tail `match` (no trailing `;`) and `if ... else` chains (no trailing `;`, final `else` required) at the end of `fn -> T` or typed block closures normalize into block-bodied `Case`/`If` branches with explicit `Return` statements in `.vr` (tail `if` without `else` remains fail-closed `VR3001`; general non-tail and nested value-position `If`/`Match`/`Block` expressions are supported in Wave 4 below).
   - Argument-position and return-position `Impl Bound { + Bound }` (`impl FnOnce(&T) + Send + 'static` <-> `Impl FnOnce(Borrow T) + Send + Lifetime static`) are supported ONLY at top-level function/sub parameter or Function return positions; struct fields, enum payloads, `Dim` annotations, `Where` clauses, and nested positions (e.g. `Option<impl Trait>`) remain fail-closed (`VR1004`/`VR3001`).
+- Wave 4 language extensions (Rust Edition 2024, 10/10 upstream `ts-rust` scanner coverage):
+  - **Bitwise ops & compound assigns:** `&`, `|`, `^`, `<<`, `>>` and `&=`, `|=`, `^=`, `<<=`, `>>=` with full Rust operator precedence.
+  - **Loops, labels, `Break`/`Continue`:** `[ 'label: ] Loop/While/For/Block ... End Loop/While/For/Block`, `Break ['label] [expr]`, `Continue ['label]` (reserved labels `'_`/`'static` rejected).
+  - **Let-chains & Let-else:** Rust Edition 2024 `Condition` (`If`/`Else If`/`While` with `Let pat = expr && ...`) and `Dim [Mutable] pat [: Ty] = expr Else ... End Dim` (parenthesizing block-ending initializers where `rustc` requires it).
+  - **Patterns & generalized params:** or-patterns (`a | b`), range patterns (`b'0'..=b'9'`), recursive `Borrow [Mutable]` patterns (`Borrow Borrow b` <-> `&&b`), tuple/tuple-variant rest patterns (`(code, ..)`, `E::V(a, ..)`), and `Pattern: TypeExpr` function/sub parameters.
+  - **Value expressions & block closures (`Yield`):** value-position `If ... Else ... End If`, `Match ... End Match` (including nested inline arms and compound block arms with `Yield`), `['label:] Block ... End Block`, and inferred/explicit block-bodied `Function(...) ... [Yield expr] End Function` closures.
+  - **Deferred `Dim`, turbofish, struct update, brace macros:** uninitialized identifier `Dim [Mutable] ident [: Ty]`, expression-position turbofish `::<TypeArg, ...>` using canonical `.vr` inner types, struct literal functional update (`Path { f: e, ..base }`), and statement-position brace-delimited macros (`path! { ... }`) lowered without trailing `;`.
+  - **Type system, local items & inline modules:** top-level `Type` aliases, `Const Function`/`Const Sub` (rejecting `Const Async`/`unsafe`/`extern`), const arithmetic/shift expressions in array lengths (`[T; 1 << BITS]`), `Dyn` trait objects in any type position, never type (`!`), Rust inline generic bounds normalized to `Where` clauses on unlower, function-local `Use`/`Const`/`Static` statements, inline `Module name Block ... End Module`, and associated-type bindings (`IntoIterator Of Item = T`) in trait bounds.
 - `Function f Of Lifetime a, T(x: Borrow Lifetime a T) Returns Borrow Lifetime a T Where T Implements PartialOrd, T Outlives Lifetime a ... End Function`
   -> `fn f<'a, T>(x: &'a T) -> &'a T where T: PartialOrd, T: 'a { ... }`.
 - `Sub s(x: i32) ... End Sub` -> `fn s(x: i32) { ... }`.
@@ -92,25 +100,25 @@ Key deterministic lowering rules:
 ### 4.2 Bidirectional Contract: Unlowering (`.rs -> .vr`)
 Unlowering is strictly defined on the **supported Rust image** (the subset of Rust reachable from `.vr` lowering plus Wave 2/3 tail-expression normalizations).
 
-Unsupported Rust constructs MUST NOT be silently dropped or mis-translated; instead, `Unlowerer` returns a structured `UnsupportedRust` (`VR3001`) diagnostic carrying the exact `.rs` byte span. Explicitly unsupported constructs include:
-- `unsafe` blocks, functions, traits, and impls
-- `extern` blocks and ABIs
-- Inline `mod name { ... }` blocks and nested `mod` declarations inside blocks
-- `static mut`, `const fn`, associated `const`/`static`, and const generics
-- Higher-ranked trait bounds (HRTBs, `for<'a>`)
-- Raw pointers (`*const T`, `*mut T`)
-- `ref` / `ref mut` bindings in patterns
-- `if let` expressions/statements
-- `loop`, `break`, `continue`, and labeled blocks/loops
-- Non-tail value-position `if`/`match`/block expressions and tail `if` without `else`
-- Trait objects (`dyn Trait`) and nested/non-signature `impl Trait` types (e.g. struct fields, `let` annotations, `Option<impl Trait>`)
+Unsupported Rust constructs MUST NOT be silently dropped or mis-translated; instead, `Unlowerer` returns a structured `UnsupportedRust` (`VR3001`) diagnostic carrying the exact `.rs` byte span. Explicitly unsupported (fail-closed) constructs include:
+- `unsafe` blocks, functions, traits, and impls (`U01`)
+- Raw pointers (`*const T`, `*mut T`) (`U02`)
+- Inline assembly macros (`asm!`, `global_asm!`, `naked_asm!`) (`U03`)
+- `extern` blocks, functions, and ABIs (`U04`)
+- Function-local `mod` declarations inside blocks (`U05`)
+- Const generics (`<const N: usize>`) (`U06`)
+- Higher-ranked trait objects (`dyn for<'a> Fn(&'a str)`), relaxed bounds (`?Trait`), and `static mut` / `const async fn` (`U07`)
+- Nested/non-signature `impl Trait` types (struct fields, `let` annotations, `Option<impl Trait>`) (`U08`)
+- Value-position `loop` / labeled `loop` expressions (`U09`, `U10`)
+- Higher-ranked trait bounds (`for<'a>`) (`U11`)
+- `ref` / `ref mut` binding patterns and raw byte strings (`br"..."`)
 
-### 4.3 Target Bidirectional Contract: Round-Trip Equations
-Let `L: VR -> RS` be lowering, `U: RS_M0 -> VR` be unlowering, and `F: VR -> VR` be canonical formatting (R1 is enforced in M0; R2 and R3 are target contracts verified once the M1 parser and M1 AST unlowerer land):
+### 4.3 Bidirectional Contract: Round-Trip Equations
+Let `L: VR -> RS` be lowering, `U: RS_supported -> VR` be unlowering, and `F: VR -> VR` be canonical formatting (enforced across all 37 positive conformance fixtures and all 10/10 upstream `ts-rust` scanner files):
 
 - **R1 (Lowering Determinism):** For any valid `.vr` input `s`, `L(s)` produces byte-identical `.rs` output and byte-identical `SpanMap` on every run.
 - **R2 (Canonical Format Idempotence):** For any valid `.vr` input `s`, `F(F(s)) == F(s)` and `L(F(s)) == L(s)`.
-- **R3 (AST/Lowering Round-Trip Equivalence):** For any valid `.vr` input `s`, `L(U(L(s))) == L(s)` (and `U(L(s)) == F(s)` on canonicalized M0 forms).
+- **R3 (AST/Lowering Round-Trip Equivalence):** For any valid `.vr` input `s`, `L(U(L(s))) == L(s)` (and `U(L(s)) == F(s)` on canonicalized `.vr` forms).
 
 ## 5. Proc-Macro Boundary
 
@@ -123,7 +131,7 @@ Let `L: VR -> RS` be lowering, `U: RS_M0 -> VR` be unlowering, and `F: VR -> VR`
 ### 6.1 `SpanMap` Schema
 Every lowering pass produces a `SpanMap` consisting of:
 - **Header:**
-  - `schema_version: u32` (M0 = `1`)
+  - `schema_version: u32` (current = `1`)
   - `source_digest: String` (deterministic content digest of `.vr` bytes)
   - `lowered_digest: String` (deterministic content digest of `.rs` bytes)
   - `source_len: usize` (`.vr` byte length)
